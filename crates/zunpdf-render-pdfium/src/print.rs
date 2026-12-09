@@ -1,0 +1,272 @@
+//! Office print sheet composition (`Grayscale`, `N-up`, `Booklet`, `Poster A3 -> 2xA4`) & spool dispatch.
+
+use image::{Rgba, RgbaImage, imageops};
+use pdfium_render::prelude::*;
+use zunpdf_core::{
+    PrintNUp, PrintOptions, PrintScaleMode, PrinterInfo, RgbaFrame, SafetyPolicy, ZunError,
+    ZunResult, order_booklet_pages, parse_page_ranges,
+};
+
+use crate::render::render_page_rgba;
+
+#[cfg(target_os = "windows")]
+use crate::print_win32;
+
+fn apply_grayscale(frame: &mut RgbaFrame) {
+    for px in frame.pixels.chunks_exact_mut(4) {
+        let lum = (u16::from(px[0]) * 77 + u16::from(px[1]) * 150 + u16::from(px[2]) * 29) >> 8;
+        let gray = lum as u8;
+        px[0] = gray;
+        px[1] = gray;
+        px[2] = gray;
+    }
+}
+
+fn split_frame_poster_a3_to_2a4(frame: &RgbaFrame) -> Vec<RgbaFrame> {
+    let Some(src) = RgbaImage::from_raw(frame.width, frame.height, frame.pixels.clone()) else {
+        return vec![frame.clone()];
+    };
+    let w = frame.width.max(2);
+    let h = frame.height.max(2);
+    if w >= h {
+        let bleed = ((w as f32) * 0.04).round() as u32;
+        let half_w = w / 2;
+        let left_w = (half_w + bleed).min(w);
+        let right_x = half_w.saturating_sub(bleed);
+        let right_w = w - right_x;
+        let left = imageops::crop_imm(&src, 0, 0, left_w, h).to_image();
+        let right = imageops::crop_imm(&src, right_x, 0, right_w, h).to_image();
+        vec![frame_from_image(left), frame_from_image(right)]
+    } else {
+        let bleed = ((h as f32) * 0.04).round() as u32;
+        let half_h = h / 2;
+        let top_h = (half_h + bleed).min(h);
+        let bot_y = half_h.saturating_sub(bleed);
+        let bot_h = h - bot_y;
+        let top = imageops::crop_imm(&src, 0, 0, w, top_h).to_image();
+        let bottom = imageops::crop_imm(&src, 0, bot_y, w, bot_h).to_image();
+        vec![frame_from_image(top), frame_from_image(bottom)]
+    }
+}
+
+fn frame_from_image(img: RgbaImage) -> RgbaFrame {
+    let width = img.width();
+    let height = img.height();
+    RgbaFrame {
+        width,
+        height,
+        stride: width * 4,
+        pixels: img.into_raw(),
+    }
+}
+
+fn compose_nup_sheet(
+    chunk: &[Option<&RgbaFrame>],
+    cols: u32,
+    rows: u32,
+    sheet_w: u32,
+    sheet_h: u32,
+) -> RgbaFrame {
+    let mut canvas = RgbaImage::from_pixel(sheet_w, sheet_h, Rgba([255, 255, 255, 255]));
+    let cell_w = sheet_w / cols;
+    let cell_h = sheet_h / rows;
+    let pad = 24;
+
+    for (slot_idx, maybe_frame) in chunk.iter().enumerate() {
+        let Some(frame) = maybe_frame else {
+            continue;
+        };
+        let Some(src) = RgbaImage::from_raw(frame.width, frame.height, frame.pixels.clone()) else {
+            continue;
+        };
+        let max_w = cell_w.saturating_sub(pad * 2).max(16);
+        let max_h = cell_h.saturating_sub(pad * 2).max(16);
+        let scale = f64::min(
+            f64::from(max_w) / f64::from(frame.width.max(1)),
+            f64::from(max_h) / f64::from(frame.height.max(1)),
+        );
+        let dst_w = ((f64::from(frame.width) * scale).round() as u32).max(1);
+        let dst_h = ((f64::from(frame.height) * scale).round() as u32).max(1);
+        let resized = imageops::resize(&src, dst_w, dst_h, imageops::FilterType::Triangle);
+
+        let col = (slot_idx as u32) % cols;
+        let row = (slot_idx as u32) / cols;
+        let origin_x = col * cell_w + (cell_w.saturating_sub(dst_w)) / 2;
+        let origin_y = row * cell_h + (cell_h.saturating_sub(dst_h)) / 2;
+        imageops::overlay(
+            &mut canvas,
+            &resized,
+            i64::from(origin_x),
+            i64::from(origin_y),
+        );
+    }
+
+    frame_from_image(canvas)
+}
+
+fn compose_nup_sheets(pages: &[Option<RgbaFrame>], n_up: PrintNUp, dpi: f32) -> Vec<RgbaFrame> {
+    let a4_w = ((8.27 * dpi).round() as u32).max(200);
+    let a4_h = ((11.69 * dpi).round() as u32).max(280);
+    let (per_sheet, cols, rows, sheet_w, sheet_h) = match n_up {
+        PrintNUp::One => {
+            return pages
+                .iter()
+                .map(|maybe| match maybe {
+                    Some(f) => f.clone(),
+                    None => RgbaFrame {
+                        width: a4_w,
+                        height: a4_h,
+                        stride: a4_w * 4,
+                        pixels: vec![255; (a4_w as usize) * (a4_h as usize) * 4],
+                    },
+                })
+                .collect();
+        }
+        // 2-up / saddle-stitch booklet uses landscape sheet (2 columns side-by-side)
+        PrintNUp::Two => (2, 2, 1, a4_h, a4_w),
+        PrintNUp::Four => (4, 2, 2, a4_w, a4_h),
+    };
+
+    let mut out = Vec::new();
+    for chunk in pages.chunks(per_sheet) {
+        let refs: Vec<Option<&RgbaFrame>> = chunk.iter().map(|opt| opt.as_ref()).collect();
+        out.push(compose_nup_sheet(&refs, cols, rows, sheet_w, sheet_h));
+    }
+    out
+}
+
+fn normalize_single_sheet(frame: RgbaFrame, opts: &PrintOptions, dpi: f32) -> RgbaFrame {
+    let Some(mut src) = RgbaImage::from_raw(frame.width, frame.height, frame.pixels.clone()) else {
+        return frame;
+    };
+    if opts.auto_rotate && src.width() > src.height() && opts.n_up == PrintNUp::One && !opts.booklet
+    {
+        src = imageops::rotate90(&src);
+    }
+
+    let a4_w = ((8.27 * dpi).round() as u32).max(200);
+    let a4_h = ((11.69 * dpi).round() as u32).max(280);
+    match opts.scale {
+        PrintScaleMode::Actual => {
+            let mut sheet = RgbaImage::from_pixel(a4_w, a4_h, Rgba([255, 255, 255, 255]));
+            let copy_w = src.width().min(a4_w);
+            let copy_h = src.height().min(a4_h);
+            let cropped = imageops::crop_imm(&src, 0, 0, copy_w, copy_h).to_image();
+            let ox = i64::from(a4_w.saturating_sub(copy_w) / 2);
+            let oy = i64::from(a4_h.saturating_sub(copy_h) / 2);
+            imageops::overlay(&mut sheet, &cropped, ox, oy);
+            frame_from_image(sheet)
+        }
+        PrintScaleMode::ShrinkToA4 => {
+            let mut sheet = RgbaImage::from_pixel(a4_w, a4_h, Rgba([255, 255, 255, 255]));
+            let margin = (a4_w / 28).max(8);
+            let max_w = a4_w.saturating_sub(margin * 2).max(16);
+            let max_h = a4_h.saturating_sub(margin * 2).max(16);
+            let scale = f64::min(
+                1.0,
+                f64::min(
+                    f64::from(max_w) / f64::from(src.width().max(1)),
+                    f64::from(max_h) / f64::from(src.height().max(1)),
+                ),
+            );
+            let dst_w = ((f64::from(src.width()) * scale).round() as u32).max(1);
+            let dst_h = ((f64::from(src.height()) * scale).round() as u32).max(1);
+            let placed = if scale < 0.999 {
+                imageops::resize(&src, dst_w, dst_h, imageops::FilterType::Triangle)
+            } else {
+                src
+            };
+            let ox = i64::from(a4_w.saturating_sub(placed.width()) / 2);
+            let oy = i64::from(a4_h.saturating_sub(placed.height()) / 2);
+            imageops::overlay(&mut sheet, &placed, ox, oy);
+            frame_from_image(sheet)
+        }
+        PrintScaleMode::FitToPage | PrintScaleMode::PosterA3To2A4 => frame_from_image(src),
+    }
+}
+
+/// Render selected pages into physical print sheets honoring grayscale, auto-rotate, booklet, poster A3, and N-up.
+pub fn prepare_print_frames(
+    doc: &PdfDocument<'_>,
+    opts: &PrintOptions,
+    dpi: f32,
+    policy: &SafetyPolicy,
+) -> ZunResult<Vec<RgbaFrame>> {
+    let total_pages = doc.pages().len().max(0) as u32;
+    let selected = parse_page_ranges(&opts.page_ranges, total_pages, opts.subset)?;
+    let ordered: Vec<Option<u32>> = if opts.booklet {
+        order_booklet_pages(&selected)
+    } else {
+        selected.into_iter().map(Some).collect()
+    };
+
+    let mut rendered: Vec<Option<RgbaFrame>> = Vec::new();
+    for maybe_idx in ordered {
+        let Some(page_idx) = maybe_idx else {
+            rendered.push(None);
+            continue;
+        };
+        let idx_i32 = i32::try_from(page_idx)
+            .map_err(|_| ZunError::InvalidArgument(format!("Page index overflow: {page_idx}")))?;
+        let page = doc
+            .pages()
+            .get(idx_i32)
+            .map_err(|err| ZunError::PdfOpen(format!("Page load failed: {err}")))?;
+        let mut frame = render_page_rgba(&page, dpi, policy)?;
+        if opts.grayscale {
+            apply_grayscale(&mut frame);
+        }
+        if opts.scale == PrintScaleMode::PosterA3To2A4 && !opts.booklet {
+            for tile in split_frame_poster_a3_to_2a4(&frame) {
+                rendered.push(Some(tile));
+            }
+        } else {
+            rendered.push(Some(normalize_single_sheet(frame, opts, dpi)));
+        }
+    }
+
+    let eff_nup = if opts.booklet && opts.n_up == PrintNUp::One {
+        PrintNUp::Two
+    } else {
+        opts.n_up
+    };
+    Ok(compose_nup_sheets(&rendered, eff_nup, dpi))
+}
+
+/// Enumerate local and network OS printers.
+pub fn list_system_printers() -> ZunResult<Vec<PrinterInfo>> {
+    #[cfg(target_os = "windows")]
+    {
+        print_win32::list_printers()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// Send prepared RGBA sheets to the selected OS printer (or return sheet count in `dry_run`).
+pub fn dispatch_print_job(
+    printer_name: Option<&str>,
+    doc_title: &str,
+    frames: &[RgbaFrame],
+    copies: u16,
+    dry_run: bool,
+) -> ZunResult<u32> {
+    let sheet_count = u32::try_from(frames.len()).unwrap_or(u32::MAX);
+    if dry_run {
+        return Ok(sheet_count);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        print_win32::print_frames_gdi(printer_name, doc_title, frames, copies)?;
+        Ok(sheet_count)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (printer_name, doc_title, copies);
+        Err(ZunError::InvalidArgument(
+            "Native OS GDI printing is currently implemented on Windows".to_string(),
+        ))
+    }
+}

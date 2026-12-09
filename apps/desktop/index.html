@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        const savedTheme = localStorage.getItem('zunpdf-theme');
+        if (savedTheme === 'dark' || savedTheme === 'light' || savedTheme === 'sepia') {
+          document.documentElement.dataset.theme = savedTheme;
+          if (savedTheme !== 'sepia') {
+            document.querySelector('meta[name="color-scheme"]').content = savedTheme;
+          }
+        }
+        const savedNight = localStorage.getItem('zunpdf-night-paper');
+        if (savedNight === 'true') {
+          document.documentElement.dataset.nightPaper = 'true';
+        }
+      } catch {}
+    </script>
+    <title>ZunPDF</title>
+    <link rel="icon" type="image/png" href="/favicon.png" />
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,24 @@
+[package]
+name = "zunpdf-render-pdfium"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Single-threaded PDFium actor, progressive cancellation, bounded LRU tile cache, and native merge for ZunPDF"
+
+[lints]
+workspace = true
+
+[dependencies]
+color_quant = { workspace = true }
+flate2 = { workspace = true }
+image = { workspace = true }
+lopdf = { workspace = true }
+lru = { workspace = true }
+pdfium-render = { workspace = true }
+sha2 = { workspace = true }
+zunpdf-core = { path = "../zunpdf-core" }
+zunpdf-struct = { path = "../zunpdf-struct" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_Security", "Win32_Storage_Xps"] }

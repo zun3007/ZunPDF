@@ -1,0 +1,25 @@
+[package]
+name = "zunpdf-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Cross-platform CLI for high-speed PDF inspection, rendering, search, splitting, merging, table TSV, and Windows GDI printing"
+
+[[bin]]
+name = "zunpdf"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+zunpdf-ai = { path = "../zunpdf-ai" }
+zunpdf-core = { path = "../zunpdf-core" }
+zunpdf-ocr = { path = "../zunpdf-ocr" }
+zunpdf-render-pdfium = { path = "../zunpdf-render-pdfium" }
+zunpdf-sign = { path = "../zunpdf-sign" }
+zunpdf-struct = { path = "../zunpdf-struct" }

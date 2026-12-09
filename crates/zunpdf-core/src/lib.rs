@@ -1,0 +1,37 @@
+//! Layer 0 foundational traits, geometry, safety guards, and models for `ZunPDF`.
+
+pub mod coords;
+pub mod error;
+pub mod layout;
+pub mod models;
+pub mod net_fs;
+pub mod office_models;
+pub mod phase3_models;
+pub mod print_layout;
+pub mod safety;
+
+pub use coords::{PageRotation, PageTransform, PdfRect, Point2D, PxRect};
+pub use error::{ZunError, ZunResult};
+pub use layout::{PrefixSumLayout, SpatialBookmark, compute_union_coverage, detect_strip_slicing};
+pub use models::{
+    AttachmentInfo, DocumentId, EncryptionInfo, OcgLayer, OracleTier, PageMetrics, PrintNUp,
+    PrintOptions, PrintPageSubset, PrintScaleMode, PrinterInfo, RenderPriority, RgbaFrame,
+    SearchMatch, SignatureClass, TextSpan, TileKey, TocEntry,
+};
+pub use net_fs::{
+    atomic_replace_file, is_blocked_ip, resolve_verified_socket_addr, validate_safe_url_str,
+};
+pub use office_models::{
+    CompareReport, CompressOptions, CompressPreset, CompressReport, PageDiffSummary,
+    PageNumberOptions, PageNumberPosition, PageOpSpec, ProtectOptions, RedactionReceipt,
+    RedactionRegion, StampPlacement, WatermarkOptions,
+};
+pub use phase3_models::{
+    AddonId, AddonStatus, AiChatRequest, AiChatResponse, AiPrivacyPreview, AiProviderConfig,
+    AiProviderKind, AvailableCertificate, CertificateSourceKind, DigitalSignRequest,
+    DigitalSignResult, OcrDocumentReport, OcrOptions, OcrPageReport, OcrTextBlock,
+    OfficeExportFormat, OfficeExportReport, PiiCategoryCount, SignatureVerificationReport,
+    VerifiedSignatureEntry,
+};
+pub use print_layout::{cluster_spans_to_tsv, order_booklet_pages, parse_page_ranges};
+pub use safety::{CycleGuard, SafetyPolicy};

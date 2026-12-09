@@ -1,0 +1,36 @@
+# Build & dependency artifacts
+/target/
+**/target/
+/node_modules/
+**/node_modules/
+/.venv/
+__pycache__/
+.ruff_cache/
+
+# Vendor binaries, raw PDF samples & native libraries (reproducible via scripts/)
+vendor/
+Sample/
+*.pdf
+*.dll
+*.so
+*.dylib
+
+# Agent & IDE scratch telemetry
+.agents/
+.serena/
+.token-savior-cache.json
+/apps/desktop/dist/
+scripts/__pycache__/
+*.key
+*.pfx
+*.p12
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
+# --- Auto-Hygiene (Stack-Conditional) ---
+.env
+.env.*
+!.env.example
+.agents/shadow-checkpoints/
+target/

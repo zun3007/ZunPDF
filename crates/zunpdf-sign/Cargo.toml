@@ -1,0 +1,32 @@
+[package]
+name = "zunpdf-sign"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "PAdES B-B/B-T digital signing & 4-class verification via PKCS#12, Windows CNG, and PKCS#11 USB Token"
+
+[lints]
+workspace = true
+
+[dependencies]
+cryptoki = "0.12.1"
+der = "0.7"
+serde = { workspace = true }
+sha2 = "0.10"
+tokio = { workspace = true }
+underskrift = { version = "0.1.4", default-features = false, features = ["verify", "visual", "inspect", "tsp", "ltv"] }
+x509-cert = "0.2"
+zunpdf-core = { path = "../zunpdf-core" }
+zunpdf-struct = { path = "../zunpdf-struct" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true }
+
+[dev-dependencies]
+lopdf = { workspace = true }
+p12 = "0.6"
+pkcs8 = "0.10"
+rand_core = { version = "0.6", features = ["getrandom"] }
+rsa = { version = "0.9", features = ["sha2"] }
+x509-cert = { version = "0.2", features = ["builder"] }

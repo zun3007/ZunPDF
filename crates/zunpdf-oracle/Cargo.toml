@@ -1,0 +1,20 @@
+[package]
+name = "zunpdf-oracle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "122-sample differential benchmark and killable-subprocess adversarial harness for ZunPDF"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { workspace = true }
+pdfium-render = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sysinfo = { workspace = true }
+zunpdf-core = { path = "../zunpdf-core" }
+zunpdf-render-pdfium = { path = "../zunpdf-render-pdfium" }
+zunpdf-struct = { path = "../zunpdf-struct" }

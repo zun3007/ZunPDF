@@ -343,14 +343,7 @@
       <button
         type="button"
         class="btn-outline"
-        onclick={async () => {
-          try {
-            const imgs = await pickImageFilesDialog(true);
-            if (imgs.length > 0) pickedImages = imgs;
-          } catch (err) {
-            errorMsg = String(err);
-          }
-        }}
+        onclick={async () => (pickedImages = await pickImageFilesDialog(true))}
       >
         {i18n.msg.imgPickBtn}
       </button>

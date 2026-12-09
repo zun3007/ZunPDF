@@ -60,6 +60,7 @@ class StudioStore {
   autoUpdateEnabled = $state<boolean>(
     readStored<string>('zunpdf-autoupdate', 'true') === 'true',
   );
+  availableUpdateVersion = $state<string | null>(null);
   compareModeOpen = $state<boolean>(false);
   compareLeftPath = $state<string>('preview://contract-2026.pdf');
   compareRightPath = $state<string>('');
@@ -433,6 +434,21 @@ class StudioStore {
   setAutoUpdateEnabled(enabled: boolean): void {
     this.autoUpdateEnabled = enabled;
     writeStored('zunpdf-autoupdate', String(enabled));
+  }
+
+  setLens(lens: OfficeLens): void {
+    this.activeLens = lens;
+    if (lens === 'annotate' || lens === 'sign') {
+      this.aiDrawerOpen = false;
+    }
+  }
+
+  toggleAiDrawer(): void {
+    const next = !this.aiDrawerOpen;
+    this.aiDrawerOpen = next;
+    if (next && (this.activeLens === 'annotate' || this.activeLens === 'sign')) {
+      this.activeLens = 'read';
+    }
   }
 }
 

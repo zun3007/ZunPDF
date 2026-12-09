@@ -214,33 +214,15 @@
 
 <style>
   @keyframes rail-slide-in {
-    from {
-      opacity: 0;
-      transform: translate3d(-12px, 0, 0);
-    }
-    to {
-      opacity: 1;
-      transform: translate3d(0, 0, 0);
-    }
+    from { opacity: 0; transform: translate3d(-12px, 0, 0); }
+    to { opacity: 1; transform: translate3d(0, 0, 0); }
   }
-
   .side-rail {
-    width: 264px;
-    min-width: 264px;
-    height: 100%;
-    display: flex;
-    flex-direction: column;
-    background-color: var(--bg-chrome);
-    border-right: 1px solid var(--border);
-    animation: rail-slide-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
-    overflow: hidden;
+    width: 264px; min-width: 264px; height: 100%; display: flex; flex-direction: column;
+    background-color: var(--bg-chrome); border-right: 1px solid var(--border);
+    animation: rail-slide-in 160ms cubic-bezier(0.22, 1, 0.36, 1); overflow: hidden;
   }
-
-  @media (prefers-reduced-motion: reduce) {
-    .side-rail {
-      animation: none;
-    }
-  }
+  @media (prefers-reduced-motion: reduce) { .side-rail { animation: none; } }
 
   .rail-tabs {
     display: grid;
@@ -438,5 +420,9 @@
 
   .layer-row:hover {
     background-color: var(--bg-desk);
+  }
+
+  @media (max-width: 720px) {
+    .side-rail { width: 100%; min-width: 0; height: auto; max-height: 36vh; border-right: none; border-bottom: 1px solid var(--border); }
   }
 </style>

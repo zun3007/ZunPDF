@@ -24,13 +24,17 @@ export async function pickSavePdfDialog(defaultName: string): Promise<string | n
 
 export async function pickImageFilesDialog(multiple = true): Promise<string[]> {
   if (!IS_TAURI_BRIDGE) return ['preview://stamp-seal.png'];
-  const { open } = await import('@tauri-apps/plugin-dialog');
-  const picked = await open({
-    multiple,
-    filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'bmp', 'webp'] }],
-  });
-  if (!picked) return [];
-  return Array.isArray(picked) ? picked : [picked];
+  try {
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const picked = await open({
+      multiple,
+      filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'bmp', 'webp'] }],
+    });
+    if (!picked) return [];
+    return Array.isArray(picked) ? picked : [picked];
+  } catch {
+    return [];
+  }
 }
 
 export async function compressDocument(

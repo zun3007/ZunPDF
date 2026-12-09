@@ -396,6 +396,7 @@
   .btn-outline, .btn-primary { height: 34px; padding: 0 14px; border-radius: 8px; font-size: 12.5px; font-weight: 600; cursor: pointer; }
   .btn-outline { border: 1px solid var(--border-strong); background: var(--bg-desk); color: var(--ink); }
   .btn-primary { border: none; background: var(--accent); color: var(--accent-ink); margin-top: 4px; }
+  .seg-row .btn-primary { margin-top: 0; }
   .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
   .muted { margin: 0; font-size: 12px; color: var(--ink-muted); }
   .img-list { margin: 0; padding-left: 18px; font-size: 12px; }

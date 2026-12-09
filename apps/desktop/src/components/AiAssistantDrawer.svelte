@@ -21,6 +21,7 @@
   let preparingReview = $state(false);
   let sending = $state(false);
   let replyText = $state('');
+  let contextNotice = $state('');
   let lastDocId: number | null = null;
 
   const doc = $derived(studio.activeDoc);
@@ -32,6 +33,7 @@
       reviewOpen = false;
       privacyPreview = null;
       replyText = '';
+      contextNotice = '';
     }
   });
 
@@ -57,28 +59,42 @@
     }
   }
 
-  async function extractCurrentDocContext(): Promise<string> {
-    if (!doc) return '';
-    const limit = Math.min(doc.pageCount, 4);
+  async function extractCurrentDocContext(): Promise<{ text: string; notice: string }> {
+    if (!doc) return { text: '', notice: '' };
+    const maxPages = Math.min(doc.pageCount, 8);
     const chunks: string[] = [];
-    for (let p = 0; p < limit; p += 1) {
+    let pagesIncluded = 0;
+    let totalLen = 0;
+    for (let p = 0; p < maxPages; p += 1) {
       const spans = await extractTextSpans(doc.docId, p);
       if (spans.length > 0) {
-        chunks.push(spans.map((s) => s.text).join(' '));
+        const txt = spans.map((s) => s.text).join(' ');
+        chunks.push(txt);
+        totalLen += txt.length;
       }
+      pagesIncluded = p + 1;
+      if (totalLen >= 12000) break;
     }
-    return chunks.join('\n\n').slice(0, 12000);
+    const raw = chunks.join('\n\n');
+    const truncated = pagesIncluded < doc.pageCount || raw.length > 12000;
+    const notice = truncated
+      ? i18n.msg.aiContextTruncated
+          .replace('{shown}', String(pagesIncluded))
+          .replace('{total}', String(doc.pageCount))
+      : '';
+    return { text: raw.slice(0, 12000), notice };
   }
 
   async function preparePrivacyReview(): Promise<void> {
     if (!userPrompt.trim()) return;
     preparingReview = true;
     try {
-      const rawContext = await extractCurrentDocContext();
+      const extracted = await extractCurrentDocContext();
+      contextNotice = extracted.notice;
       const terms = customTermsRaw.split(',').map((s) => s.trim()).filter(Boolean);
       privacyPreview = maskPii
-        ? await previewAiPrivacy(rawContext, terms)
-        : { masked_text: rawContext, total_redactions: 0, original_chars: rawContext.length, counts: [] };
+        ? await previewAiPrivacy(extracted.text, terms)
+        : { masked_text: extracted.text, total_redactions: 0, original_chars: extracted.text.length, counts: [] };
       reviewOpen = true;
     } catch (err) {
       studio.showToast(String(err));
@@ -91,6 +107,7 @@
     if (!privacyPreview) return;
     sending = true;
     try {
+      const terms = customTermsRaw.split(',').map((s) => s.trim()).filter(Boolean);
       const sysPrompt =
         i18n.locale === 'vi'
           ? 'Trả lời chính xác theo văn bản hợp đồng hoặc tài liệu được cung cấp.'
@@ -99,8 +116,8 @@
         system_prompt: sysPrompt,
         user_prompt: userPrompt,
         document_context: privacyPreview.masked_text,
-        mask_pii: false,
-        custom_redact_terms: [],
+        mask_pii: maskPii,
+        custom_redact_terms: terms,
         temperature: 0.2,
       });
       replyText = res.reply_text;
@@ -134,22 +151,25 @@
         <option value="CustomOpenApi">{i18n.msg.aiCustomEndpoint}</option>
       </select>
 
-      <input type="password" class="field-in" bind:value={apiKey} placeholder={i18n.msg.aiApiKeyHint} aria-label={i18n.msg.aiApiKeyHint} />
-      <input type="text" class="field-in" bind:value={baseUrl} placeholder={i18n.msg.aiBaseUrlHint} aria-label={i18n.msg.aiBaseUrlHint} />
-
-      <div class="model-row">
-        <input type="text" class="field-in" bind:value={model} list="ai-model-list" placeholder={i18n.msg.aiModelHint} aria-label={i18n.msg.aiModelHint} />
-        <button type="button" class="icon-mini" onclick={() => fetchModels()} disabled={loadingModels} title={i18n.msg.aiFetchModels}>
-          <RefreshCw size={13} />
-        </button>
-        <datalist id="ai-model-list">
-          {#each models as m (m)}<option value={m}></option>{/each}
-        </datalist>
-      </div>
-
-      {#if provider === 'CustomOpenApi'}
-        <textarea class="field-area" rows="3" bind:value={customSpec} placeholder={i18n.msg.aiSpecPlaceholder} aria-label={i18n.msg.aiSpecPlaceholder}></textarea>
-      {/if}
+      <details class="cfg-details">
+        <summary class="cfg-summary">{i18n.msg.aiConfigToggle}{model.trim() ? ` · ${model.trim()}` : ''}</summary>
+        <div class="cfg-body">
+          <input type="password" class="field-in" bind:value={apiKey} placeholder={i18n.msg.aiApiKeyHint} aria-label={i18n.msg.aiApiKeyHint} />
+          <input type="text" class="field-in" bind:value={baseUrl} placeholder={i18n.msg.aiBaseUrlHint} aria-label={i18n.msg.aiBaseUrlHint} />
+          <div class="model-row">
+            <input type="text" class="field-in" bind:value={model} list="ai-model-list" placeholder={i18n.msg.aiModelHint} aria-label={i18n.msg.aiModelHint} />
+            <button type="button" class="icon-mini" onclick={() => fetchModels()} disabled={loadingModels} title={i18n.msg.aiFetchModels}>
+              <RefreshCw size={13} />
+            </button>
+            <datalist id="ai-model-list">
+              {#each models as m (m)}<option value={m}></option>{/each}
+            </datalist>
+          </div>
+          {#if provider === 'CustomOpenApi'}
+            <textarea class="field-area" rows="3" bind:value={customSpec} placeholder={i18n.msg.aiSpecPlaceholder} aria-label={i18n.msg.aiSpecPlaceholder}></textarea>
+          {/if}
+        </div>
+      </details>
 
       <label class="check-row">
         <input type="checkbox" bind:checked={maskPii} onchange={() => (reviewOpen = false)} />
@@ -174,6 +194,16 @@
         <div class="review-box">
           <strong>{i18n.msg.aiReviewTitle}</strong>
           <span class="review-stat">{i18n.msg.aiRedactedCount.replace('{count}', String(privacyPreview.total_redactions))}</span>
+          {#if privacyPreview.counts.length > 0}
+            <div class="pii-chips">
+              {#each privacyPreview.counts as c (c.category)}
+                <span class="pii-chip">{c.category}: {c.count}</span>
+              {/each}
+            </div>
+          {/if}
+          {#if contextNotice}
+            <span class="ctx-note">{contextNotice}</span>
+          {/if}
           <pre class="preview-pre">{privacyPreview.masked_text.slice(0, previewCap) || i18n.msg.aiNoDocText}</pre>
           {#if privacyPreview.masked_text.length > previewCap}
             <span class="review-stat">
@@ -208,12 +238,21 @@
   .field-in { height: 32px; }
   .model-row { display: flex; gap: 6px; }
   .icon-mini { width: 32px; height: 32px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg-desk); color: var(--ink); cursor: pointer; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; }
+  .cfg-details { border: 1px solid var(--border); border-radius: 7px; background: var(--bg-desk); padding: 6px 8px; }
+  .cfg-summary { font-size: 11.5px; font-weight: 600; color: var(--ink-muted); cursor: pointer; }
+  .cfg-body { margin-top: 8px; display: flex; flex-direction: column; gap: 7px; }
   .check-row { display: flex; align-items: flex-start; gap: 7px; font-size: 12px; cursor: pointer; }
-  .check-row span { display: inline-flex; align-items: center; gap: 5px; }
+  .check-row input { margin-top: 2px; flex-shrink: 0; }
+  .check-row span { display: inline-flex; align-items: flex-start; gap: 5px; line-height: 1.35; }
+  .check-row :global(svg) { flex-shrink: 0; margin-top: 2px; }
   .btn-primary { height: 32px; border: none; border-radius: 7px; background: var(--accent); color: var(--accent-ink); font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer; padding: 0 12px; }
+  .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
   .btn-outline { height: 30px; border: 1px solid var(--border-strong); border-radius: 7px; background: transparent; color: var(--ink); font-size: 12px; padding: 0 10px; cursor: pointer; }
   .review-box { padding: 10px; border: 1px solid var(--accent); border-radius: 8px; background: var(--accent-soft); display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
   .review-stat { font-size: 11.5px; color: var(--accent); font-weight: 600; }
+  .pii-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+  .pii-chip { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; background: var(--bg-chrome); color: var(--ink); border: 1px solid var(--border); }
+  .ctx-note { font-size: 11px; color: var(--ink-muted); }
   .preview-pre { margin: 0; max-height: 120px; overflow-y: auto; white-space: pre-wrap; font-family: var(--font-mono); font-size: 11px; padding: 6px; border-radius: 6px; background: var(--bg-chrome); color: var(--ink); }
   .review-actions { display: flex; justify-content: flex-end; gap: 6px; }
   .reply-box { padding: 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-desk); font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; }

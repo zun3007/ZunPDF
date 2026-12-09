@@ -273,6 +273,8 @@ pub fn mask_vietnamese_pii(text: &str, custom_terms: &[String]) -> AiPrivacyPrev
         },
         &mut counts,
     );
+    let digit_spans = find_cccd_and_contextual_digits(&cur);
+    cur = apply_contextual_spans(&cur, &digit_spans, &mut counts);
     let phone_spans = find_vn_phone_spans(&cur);
     cur = apply_span_rule(
         &cur,
@@ -283,8 +285,6 @@ pub fn mask_vietnamese_pii(text: &str, custom_terms: &[String]) -> AiPrivacyPrev
         },
         &mut counts,
     );
-    let digit_spans = find_cccd_and_contextual_digits(&cur);
-    cur = apply_contextual_spans(&cur, &digit_spans, &mut counts);
 
     let custom_spans = collect_custom_term_spans(&cur, custom_terms);
     cur = apply_span_rule(

@@ -50,6 +50,7 @@ mod tests {
         assert!(!preview.masked_text.contains("0301234567-001"));
         assert!(!preview.masked_text.contains("1903456789012"));
         assert!(!preview.masked_text.contains("Công ty Cổ phần XYZ"));
+        assert!(preview.masked_text.contains("[MST_1]"));
         assert!(preview.total_redactions >= 8);
     }
 

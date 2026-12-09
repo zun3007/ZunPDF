@@ -15,9 +15,23 @@ use zunpdf_core::{
 const ENV_ADDONS_DIR: &str = "ZUNPDF_ADDONS_DIR";
 const ENV_ORT_PATH: &str = "ZUNPDF_ORT_PATH";
 const ENV_PDFIUM_V8_PATH: &str = "ZUNPDF_PDFIUM_V8_PATH";
+const MAX_MANIFEST_BYTES: u64 = 512 * 1024;
+const MAX_ADDON_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
 pub const OCR_REQUIRED_FILES: &[&str] =
     &["onnxruntime.dll", "det.onnx", "rec_vi.onnx", "dict_vi.txt"];
+
+const OCR_MODEL_FILES: &[&str] = &["det.onnx", "rec_vi.onnx", "dict_vi.txt"];
+
+fn platform_ort_lib_name() -> &'static str {
+    if cfg!(windows) {
+        "onnxruntime.dll"
+    } else if cfg!(target_os = "macos") {
+        "libonnxruntime.dylib"
+    } else {
+        "libonnxruntime.so"
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AddonDownloadManifest {
@@ -61,13 +75,7 @@ pub fn resolve_ort_library_path() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    let lib_name = if cfg!(windows) {
-        "onnxruntime.dll"
-    } else if cfg!(target_os = "macos") {
-        "libonnxruntime.dylib"
-    } else {
-        "libonnxruntime.so"
-    };
+    let lib_name = platform_ort_lib_name();
     let addon_lib = resolve_addons_root().join("ocr").join(lib_name);
     if addon_lib.is_file() {
         return Some(addon_lib);
@@ -102,16 +110,15 @@ pub fn list_addon_statuses() -> Vec<AddonStatus> {
     let root = resolve_addons_root();
     let ocr_dir = root.join("ocr");
     let ort_found = resolve_ort_library_path().is_some();
-    let ocr_missing: Vec<String> = OCR_REQUIRED_FILES
-        .iter()
-        .filter(|name| {
-            if **name == "onnxruntime.dll" && ort_found {
-                return false;
-            }
-            !ocr_dir.join(name).is_file()
-        })
-        .map(|s| (*s).to_string())
-        .collect();
+    let mut ocr_missing: Vec<String> = Vec::new();
+    if !ort_found {
+        ocr_missing.push(platform_ort_lib_name().to_string());
+    }
+    for name in OCR_MODEL_FILES {
+        if !ocr_dir.join(name).is_file() {
+            ocr_missing.push((*name).to_string());
+        }
+    }
     let ocr_installed = ort_found && ocr_missing.is_empty();
 
     let v8_dir = root.join("pdfium-v8");
@@ -206,11 +213,28 @@ fn is_allowed_addon_filename(id: AddonId, name: &str) -> bool {
     }
 }
 
-fn build_addon_http_client(raw_url: &str) -> ZunResult<(reqwest::Url, reqwest::Client)> {
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn build_addon_http_client(raw_url: &str) -> ZunResult<(reqwest::Url, reqwest::blocking::Client)> {
     let (norm, host, port, is_loopback) = validate_safe_url_str(raw_url, true)?;
     let parsed = reqwest::Url::parse(&norm)
         .map_err(|e| ZunError::InvalidArgument(format!("URL gói mở rộng không hợp lệ: {e}")))?;
-    let mut builder = reqwest::Client::builder()
+    let mut builder = reqwest::blocking::Client::builder()
         .user_agent("ZunPDF-Addon-Installer/0.3")
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
@@ -224,6 +248,87 @@ fn build_addon_http_client(raw_url: &str) -> ZunResult<(reqwest::Url, reqwest::C
     Ok((parsed, client))
 }
 
+fn stream_download_bounded(
+    resp: reqwest::blocking::Response,
+    dest: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> ZunResult<String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes
+    {
+        return Err(ZunError::InvalidArgument(format!(
+            "Dung lượng {label} vượt giới hạn an toàn ({len} > {max_bytes} bytes)"
+        )));
+    }
+    let file = File::create(dest)?;
+    let mut hw = HashingWriter {
+        inner: std::io::BufWriter::with_capacity(64 * 1024, file),
+        hasher: Sha256::new(),
+    };
+    let written = std::io::copy(&mut resp.take(max_bytes + 1), &mut hw)?;
+    hw.flush()?;
+    let inner = hw
+        .inner
+        .into_inner()
+        .map_err(std::io::IntoInnerError::into_error)?;
+    inner.sync_all()?;
+    if written > max_bytes {
+        let _ = std::fs::remove_file(dest);
+        return Err(ZunError::InvalidArgument(format!(
+            "Dung lượng {label} vượt giới hạn an toàn ({max_bytes} bytes)"
+        )));
+    }
+    let digest = hw.hasher.finalize();
+    Ok(digest.iter().fold(String::with_capacity(64), |mut acc, b| {
+        use std::fmt::Write as _;
+        let _ = write!(acc, "{b:02x}");
+        acc
+    }))
+}
+
+fn download_and_verify_item(dest_dir: &Path, id: AddonId, item: &AddonRemoteFile) -> ZunResult<()> {
+    if !is_valid_sha256_hex(&item.sha256) {
+        return Err(ZunError::InvalidArgument(format!(
+            "Thiếu chữ ký băm SHA-256 hợp lệ cho {}",
+            item.filename
+        )));
+    }
+    let safe_name = Path::new(&item.filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| ZunError::InvalidArgument("Tên tệp không hợp lệ".into()))?;
+    if !is_allowed_addon_filename(id, safe_name) {
+        return Err(ZunError::InvalidArgument(format!(
+            "Tên tệp không nằm trong danh sách cho phép: {safe_name}"
+        )));
+    }
+
+    let (file_url, file_client) = build_addon_http_client(&item.url)?;
+    let final_path = dest_dir.join(safe_name);
+    let tmp_path = dest_dir.join(format!("{safe_name}.{}.tmp", std::process::id()));
+
+    let resp = file_client
+        .get(file_url)
+        .send()
+        .map_err(|e| {
+            ZunError::InvalidArgument(format!("Tải {safe_name} thất bại: {}", e.without_url()))
+        })?
+        .error_for_status()
+        .map_err(|e| {
+            ZunError::InvalidArgument(format!("HTTP error {safe_name}: {}", e.without_url()))
+        })?;
+
+    let actual_sha = stream_download_bounded(resp, &tmp_path, MAX_ADDON_FILE_BYTES, safe_name)?;
+    if !actual_sha.eq_ignore_ascii_case(item.sha256.trim()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ZunError::InvalidArgument(format!(
+            "Kiểm tra toàn vẹn SHA-256 thất bại cho {safe_name}"
+        )));
+    }
+    atomic_replace_file(&tmp_path, &final_path)
+}
+
 /// Download and SHA-256-verify add-on files from a JSON manifest URL into the local add-ons directory.
 pub fn install_addon_from_manifest(id: AddonId, manifest_url: &str) -> ZunResult<AddonStatus> {
     let subdir = match id {
@@ -233,17 +338,13 @@ pub fn install_addon_from_manifest(id: AddonId, manifest_url: &str) -> ZunResult
     let dest_dir = resolve_addons_root().join(subdir);
     std::fs::create_dir_all(&dest_dir)?;
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| ZunError::InvalidArgument(format!("Async runtime failed: {e}")))?;
-
-    rt.block_on(async {
-        let (parsed_manifest, manifest_client) = build_addon_http_client(manifest_url)?;
-        let manifest_bytes = manifest_client
+    let url_owned = manifest_url.to_string();
+    let dir_owned = dest_dir.clone();
+    std::thread::spawn(move || -> ZunResult<()> {
+        let (parsed_manifest, manifest_client) = build_addon_http_client(&url_owned)?;
+        let manifest_resp = manifest_client
             .get(parsed_manifest)
             .send()
-            .await
             .map_err(|e| {
                 ZunError::InvalidArgument(format!(
                     "Tải thông tin gói thất bại: {}",
@@ -253,77 +354,22 @@ pub fn install_addon_from_manifest(id: AddonId, manifest_url: &str) -> ZunResult
             .error_for_status()
             .map_err(|e| {
                 ZunError::InvalidArgument(format!("Máy chủ trả lỗi: {}", e.without_url()))
-            })?
-            .bytes()
-            .await
-            .map_err(|e| {
-                ZunError::InvalidArgument(format!("Đọc manifest thất bại: {}", e.without_url()))
             })?;
+        let manifest_tmp = dir_owned.join(format!(".manifest.{}.tmp", std::process::id()));
+        let _ =
+            stream_download_bounded(manifest_resp, &manifest_tmp, MAX_MANIFEST_BYTES, "manifest")?;
+        let manifest_bytes = std::fs::read(&manifest_tmp)?;
+        let _ = std::fs::remove_file(&manifest_tmp);
         let manifest: AddonDownloadManifest = serde_json::from_slice(&manifest_bytes)
             .map_err(|e| ZunError::InvalidArgument(format!("Manifest JSON không hợp lệ: {e}")))?;
 
-        for item in manifest.files {
-            if !is_valid_sha256_hex(&item.sha256) {
-                return Err(ZunError::InvalidArgument(format!(
-                    "Thiếu chữ ký băm SHA-256 hợp lệ cho {}",
-                    item.filename
-                )));
-            }
-            let safe_name = Path::new(&item.filename)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| ZunError::InvalidArgument("Tên tệp không hợp lệ".into()))?;
-            if !is_allowed_addon_filename(id, safe_name) {
-                return Err(ZunError::InvalidArgument(format!(
-                    "Tên tệp không nằm trong danh sách cho phép: {safe_name}"
-                )));
-            }
-
-            let (file_url, file_client) = build_addon_http_client(&item.url)?;
-            let final_path = dest_dir.join(safe_name);
-            let tmp_path = dest_dir.join(format!("{safe_name}.{}.tmp", std::process::id()));
-
-            let bytes = file_client
-                .get(file_url)
-                .send()
-                .await
-                .map_err(|e| {
-                    ZunError::InvalidArgument(format!(
-                        "Tải {safe_name} thất bại: {}",
-                        e.without_url()
-                    ))
-                })?
-                .error_for_status()
-                .map_err(|e| {
-                    ZunError::InvalidArgument(format!(
-                        "HTTP error {safe_name}: {}",
-                        e.without_url()
-                    ))
-                })?
-                .bytes()
-                .await
-                .map_err(|e| {
-                    ZunError::InvalidArgument(format!(
-                        "Đọc {safe_name} thất bại: {}",
-                        e.without_url()
-                    ))
-                })?;
-
-            {
-                let mut f = File::create(&tmp_path)?;
-                f.write_all(&bytes)?;
-                f.sync_all()?;
-            }
-            if !verify_sha256_file(&tmp_path, &item.sha256)? {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(ZunError::InvalidArgument(format!(
-                    "Kiểm tra toàn vẹn SHA-256 thất bại cho {safe_name}"
-                )));
-            }
-            atomic_replace_file(&tmp_path, &final_path)?;
-        }
-        Ok::<(), ZunError>(())
-    })?;
+        manifest
+            .files
+            .iter()
+            .try_for_each(|item| download_and_verify_item(&dir_owned, id, item))
+    })
+    .join()
+    .map_err(|_| ZunError::InvalidArgument("Luồng tải gói mở rộng bị gián đoạn".into()))??;
 
     list_addon_statuses()
         .into_iter()

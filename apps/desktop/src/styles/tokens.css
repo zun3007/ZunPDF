@@ -19,6 +19,9 @@
   --accent-hover: #0B5858;
   --accent-soft: #E1F0F0;
   --accent-ink: #FFFFFF;
+  --tab-active-bg: #FFFFFF;
+  --toast-bg: #161A1E;
+  --toast-ink: #FFFFFF;
   --warn-soft: #FDF2E4;
   --warn-ink: #8C4A08;
   --danger: #B91C1C;
@@ -43,6 +46,9 @@
   --accent-hover: #73481F;
   --accent-soft: #F3E5D4;
   --accent-ink: #FFFFFF;
+  --tab-active-bg: #FCF8EE;
+  --toast-bg: #2D261D;
+  --toast-ink: #FFFFFF;
   --warn-soft: #FAE9CE;
   --warn-ink: #7A3E05;
   --danger: #991B1B;
@@ -62,10 +68,13 @@
   --ink-subtle: #828992;
   --border: #2C3036;
   --border-strong: #3E434B;
-  --accent: #2EA3A3;
-  --accent-hover: #3BB8B8;
-  --accent-soft: #1B3637;
+  --accent: #3EC4C4;
+  --accent-hover: #52D4D4;
+  --accent-soft: #142A2B;
   --accent-ink: #07191A;
+  --tab-active-bg: #2B3036;
+  --toast-bg: #25282D;
+  --toast-ink: #F2F0EC;
   --warn-soft: #332616;
   --warn-ink: #F7B76D;
   --danger: #F87171;
@@ -80,6 +89,12 @@
 
 * {
   box-sizing: border-box;
+}
+
+input[type='checkbox'],
+input[type='radio'],
+input[type='range'] {
+  accent-color: var(--accent);
 }
 
 html,

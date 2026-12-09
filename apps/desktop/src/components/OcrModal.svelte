@@ -124,7 +124,7 @@
   </div>
   <footer class="modal-foot">
     <button type="button" class="btn-outline" onclick={close}>{i18n.msg.cancel}</button>
-    <button type="button" class="btn-primary" disabled={running} onclick={() => startOcr()}>
+    <button type="button" class="btn-primary" disabled={running || !ocrPackReady} onclick={() => startOcr()}>
       {running ? i18n.msg.ocrRunning : i18n.msg.ocrStartBtn}
     </button>
   </footer>

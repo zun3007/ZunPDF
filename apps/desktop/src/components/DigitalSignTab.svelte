@@ -57,13 +57,35 @@
     loadingCerts = true;
     try {
       certs = await listSigningCerts(customDriverPath.trim() || null);
-      if (certs.length > 0 && !selectedCertId) {
+      const matched = certs.find((c) => c.id === selectedCertId);
+      if (matched) {
+        pickCert(matched);
+      } else if (certs.length > 0) {
         pickCert(certs[0]);
+      } else {
+        selectedCertId = '';
+        selectedModule = null;
+        selectedSlot = null;
+        source = 'WindowsStore';
       }
     } catch (err) {
       studio.showToast(String(err));
     } finally {
       loadingCerts = false;
+    }
+  }
+
+  function switchSourceMode(mode: 'hardware' | 'Pkcs12File'): void {
+    const wasPfx = source === 'Pkcs12File';
+    const willPfx = mode === 'Pkcs12File';
+    if (wasPfx !== willPfx) {
+      pinOrPass = '';
+    }
+    if (willPfx) {
+      source = 'Pkcs12File';
+    } else {
+      source = 'WindowsStore';
+      void refreshHardwareCerts();
     }
   }
 
@@ -109,6 +131,8 @@
     if (!out) return;
     signing = true;
     try {
+      const existingSigs = verifyReport?.entries.filter((e) => !e.is_usage_rights_only).length ?? 0;
+      const yOffset = (existingSigs % 5) * 70;
       const res = await signPdfDigital(doc.path, out, {
         source,
         cert_path_or_id: certKey,
@@ -119,7 +143,7 @@
         location: locationText,
         tsa_url: null,
         visible_page_index: doc.currentPage,
-        visible_rect: [40, 40, 230, 102],
+        visible_rect: [40, 40 + yOffset, 230, 102 + yOffset],
       });
       pinOrPass = '';
       studio.showToast(i18n.msg.dsigSuccess.replace('{name}', res.signer_name));
@@ -154,7 +178,7 @@
 
     {#if verifyReport && verifyReport.entries.length > 0}
       <div class="sig-list">
-        {#each verifyReport.entries as item (item.field_name)}
+        {#each verifyReport.entries as item, idx (`${item.field_name}:${idx}`)}
           <div
             class="sig-card"
             class:ok={item.integrity_valid && !item.legacy_sha1_warning && !item.is_usage_rights_only}
@@ -201,10 +225,7 @@
         aria-selected={source !== 'Pkcs12File'}
         class="src-btn"
         class:selected={source !== 'Pkcs12File'}
-        onclick={() => {
-          source = 'WindowsStore';
-          void refreshHardwareCerts();
-        }}
+        onclick={() => switchSourceMode('hardware')}
       >
         <Usb size={13} />
         <span>{i18n.msg.dsigTabToken}</span>
@@ -215,7 +236,7 @@
         aria-selected={source === 'Pkcs12File'}
         class="src-btn"
         class:selected={source === 'Pkcs12File'}
-        onclick={() => (source = 'Pkcs12File')}
+        onclick={() => switchSourceMode('Pkcs12File')}
       >
         <FileKey2 size={13} />
         <span>{i18n.msg.dsigTabPfx}</span>

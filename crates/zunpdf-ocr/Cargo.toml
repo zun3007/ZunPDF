@@ -15,11 +15,10 @@ lopdf = { workspace = true }
 ndarray = "0.17"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-20"] }
 pdfium-render = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "blocking"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-tokio = { workspace = true }
 unicode-normalization = "0.1.24"
 zunpdf-core = { path = "../zunpdf-core" }
 zunpdf-render-pdfium = { path = "../zunpdf-render-pdfium" }

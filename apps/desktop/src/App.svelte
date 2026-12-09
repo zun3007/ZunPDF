@@ -18,7 +18,9 @@
   import StatusBar from './components/StatusBar.svelte';
   import TabStrip from './components/TabStrip.svelte';
   import TopToolbar from './components/TopToolbar.svelte';
+  import { i18n } from './i18n/index.svelte';
   import { getInitialFiles, getTrayWarmPreference } from './lib/ipc';
+  import { checkForAppUpdate } from './lib/ipc_phase3';
   import { studio } from './lib/store.svelte';
 
   function isEditableTarget(target: EventTarget | null): boolean {
@@ -100,6 +102,16 @@
 
     let unlistenFns: Array<() => void> = [];
     if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      if (studio.autoUpdateEnabled) {
+        void checkForAppUpdate()
+          .then((res) => {
+            if (res.available && res.version) {
+              studio.availableUpdateVersion = res.version;
+              studio.showToast(i18n.msg.updateFound.replace('{version}', res.version));
+            }
+          })
+          .catch(() => undefined);
+      }
       void import('@tauri-apps/api/event')
         .then(async ({ listen }) => {
           unlistenFns.push(
@@ -225,8 +237,9 @@
     transform: translate3d(-50%, 0, 0);
     padding: 8px 16px;
     border-radius: 8px;
-    background-color: var(--ink);
-    color: var(--bg-paper);
+    background-color: var(--toast-bg, var(--ink));
+    color: var(--toast-ink, var(--bg-paper));
+    border: 1px solid var(--border-strong);
     font-size: 12.5px;
     font-weight: 500;
     box-shadow: var(--shadow-float);

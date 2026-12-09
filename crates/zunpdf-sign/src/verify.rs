@@ -104,7 +104,7 @@ fn friendly_alg_name(oid: Option<&str>, sig_type: &SignatureType) -> (String, bo
         Some("1.2.840.113549.1.1.12") => "RSA SHA-384",
         Some("1.2.840.113549.1.1.13") => "RSA SHA-512",
         Some("1.2.840.113549.1.1.10") => "RSA-PSS",
-        Some("1.2.840.113549.1.1.5") => "RSA SHA-1 (Legacy)",
+        Some("1.2.840.113549.1.1.5") => "RSA SHA-1",
         Some("1.2.840.10045.4.3.2") => "ECDSA P-256",
         Some("1.2.840.10045.4.3.3") => "ECDSA P-384",
         Some("1.3.101.112") => "Ed25519",

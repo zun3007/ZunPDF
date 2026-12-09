@@ -128,19 +128,22 @@ function renderContractCanvas(
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, 595, 842);
 
+  ctx.save();
+  ctx.textAlign = 'center';
   ctx.fillStyle = '#1B1D1E';
   ctx.font = '600 13px "Be Vietnam Pro", sans-serif';
-  ctx.fillText('CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM', 148, 72);
+  ctx.fillText('CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM', 297.5, 72);
   ctx.font = '400 11px "Be Vietnam Pro", sans-serif';
   ctx.fillStyle = '#5A6065';
-  ctx.fillText('Độc lập - Tự do - Hạnh phúc', 222, 92);
+  ctx.fillText('Độc lập - Tự do - Hạnh phúc', 297.5, 92);
 
   ctx.fillStyle = '#0F6E6E';
   ctx.fillRect(215, 102, 165, 2);
 
   ctx.fillStyle = '#1B1D1E';
   ctx.font = '700 16px "Be Vietnam Pro", sans-serif';
-  ctx.fillText('HỢP ĐỒNG DỊCH VỤ VĂN PHÒNG 2026', 142, 134);
+  ctx.fillText('HỢP ĐỒNG DỊCH VỤ VĂN PHÒNG 2026', 297.5, 134);
+  ctx.restore();
 
   ctx.font = '400 11.5px "Be Vietnam Pro", sans-serif';
   ctx.fillStyle = '#2A2E31';

@@ -175,6 +175,23 @@
   <div class="viewport-col">
     <OcrScanBanner />
     <div class="viewport-shell">
+    {#if selectedText}
+      <div class="selection-bar" role="toolbar">
+        <button type="button" class="sel-btn" onclick={() => copySelection()}>
+          <Copy size={14} /> <span>{i18n.msg.selectCopy}</span>
+        </button>
+        <button
+          type="button"
+          class="sel-btn"
+          onclick={() => studio.setLens('annotate')}
+        >
+          <ShieldAlert size={14} /> <span>{i18n.msg.lensAnnotate}</span>
+        </button>
+        <button type="button" class="sel-btn primary" onclick={() => copyTableToExcel()}>
+          <Table2 size={14} /> <span>{i18n.msg.selectExcel}</span>
+        </button>
+      </div>
+    {/if}
     <div
       class="main-pane"
       bind:this={viewportEl}
@@ -183,23 +200,6 @@
       onscroll={handleScroll}
       onwheel={handleWheel}
     >
-      {#if selectedText}
-        <div class="selection-bar" role="toolbar">
-          <button type="button" class="sel-btn" onclick={() => copySelection()}>
-            <Copy size={14} /> <span>{i18n.msg.selectCopy}</span>
-          </button>
-          <button
-            type="button"
-            class="sel-btn"
-            onclick={() => (studio.activeLens = 'annotate')}
-          >
-            <ShieldAlert size={14} /> <span>{i18n.msg.lensAnnotate}</span>
-          </button>
-          <button type="button" class="sel-btn primary" onclick={() => copyTableToExcel()}>
-            <Table2 size={14} /> <span>{i18n.msg.selectExcel}</span>
-          </button>
-        </div>
-      {/if}
 
       <div
         class="pages-stage"
@@ -308,10 +308,12 @@
   }
 
   .selection-bar {
-    position: sticky;
+    position: absolute;
     top: 12px;
+    left: 50%;
+    transform: translateX(-50%);
     z-index: 30;
-    margin: 12px auto 0 auto;
+    margin: 0;
     width: fit-content;
     display: flex;
     align-items: center;

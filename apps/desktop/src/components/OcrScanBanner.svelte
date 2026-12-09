@@ -19,10 +19,6 @@
     const key = `${doc.docId}:${doc.versionBump}`;
     if (key === lastCheckedKey) return;
     lastCheckedKey = key;
-    if (doc.anyStripSliced) {
-      scannedPages = doc.metrics.map((m) => m.page_index);
-      return;
-    }
     let canceled = false;
     void detectScannedPages(doc.path, doc.password)
       .then((pages) => {

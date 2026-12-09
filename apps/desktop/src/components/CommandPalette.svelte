@@ -61,19 +61,19 @@
       id: 'redact',
       label: i18n.msg.redactTitle,
       requiresDoc: true,
-      run: () => (studio.activeLens = 'annotate'),
+      run: () => studio.setLens('annotate'),
     },
     {
       id: 'organize',
       label: i18n.msg.lensOrganize,
       requiresDoc: true,
-      run: () => (studio.activeLens = 'organize'),
+      run: () => studio.setLens('organize'),
     },
     {
       id: 'sign',
       label: i18n.msg.lensSign,
       requiresDoc: true,
-      run: () => (studio.activeLens = 'sign'),
+      run: () => studio.setLens('sign'),
     },
     {
       id: 'compare',
@@ -137,7 +137,7 @@
             id: 'ai-assistant',
             label: i18n.msg.aiTitle,
             requiresDoc: true,
-            run: () => (studio.aiDrawerOpen = !studio.aiDrawerOpen),
+            run: () => studio.toggleAiDrawer(),
           },
         ]
       : []),

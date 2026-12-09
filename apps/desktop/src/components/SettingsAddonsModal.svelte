@@ -3,7 +3,7 @@
   import logoImg from '../assets/zunpdf-logo.png';
   import { i18n } from '../i18n/index.svelte';
   import { openDefaultAppsSettings } from '../lib/ipc';
-  import { checkForAppUpdate, installAddon, listAddons } from '../lib/ipc_phase3';
+  import { checkForAppUpdate, installAddon, installAppUpdate, listAddons } from '../lib/ipc_phase3';
   import { studio } from '../lib/store.svelte';
   import type { AddonId, AddonStatus } from '../lib/types';
 
@@ -12,6 +12,8 @@
   let manifestUrls = $state<Record<string, string>>({});
   let installingId = $state<AddonId | null>(null);
   let updateNote = $state<string | null>(null);
+  let updateAvailable = $state(false);
+  let installingUpdate = $state(false);
   let checkingUpdate = $state(false);
   let appVersion = $state('0.3.0');
   let pressedOutside = false;
@@ -41,7 +43,10 @@
   $effect(() => {
     if (!dialogEl) return;
     if (studio.settingsModalOpen && !dialogEl.open) {
-      updateNote = null;
+      updateAvailable = Boolean(studio.availableUpdateVersion);
+      updateNote = studio.availableUpdateVersion
+        ? i18n.msg.updateFound.replace('{version}', studio.availableUpdateVersion)
+        : null;
       dialogEl.showModal();
       void loadAddons();
       if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
@@ -63,6 +68,8 @@
     checkingUpdate = true;
     try {
       const res = await checkForAppUpdate();
+      updateAvailable = res.available;
+      studio.availableUpdateVersion = res.available ? (res.version ?? null) : null;
       updateNote = res.available
         ? i18n.msg.updateFound.replace('{version}', res.version ?? '')
         : i18n.msg.updateLatest;
@@ -70,6 +77,22 @@
       updateNote = String(err);
     } finally {
       checkingUpdate = false;
+    }
+  }
+
+  async function runInstallUpdate(): Promise<void> {
+    installingUpdate = true;
+    try {
+      const ok = await installAppUpdate();
+      if (ok) {
+        updateAvailable = false;
+        studio.availableUpdateVersion = null;
+        updateNote = i18n.msg.updateRestartReady;
+      }
+    } catch (err) {
+      updateNote = String(err);
+    } finally {
+      installingUpdate = false;
     }
   }
 
@@ -140,9 +163,14 @@
     </div>
 
     <div class="update-row">
-      <button type="button" class="btn-outline" disabled={checkingUpdate} onclick={() => runCheckUpdate()}>
+      <button type="button" class="btn-outline" disabled={checkingUpdate || installingUpdate} onclick={() => runCheckUpdate()}>
         <RefreshCw size={13} /> <span>{i18n.msg.settingsCheckUpdate}</span>
       </button>
+      {#if updateAvailable}
+        <button type="button" class="btn-soft" disabled={installingUpdate} onclick={() => runInstallUpdate()}>
+          <Download size={13} /> <span>{installingUpdate ? i18n.msg.updateInstalling : i18n.msg.updateInstallBtn}</span>
+        </button>
+      {/if}
       {#if updateNote}<span class="update-note">{updateNote}</span>{/if}
     </div>
 

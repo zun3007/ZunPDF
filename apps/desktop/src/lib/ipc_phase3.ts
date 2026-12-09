@@ -249,3 +249,14 @@ export async function checkForAppUpdate(): Promise<{
   if (!update) return { available: false };
   return { available: true, version: update.version, body: update.body ?? undefined };
 }
+
+export async function installAppUpdate(): Promise<boolean> {
+  if (!IS_TAURI_BRIDGE) {
+    return false;
+  }
+  const { check } = await import('@tauri-apps/plugin-updater');
+  const update = await check();
+  if (!update) return false;
+  await update.downloadAndInstall();
+  return true;
+}

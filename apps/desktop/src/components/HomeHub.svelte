@@ -37,7 +37,7 @@
           await studio.openPath(out);
         } else if (typeof window !== 'undefined' && !('__TAURI_INTERNALS__' in window)) {
           await studio.openPath('preview://contract-2026.pdf');
-          studio.activeLens = 'organize';
+          studio.setLens('organize');
         }
         return;
       }
@@ -50,7 +50,7 @@
           return;
         }
         await studio.openPath('preview://contract-2026.pdf');
-        studio.activeLens = 'organize';
+        studio.setLens('organize');
         return;
       }
       if (id === 'compress') {
@@ -64,7 +64,7 @@
         const chosen = await pickPdfFilesDialog();
         const target = chosen[0] ?? 'preview://contract-2026.pdf';
         await studio.openPath(target);
-        studio.activeLens = id;
+        studio.setLens(id);
         return;
       }
       if (id === 'compare') {

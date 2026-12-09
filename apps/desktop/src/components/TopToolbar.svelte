@@ -76,9 +76,7 @@
             class="lens-tab"
             class:selected={studio.activeLens === lens.id}
             aria-selected={studio.activeLens === lens.id}
-            onclick={() => {
-              studio.activeLens = lens.id;
-            }}
+            onclick={() => studio.setLens(lens.id)}
           >
             {i18n.msg[lens.labelKey]}
           </button>
@@ -197,7 +195,7 @@
               {i18n.msg.toolExportOffice}
             </button>
             {#if studio.aiEnabled}
-              <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.aiDrawerOpen = !studio.aiDrawerOpen; }}>
+              <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.toggleAiDrawer(); }}>
                 {i18n.msg.aiTitle}
               </button>
             {/if}
@@ -280,20 +278,15 @@
   }
 
   @media (max-width: 880px) {
-    .primary-cta span {
-      display: none;
-    }
-
-    .lens-tab {
-      padding: 0 8px;
-      font-size: 12px;
-    }
+    .primary-cta span { display: none; }
+    .lens-tab { padding: 0 8px; font-size: 12px; }
   }
-
+  @media (max-width: 760px) {
+    .toolbar { padding: 0 8px; gap: 8px; }
+    .zoom-cluster { display: none; }
+  }
   @media (max-width: 560px) {
-    .palette-label {
-      display: none;
-    }
+    .palette-label { display: none; }
   }
 
   .lens-tab {
@@ -311,7 +304,7 @@
   }
 
   .lens-tab.selected {
-    background-color: var(--bg-paper);
+    background-color: var(--tab-active-bg, var(--bg-paper));
     color: var(--ink);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
   }

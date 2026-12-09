@@ -9,10 +9,9 @@ use genai::{Client, ModelIden, ServiceTarget};
 use serde_json::Value;
 use zunpdf_core::{
     AiChatRequest, AiChatResponse, AiProviderConfig, AiProviderKind, ZunError, ZunResult,
-    resolve_verified_socket_addr, validate_safe_url_str,
 };
 
-use crate::openapi::{build_safe_http_client, execute_custom_openapi_chat, validate_endpoint_url};
+use crate::openapi::{build_safe_http_client, execute_custom_openapi_chat};
 use crate::pii::mask_vietnamese_pii;
 
 fn default_base_url(kind: AiProviderKind) -> Option<&'static str> {
@@ -127,15 +126,22 @@ pub async fn execute_ai_chat(
         ));
     }
     let started = Instant::now();
-    let (effective_context, pii_count) = if req.mask_pii {
-        let preview = mask_vietnamese_pii(&req.document_context, &req.custom_redact_terms);
-        (preview.masked_text, preview.total_redactions)
+    let (effective_context, effective_prompt, pii_count) = if req.mask_pii {
+        let preview_ctx = mask_vietnamese_pii(&req.document_context, &req.custom_redact_terms);
+        let preview_prompt = mask_vietnamese_pii(&req.user_prompt, &req.custom_redact_terms);
+        (
+            preview_ctx.masked_text,
+            preview_prompt.masked_text,
+            preview_ctx.total_redactions + preview_prompt.total_redactions,
+        )
     } else {
-        (req.document_context.clone(), 0)
+        (req.document_context.clone(), req.user_prompt.clone(), 0)
     };
 
     if config.provider == AiProviderKind::CustomOpenApi {
-        let reply = execute_custom_openapi_chat(config, req, &effective_context).await?;
+        let mut safe_req = req.clone();
+        safe_req.user_prompt = effective_prompt;
+        let reply = execute_custom_openapi_chat(config, &safe_req, &effective_context).await?;
         return Ok(AiChatResponse {
             reply_text: reply,
             model_used: config.model.clone(),
@@ -144,19 +150,23 @@ pub async fn execute_ai_chat(
         });
     }
 
+    let raw_target_base = config
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| default_base_url(config.provider))
+        .ok_or_else(|| ZunError::InvalidArgument("Thiếu địa chỉ máy chủ AI".into()))?;
+    let (validated_url, safe_http) = build_safe_http_client(raw_target_base, "ZunPDF-AI/0.3", 120)?;
     let custom_base = config
         .base_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|raw| {
-            let (norm, host, port, is_loopback) = validate_safe_url_str(raw, true)?;
-            let _ = resolve_verified_socket_addr(&host, port, is_loopback)?;
-            let u = validate_endpoint_url(&norm)?;
-            let s = u.to_string();
-            Ok::<String, ZunError>(if s.ends_with('/') { s } else { format!("{s}/") })
-        })
-        .transpose()?;
+        .map(|_| {
+            let s = validated_url.to_string();
+            if s.ends_with('/') { s } else { format!("{s}/") }
+        });
     let adapter = map_adapter_kind(config.provider);
     let api_key = config.api_key.trim().to_string();
     let model_name = config.model.trim().to_string();
@@ -164,6 +174,7 @@ pub async fn execute_ai_chat(
         .then(|| "https://openrouter.ai/api/v1/".to_string());
 
     let client = Client::builder()
+        .with_reqwest(safe_http)
         .with_service_target_resolver_fn(move |mut target: ServiceTarget| {
             target.model = ModelIden::new(adapter, model_name.as_str());
             if !api_key.is_empty() {
@@ -178,11 +189,10 @@ pub async fn execute_ai_chat(
         .map_err(|e| ZunError::InvalidArgument(format!("AI client init failed: {e}")))?;
 
     let combined_user = if effective_context.trim().is_empty() {
-        req.user_prompt.clone()
+        effective_prompt
     } else {
         format!(
-            "Nội dung tài liệu (đã qua duyệt bảo mật):\n{effective_context}\n\nCâu hỏi / Yêu cầu:\n{}",
-            req.user_prompt
+            "Nội dung tài liệu (đã qua duyệt bảo mật):\n{effective_context}\n\nCâu hỏi / Yêu cầu:\n{effective_prompt}",
         )
     };
     let mut chat_req = ChatRequest::new(vec![ChatMessage::user(combined_user)]);

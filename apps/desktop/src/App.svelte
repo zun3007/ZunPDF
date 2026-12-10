@@ -98,6 +98,14 @@
       for (const p of paths) {
         void studio.openPath(p);
       }
+      if (
+        paths.length === 0 &&
+        typeof window !== 'undefined' &&
+        !('__TAURI_INTERNALS__' in window) &&
+        window.location.search.includes('demo=1')
+      ) {
+        void studio.openPath('preview://contract-2026.pdf');
+      }
     });
 
     let unlistenFns: Array<() => void> = [];

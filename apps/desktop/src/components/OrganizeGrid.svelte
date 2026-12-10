@@ -1,25 +1,19 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import { flip } from 'svelte/animate';
+  import { cubicOut } from 'svelte/easing';
+  import { scale } from 'svelte/transition';
   import {
-    ArrowLeft,
-    ArrowRight,
-    FilePlus2,
-    ImagePlus,
-    RotateCw,
-    Save,
-    Trash2,
-    Undo2,
+    ArrowLeft, Copy, FileDown, FilePlus2, FileSpreadsheet, ImagePlus,
+    Minimize2, RotateCw, Save, Sparkles, Trash2, Undo2,
   } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
   import { pageCanvasAction } from '../lib/canvas_action';
   import { closeDocument, openDocument, pickPdfFilesDialog } from '../lib/ipc';
   import {
-    cleanupTempPdf,
-    imagesToTempPdf,
-    organizeDocument,
-    pickImageFilesDialog,
-    pickSavePdfDialog,
+    cleanupTempPdf, imagesToTempPdf, organizeDocument, pickImageFilesDialog, pickSavePdfDialog,
   } from '../lib/ipc_office';
+  import { findCardUidUnderPointer, reorderListByUid } from '../lib/organize_dnd';
   import { studio } from '../lib/store.svelte';
   import type { PageOpSpec } from '../lib/types';
 
@@ -33,14 +27,22 @@
     label: string;
   }
 
+  type CardSize = 'sm' | 'md' | 'lg';
+  const SIZE_DPI: Record<CardSize, number> = { sm: 96, md: 120, lg: 150 };
+
   let items = $state<OrganizeCard[]>([]);
+  let selectedUids = $state<Set<string>>(new Set());
+  let cardSize = $state<CardSize>('md');
   let lastInitDocKey = '';
-  let dragUid = $state<string | null>(null);
+  let draggingUid = $state<string | null>(null);
+  let pendingDrag: { uid: string; startX: number; startY: number } | null = null;
   let saving = $state(false);
   let extOpenedDocIds: number[] = [];
   let extTempPaths: string[] = [];
 
   const doc = $derived(studio.activeDoc);
+  const activeCount = $derived(items.filter((it) => !it.deleted).length);
+  const selectedCount = $derived(selectedUids.size);
 
   async function releaseExternalDocs(): Promise<void> {
     const staleIds = extOpenedDocIds.splice(0, extOpenedDocIds.length);
@@ -68,6 +70,7 @@
   function resetDraft(): void {
     if (!doc) return;
     void releaseExternalDocs();
+    selectedUids = new Set();
     lastInitDocKey = `${doc.docId}:${doc.pageCount}`;
     items = buildInitialCards(doc.docId, doc.pageCount);
   }
@@ -76,50 +79,109 @@
     if (!doc) {
       void releaseExternalDocs();
       items = [];
+      selectedUids = new Set();
       lastInitDocKey = '';
       return;
     }
     const key = `${doc.docId}:${doc.pageCount}`;
-    if (key !== lastInitDocKey) {
-      if (studio.activeLens !== 'organize') return;
+    if (key !== lastInitDocKey && studio.activeLens === 'organize') {
       void releaseExternalDocs();
+      selectedUids = new Set();
       lastInitDocKey = key;
       items = buildInitialCards(doc.docId, doc.pageCount);
     }
   });
 
-  const activeCount = $derived(items.filter((it) => !it.deleted).length);
+  function startPointerCandidate(e: PointerEvent, uid: string): void {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement | null)?.closest('button, input, label')) return;
+    pendingDrag = { uid, startX: e.clientX, startY: e.clientY };
+  }
+
+  function handleWindowPointerMove(e: PointerEvent): void {
+    if (!pendingDrag && !draggingUid) return;
+    if (pendingDrag && !draggingUid) {
+      if (Math.hypot(e.clientX - pendingDrag.startX, e.clientY - pendingDrag.startY) < 6) return;
+      draggingUid = pendingDrag.uid;
+    }
+    if (!draggingUid) return;
+    const hoverUid = findCardUidUnderPointer(e.clientX, e.clientY);
+    if (hoverUid && hoverUid !== draggingUid) {
+      items = reorderListByUid(items, draggingUid, hoverUid);
+    }
+  }
+
+  function endPointerDrag(): void {
+    pendingDrag = null;
+    draggingUid = null;
+  }
+
+  function toggleSelect(uid: string): void {
+    const next = new Set(selectedUids);
+    if (next.has(uid)) next.delete(uid);
+    else next.add(uid);
+    selectedUids = next;
+  }
 
   function moveCard(uid: string, delta: number): void {
     const idx = items.findIndex((it) => it.uid === uid);
     const next = idx + delta;
     if (idx < 0 || next < 0 || next >= items.length) return;
-    const copy = [...items];
-    const [picked] = copy.splice(idx, 1);
-    copy.splice(next, 0, picked);
-    items = copy;
+    items = reorderListByUid(items, uid, items[next].uid);
   }
 
-  function handleDropOn(targetUid: string): void {
-    if (!dragUid || dragUid === targetUid) return;
-    const from = items.findIndex((it) => it.uid === dragUid);
-    const to = items.findIndex((it) => it.uid === targetUid);
-    dragUid = null;
-    if (from < 0 || to < 0) return;
+  function duplicateCard(uid: string): void {
+    const idx = items.findIndex((it) => it.uid === uid);
+    if (idx < 0) return;
+    const src = items[idx];
+    const clone: OrganizeCard = { ...src, uid: `${src.uid}-dup-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, deleted: false };
     const copy = [...items];
-    const [picked] = copy.splice(from, 1);
-    copy.splice(to, 0, picked);
+    copy.splice(idx + 1, 0, clone);
     items = copy;
   }
 
   function rotateCard(uid: string): void {
-    items = items.map((it) =>
-      it.uid === uid ? { ...it, rotateDelta: (it.rotateDelta + 90) % 360 } : it,
-    );
+    items = items.map((it) => (it.uid === uid ? { ...it, rotateDelta: (it.rotateDelta + 90) % 360 } : it));
   }
 
   function toggleDelete(uid: string): void {
     items = items.map((it) => (it.uid === uid ? { ...it, deleted: !it.deleted } : it));
+  }
+
+  function batchRotateSelected(): void {
+    items = items.map((it) => (selectedUids.has(it.uid) ? { ...it, rotateDelta: (it.rotateDelta + 90) % 360 } : it));
+  }
+
+  function batchDeleteSelected(): void {
+    items = items.map((it) => (selectedUids.has(it.uid) ? { ...it, deleted: true } : it));
+    selectedUids = new Set();
+  }
+
+  async function saveSubset(cards: OrganizeCard[], defaultPrefix: string): Promise<void> {
+    if (!doc || cards.length === 0) return;
+    const outPath = await pickSavePdfDialog(`${defaultPrefix}-${doc.title}`);
+    if (!outPath) return;
+    saving = true;
+    try {
+      const ops: PageOpSpec[] = cards.map((it) => ({
+        source_path: it.sourcePath,
+        source_page_index: it.sourcePageIndex,
+        rotate_delta: it.rotateDelta,
+      }));
+      await organizeDocument(doc.path, ops, outPath, doc.password);
+      await releaseExternalDocs();
+      lastInitDocKey = '';
+      if (!outPath.startsWith('preview://')) {
+        await studio.openOrReloadPath(outPath, doc.password);
+      } else {
+        studio.showToast(`${i18n.msg.organizeSave}: ${ops.length} ${i18n.msg.pageLabel.toLowerCase()}`);
+      }
+      studio.setLens('read');
+    } catch (err) {
+      studio.showToast(String(err));
+    } finally {
+      saving = false;
+    }
   }
 
   async function handleInsertPdf(): Promise<void> {
@@ -148,9 +210,7 @@
         studio.showToast(String(err));
       }
     }
-    if (appended.length > 0) {
-      items = [...items, ...appended];
-    }
+    if (appended.length > 0) items = [...items, ...appended];
   }
 
   async function handleAddImages(): Promise<void> {
@@ -177,36 +237,9 @@
       studio.showToast(String(err));
     }
   }
-
-  async function handleSaveOrganized(): Promise<void> {
-    if (!doc || activeCount === 0) return;
-    const outPath = await pickSavePdfDialog(`organized-${doc.title}`);
-    if (!outPath) return;
-    saving = true;
-    try {
-      const ops: PageOpSpec[] = items
-        .filter((it) => !it.deleted)
-        .map((it) => ({
-          source_path: it.sourcePath,
-          source_page_index: it.sourcePageIndex,
-          rotate_delta: it.rotateDelta,
-        }));
-      await organizeDocument(doc.path, ops, outPath, doc.password);
-      await releaseExternalDocs();
-      lastInitDocKey = '';
-      if (!outPath.startsWith('preview://')) {
-        await studio.openOrReloadPath(outPath, doc.password);
-      } else {
-        studio.showToast(`${i18n.msg.organizeSave}: ${ops.length} ${i18n.msg.pageLabel.toLowerCase()}`);
-      }
-      studio.activeLens = 'read';
-    } catch (err) {
-      studio.showToast(String(err));
-    } finally {
-      saving = false;
-    }
-  }
 </script>
+
+<svelte:window onpointermove={handleWindowPointerMove} onpointerup={endPointerDrag} onpointercancel={endPointerDrag} />
 
 {#if doc}
   <section class="organize-workspace" aria-label={i18n.msg.lensOrganize}>
@@ -214,54 +247,78 @@
       <div class="bar-meta">
         <strong>{i18n.msg.qaOrganize}</strong>
         <span class="tabular-nums">
-          {i18n.msg.organizeActiveCount
-            .replace('{active}', String(activeCount))
-            .replace('{total}', String(items.length))}
+          {i18n.msg.organizeActiveCount.replace('{active}', String(activeCount)).replace('{total}', String(items.length))}
         </span>
+        <span class="hint-chip">{i18n.msg.organizeDragHint}</span>
       </div>
+
       <div class="bar-actions">
-        <button type="button" class="btn-outline" onclick={() => resetDraft()}>
-          <Undo2 size={15} />
-          <span>{i18n.msg.organizeReset}</span>
-        </button>
-        <button type="button" class="btn-outline" onclick={() => handleInsertPdf()}>
-          <FilePlus2 size={15} />
-          <span>{i18n.msg.organizeInsertPdf}</span>
-        </button>
-        <button type="button" class="btn-outline" onclick={() => handleAddImages()}>
-          <ImagePlus size={15} />
-          <span>{i18n.msg.organizeAddImages}</span>
-        </button>
-        <button
-          type="button"
-          class="btn-primary"
-          disabled={saving || activeCount === 0}
-          onclick={() => handleSaveOrganized()}
-        >
-          <Save size={15} />
-          <span>{i18n.msg.organizeSave}</span>
+        <div class="size-seg" role="group" aria-label={i18n.msg.organizeSizeMd}>
+          {#each (['sm', 'md', 'lg'] as const) as sz}
+            <button type="button" class="seg-chip" class:selected={cardSize === sz} onclick={() => (cardSize = sz)}>
+              {sz === 'sm' ? i18n.msg.organizeSizeSm : sz === 'md' ? i18n.msg.organizeSizeMd : i18n.msg.organizeSizeLg}
+            </button>
+          {/each}
+        </div>
+        <button type="button" class="btn-outline" onclick={() => resetDraft()}><Undo2 size={14} /><span>{i18n.msg.organizeReset}</span></button>
+        <button type="button" class="btn-outline" onclick={() => handleInsertPdf()}><FilePlus2 size={14} /><span>{i18n.msg.organizeInsertPdf}</span></button>
+        <button type="button" class="btn-outline" onclick={() => handleAddImages()}><ImagePlus size={14} /><span>{i18n.msg.organizeAddImages}</span></button>
+        <button type="button" class="btn-outline" onclick={() => { studio.toolsModalTab = 'watermark'; studio.toolsModalOpen = true; }}><Sparkles size={14} /><span>{i18n.msg.organizeToolsBtn}</span></button>
+        <button type="button" class="btn-outline" onclick={() => (studio.compressModalOpen = true)}><Minimize2 size={14} /><span>{i18n.msg.organizeCompressBtn}</span></button>
+        <button type="button" class="btn-outline" onclick={() => { studio.toolsModalTab = 'export'; studio.toolsModalOpen = true; }}><FileSpreadsheet size={14} /><span>{i18n.msg.organizeExportBtn}</span></button>
+        <button type="button" class="btn-primary" disabled={saving || activeCount === 0} onclick={() => saveSubset(items.filter((i) => !i.deleted), 'organized')}>
+          <Save size={14} /><span>{i18n.msg.organizeSave}</span>
         </button>
       </div>
     </header>
 
+    {#if selectedCount > 0}
+      <div class="batch-strip">
+        <strong>{i18n.msg.organizeClearSelection.replace('{count}', String(selectedCount))}</strong>
+        <button type="button" class="btn-outline" onclick={() => batchRotateSelected()}><RotateCw size={13} /><span>{i18n.msg.organizeRotateSelected}</span></button>
+        <button type="button" class="btn-outline" onclick={() => batchDeleteSelected()}><Trash2 size={13} /><span>{i18n.msg.organizeDeleteSelected}</span></button>
+        <button type="button" class="btn-primary" disabled={saving} onclick={() => saveSubset(items.filter((i) => selectedUids.has(i.uid) && !i.deleted), 'extracted')}>
+          <FileDown size={13} /><span>{i18n.msg.organizeExtractSelected}</span>
+        </button>
+        <button type="button" class="btn-outline" onclick={() => (selectedUids = new Set())}>{i18n.msg.cancel}</button>
+      </div>
+    {/if}
+
     <div class="grid-scroll">
-      <div class="page-grid">
+      <div class="page-grid" class:size-sm={cardSize === 'sm'} class:size-lg={cardSize === 'lg'}>
         {#each items as card, idx (card.uid)}
           <article
+            data-card-uid={card.uid}
             class="page-card"
             class:deleted={card.deleted}
-            draggable={true}
-            ondragstart={() => (dragUid = card.uid)}
-            ondragover={(e) => e.preventDefault()}
-            ondrop={() => handleDropOn(card.uid)}
+            class:is-dragging={draggingUid === card.uid}
+            class:is-selected={selectedUids.has(card.uid)}
+            animate:flip={{ duration: 220, easing: cubicOut }}
+            in:scale={{ duration: 170, start: 0.94 }}
+            onpointerdown={(e) => startPointerCandidate(e, card.uid)}
+            ondblclick={() => {
+              if (!card.sourcePath && doc) {
+                doc.currentPage = card.sourcePageIndex;
+                studio.setLens('read');
+              }
+            }}
           >
             <div class="thumb-frame">
+              <label class="card-select" title={i18n.msg.organizeSelectPage}>
+                <input
+                  type="checkbox"
+                  aria-label={`${i18n.msg.organizeSelectPage} ${idx + 1}`}
+                  checked={selectedUids.has(card.uid)}
+                  onchange={() => toggleSelect(card.uid)}
+                />
+              </label>
+              <span class="page-badge tabular-nums">#{idx + 1}</span>
               <canvas
                 class="thumb-canvas"
                 use:pageCanvasAction={{
                   docId: card.sourceDocId,
                   pageIndex: card.sourcePageIndex,
-                  dpi: 60,
+                  dpi: SIZE_DPI[cardSize],
                   version: doc.versionBump,
                   rotation: card.rotateDelta,
                   priority: 0,
@@ -271,48 +328,11 @@
             <div class="card-footer">
               <span class="card-title tabular-nums">#{idx + 1} · {card.label}</span>
               <div class="card-controls">
-                <button
-                  type="button"
-                  class="mini-btn"
-                  disabled={idx === 0}
-                  onclick={() => moveCard(card.uid, -1)}
-                  title={i18n.msg.organizeMoveLeft}
-                  aria-label={i18n.msg.organizeMoveLeft}
-                >
-                  <ArrowLeft size={14} />
-                </button>
-                <button
-                  type="button"
-                  class="mini-btn"
-                  disabled={idx === items.length - 1}
-                  onclick={() => moveCard(card.uid, 1)}
-                  title={i18n.msg.organizeMoveRight}
-                  aria-label={i18n.msg.organizeMoveRight}
-                >
-                  <ArrowRight size={14} />
-                </button>
-                <button
-                  type="button"
-                  class="mini-btn"
-                  onclick={() => rotateCard(card.uid)}
-                  title={i18n.msg.organizeRotate}
-                  aria-label={i18n.msg.organizeRotate}
-                >
-                  <RotateCw size={14} />
-                </button>
-                <button
-                  type="button"
-                  class="mini-btn"
-                  class:danger={!card.deleted}
-                  onclick={() => toggleDelete(card.uid)}
-                  title={card.deleted ? i18n.msg.organizeRestore : i18n.msg.organizeDelete}
-                  aria-label={card.deleted ? i18n.msg.organizeRestore : i18n.msg.organizeDelete}
-                >
-                  {#if card.deleted}
-                    <Undo2 size={14} />
-                  {:else}
-                    <Trash2 size={14} />
-                  {/if}
+                <button type="button" class="mini-btn" disabled={idx === 0} onclick={() => moveCard(card.uid, -1)} title={i18n.msg.organizeMoveLeft} aria-label={i18n.msg.organizeMoveLeft}><ArrowLeft size={14} /></button>
+                <button type="button" class="mini-btn" onclick={() => duplicateCard(card.uid)} title={i18n.msg.organizeDuplicate} aria-label={i18n.msg.organizeDuplicate}><Copy size={14} /></button>
+                <button type="button" class="mini-btn" onclick={() => rotateCard(card.uid)} title={i18n.msg.organizeRotate} aria-label={i18n.msg.organizeRotate}><RotateCw size={14} /></button>
+                <button type="button" class="mini-btn" class:danger={!card.deleted} onclick={() => toggleDelete(card.uid)} title={card.deleted ? i18n.msg.organizeRestore : i18n.msg.organizeDelete} aria-label={card.deleted ? i18n.msg.organizeRestore : i18n.msg.organizeDelete}>
+                  {#if card.deleted}<Undo2 size={14} />{:else}<Trash2 size={14} />{/if}
                 </button>
               </div>
             </div>
@@ -325,29 +345,43 @@
 
 <style>
   .organize-workspace { flex: 1; min-width: 0; display: flex; flex-direction: column; background-color: var(--bg-desk); overflow: hidden; }
-  .organize-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 18px; background-color: var(--bg-chrome); border-bottom: 1px solid var(--border); }
-  .bar-meta { display: flex; align-items: baseline; gap: 12px; }
+  .organize-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 16px; background-color: var(--bg-chrome); border-bottom: 1px solid var(--border); }
+  .bar-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   .bar-meta strong { font-size: 13.5px; }
   .bar-meta span { font-size: 12px; color: var(--ink-muted); }
-  .bar-actions { display: flex; align-items: center; gap: 8px; }
+  .hint-chip { padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent) !important; font-weight: 500; }
+  .bar-actions, .batch-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .batch-strip { padding: 8px 16px; background: var(--accent-soft); border-bottom: 1px solid var(--accent); font-size: 12px; }
+  .size-seg { display: inline-flex; padding: 2px; border-radius: 7px; background: var(--bg-desk); border: 1px solid var(--border); gap: 2px; }
+  .seg-chip { height: 26px; padding: 0 9px; border: none; border-radius: 5px; background: transparent; color: var(--ink-muted); font-size: 11.5px; font-weight: 600; cursor: pointer; }
+  .seg-chip.selected { background: var(--tab-active-bg, var(--bg-paper)); color: var(--ink); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); }
   .grid-scroll { flex: 1; overflow-y: auto; padding: 20px; }
-  .page-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(176px, 1fr)); gap: 16px; }
-  .page-card { display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: 10px; border: 1px solid var(--border); background-color: var(--bg-chrome); cursor: grab; transition: border-color 140ms ease, opacity 140ms ease; }
-  .page-card:hover { border-color: var(--accent); }
+  .page-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(256px, 1fr)); gap: 18px; }
+  .page-grid.size-sm { grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); gap: 14px; }
+  .page-grid.size-lg { grid-template-columns: repeat(auto-fill, minmax(336px, 1fr)); gap: 22px; }
+  .page-card { position: relative; display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: 12px; border: 1.5px solid var(--border); background-color: var(--bg-chrome); cursor: grab; touch-action: none; transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 160ms ease, border-color 140ms ease, opacity 140ms ease; }
+  .page-card:hover { border-color: var(--accent); transform: translateY(-2px); box-shadow: var(--shadow-paper); }
+  .page-card.is-dragging { cursor: grabbing; transform: scale(1.03); border-color: var(--accent); box-shadow: var(--shadow-float); z-index: 20; opacity: 0.92; }
+  .page-card.is-selected { border-color: var(--accent); background: var(--accent-soft); }
   .page-card.deleted { opacity: 0.45; border-style: dashed; }
-  .thumb-frame { height: 170px; display: flex; align-items: center; justify-content: center; background-color: var(--bg-desk); border-radius: 6px; overflow: hidden; padding: 6px; }
-  .thumb-canvas { max-width: 100%; max-height: 100%; background-color: var(--bg-paper); box-shadow: var(--shadow-paper); }
+  .thumb-frame { position: relative; height: 320px; display: flex; align-items: center; justify-content: center; background-color: var(--bg-desk); border-radius: 8px; overflow: hidden; padding: 10px; }
+  .size-sm .thumb-frame { height: 228px; }
+  .size-lg .thumb-frame { height: 420px; }
+  .card-select { position: absolute; top: 8px; left: 8px; z-index: 3; width: 24px; height: 24px; border-radius: 6px; background: var(--bg-chrome); border: 1px solid var(--border); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+  .page-badge { position: absolute; top: 8px; right: 8px; z-index: 3; padding: 2px 7px; border-radius: 6px; background: var(--bg-chrome); border: 1px solid var(--border); font-size: 11px; font-weight: 600; color: var(--ink); }
+  .thumb-canvas { max-width: 100%; max-height: 100%; background-color: var(--bg-paper); box-shadow: var(--shadow-paper); pointer-events: none; }
   .card-footer { display: flex; flex-direction: column; gap: 8px; }
-  .card-title { font-size: 11.5px; color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .card-controls { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .mini-btn { width: 30px; height: 28px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--border); border-radius: 6px; background-color: var(--bg-desk); color: var(--ink-muted); cursor: pointer; }
-  .mini-btn:hover:not(:disabled) { color: var(--ink); border-color: var(--border-strong); }
+  .card-title { font-size: 12px; font-weight: 500; color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .card-controls { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .mini-btn { height: 30px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--border); border-radius: 7px; background-color: var(--bg-desk); color: var(--ink-muted); cursor: pointer; transition: background-color 120ms ease, color 120ms ease; }
+  .mini-btn:hover:not(:disabled) { color: var(--ink); border-color: var(--border-strong); background: var(--bg-chrome); }
   .mini-btn:disabled { opacity: 0.35; cursor: not-allowed; }
   .mini-btn.danger:hover { color: var(--danger); border-color: var(--danger); }
-  .btn-outline, .btn-primary { height: 32px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; white-space: nowrap; }
+  .btn-outline, .btn-primary { height: 32px; padding: 0 11px; border-radius: 8px; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap; }
   .btn-outline { border: 1px solid var(--border-strong); background-color: var(--bg-chrome); color: var(--ink); }
   .btn-outline:hover { background-color: var(--bg-desk); }
   .btn-primary { border: none; background-color: var(--accent); color: var(--accent-ink); }
   .btn-primary:hover:not(:disabled) { background-color: var(--accent-hover); }
   .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+  @media (prefers-reduced-motion: reduce) { .page-card { transition: none; } }
 </style>

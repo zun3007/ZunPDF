@@ -287,6 +287,56 @@ fn stream_download_bounded(
     }))
 }
 
+/// Official HTTPS manifest URLs for one-click automatic add-on installation.
+#[must_use]
+pub fn default_addon_manifest_url(id: AddonId) -> &'static str {
+    match id {
+        AddonId::OcrVietnamesePack => {
+            "https://github.com/zun3007/ZunPDF/releases/download/addons-v1/addon-ocr-vi-win-x64.json"
+        }
+        AddonId::InteractiveFormsV8 => {
+            "https://github.com/zun3007/ZunPDF/releases/download/addons-v1/addon-pdfium-v8-win-x64.json"
+        }
+    }
+}
+
+fn fetch_with_safe_redirects(
+    raw_url: &str,
+    hops_left: u8,
+    label: &str,
+) -> ZunResult<reqwest::blocking::Response> {
+    let (parsed, client) = build_addon_http_client(raw_url)?;
+    let resp = client.get(parsed.clone()).send().map_err(|e| {
+        ZunError::InvalidArgument(format!("Tải {label} thất bại: {}", e.without_url()))
+    })?;
+    if resp.status().is_redirection() {
+        if hops_left == 0 {
+            return Err(ZunError::InvalidArgument(format!(
+                "Quá nhiều chuyển hướng khi tải {label}"
+            )));
+        }
+        let loc = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                ZunError::InvalidArgument(format!("Thiếu địa chỉ chuyển hướng khi tải {label}"))
+            })?;
+        let next = parsed
+            .join(loc)
+            .map_err(|e| ZunError::InvalidArgument(format!("Chuyển hướng không hợp lệ: {e}")))?;
+        let (safe_next, _, _, is_loopback) = validate_safe_url_str(next.as_str(), false)?;
+        if is_loopback {
+            return Err(ZunError::InvalidArgument(format!(
+                "Chặn chuyển hướng tới máy cục bộ khi tải {label}"
+            )));
+        }
+        return fetch_with_safe_redirects(&safe_next, hops_left - 1, label);
+    }
+    resp.error_for_status()
+        .map_err(|e| ZunError::InvalidArgument(format!("HTTP lỗi {label}: {}", e.without_url())))
+}
+
 fn download_and_verify_item(dest_dir: &Path, id: AddonId, item: &AddonRemoteFile) -> ZunResult<()> {
     if !is_valid_sha256_hex(&item.sha256) {
         return Err(ZunError::InvalidArgument(format!(
@@ -304,20 +354,9 @@ fn download_and_verify_item(dest_dir: &Path, id: AddonId, item: &AddonRemoteFile
         )));
     }
 
-    let (file_url, file_client) = build_addon_http_client(&item.url)?;
     let final_path = dest_dir.join(safe_name);
     let tmp_path = dest_dir.join(format!("{safe_name}.{}.tmp", std::process::id()));
-
-    let resp = file_client
-        .get(file_url)
-        .send()
-        .map_err(|e| {
-            ZunError::InvalidArgument(format!("Tải {safe_name} thất bại: {}", e.without_url()))
-        })?
-        .error_for_status()
-        .map_err(|e| {
-            ZunError::InvalidArgument(format!("HTTP error {safe_name}: {}", e.without_url()))
-        })?;
+    let resp = fetch_with_safe_redirects(&item.url, 4, safe_name)?;
 
     let actual_sha = stream_download_bounded(resp, &tmp_path, MAX_ADDON_FILE_BYTES, safe_name)?;
     if !actual_sha.eq_ignore_ascii_case(item.sha256.trim()) {
@@ -329,7 +368,7 @@ fn download_and_verify_item(dest_dir: &Path, id: AddonId, item: &AddonRemoteFile
     atomic_replace_file(&tmp_path, &final_path)
 }
 
-/// Download and SHA-256-verify add-on files from a JSON manifest URL into the local add-ons directory.
+/// Download and SHA-256-verify add-on files from `manifest_url` (or official default pack if empty).
 pub fn install_addon_from_manifest(id: AddonId, manifest_url: &str) -> ZunResult<AddonStatus> {
     let subdir = match id {
         AddonId::OcrVietnamesePack => "ocr",
@@ -338,23 +377,14 @@ pub fn install_addon_from_manifest(id: AddonId, manifest_url: &str) -> ZunResult
     let dest_dir = resolve_addons_root().join(subdir);
     std::fs::create_dir_all(&dest_dir)?;
 
-    let url_owned = manifest_url.to_string();
+    let resolved = if manifest_url.trim().is_empty() {
+        default_addon_manifest_url(id).to_string()
+    } else {
+        manifest_url.trim().to_string()
+    };
     let dir_owned = dest_dir.clone();
     std::thread::spawn(move || -> ZunResult<()> {
-        let (parsed_manifest, manifest_client) = build_addon_http_client(&url_owned)?;
-        let manifest_resp = manifest_client
-            .get(parsed_manifest)
-            .send()
-            .map_err(|e| {
-                ZunError::InvalidArgument(format!(
-                    "Tải thông tin gói thất bại: {}",
-                    e.without_url()
-                ))
-            })?
-            .error_for_status()
-            .map_err(|e| {
-                ZunError::InvalidArgument(format!("Máy chủ trả lỗi: {}", e.without_url()))
-            })?;
+        let manifest_resp = fetch_with_safe_redirects(&resolved, 4, "manifest")?;
         let manifest_tmp = dir_owned.join(format!(".manifest.{}.tmp", std::process::id()));
         let _ =
             stream_download_bounded(manifest_resp, &manifest_tmp, MAX_MANIFEST_BYTES, "manifest")?;
@@ -375,4 +405,17 @@ pub fn install_addon_from_manifest(id: AddonId, manifest_url: &str) -> ZunResult
         .into_iter()
         .find(|s| s.id == id)
         .ok_or_else(|| ZunError::InvalidArgument("Không cập nhật được trạng thái gói".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_manifest_urls_are_https_and_ssrf_redirects_are_blocked() {
+        assert!(default_addon_manifest_url(AddonId::OcrVietnamesePack).starts_with("https://"));
+        assert!(default_addon_manifest_url(AddonId::InteractiveFormsV8).starts_with("https://"));
+        assert!(fetch_with_safe_redirects("http://169.254.169.254/latest", 2, "test").is_err());
+        assert!(fetch_with_safe_redirects("file:///etc/passwd", 2, "test").is_err());
+    }
 }

@@ -2,7 +2,7 @@
   import { ScanText, X } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
   import { pickSavePdfDialog } from '../lib/ipc_office';
-  import { listAddons, runOcrDocument } from '../lib/ipc_phase3';
+  import { installAddon, listAddons, runOcrDocument } from '../lib/ipc_phase3';
   import { studio } from '../lib/store.svelte';
   import type { AddonStatus, OcrDocumentReport } from '../lib/types';
 
@@ -11,6 +11,7 @@
   let autoRotate = $state(true);
   let deskew = $state(true);
   let running = $state(false);
+  let installingPack = $state(false);
   let ocrPackReady = $state(true);
   let errorMsg = $state<string | null>(null);
   let report = $state<OcrDocumentReport | null>(null);
@@ -46,6 +47,20 @@
 
   function close(): void {
     studio.ocrModalOpen = false;
+  }
+
+  async function installOcrPackNow(): Promise<void> {
+    installingPack = true;
+    errorMsg = null;
+    try {
+      const updated = await installAddon('OcrVietnamesePack', '');
+      ocrPackReady = Boolean(updated.installed);
+      if (ocrPackReady) studio.showToast(i18n.msg.addonInstalledOk);
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      installingPack = false;
+    }
   }
 
   async function startOcr(): Promise<void> {
@@ -101,8 +116,8 @@
     {#if !ocrPackReady}
       <div class="pack-warn">
         <span>{i18n.msg.ocrPackMissingHint}</span>
-        <button type="button" class="btn-soft" onclick={() => { close(); studio.settingsModalOpen = true; }}>
-          {i18n.msg.ocrOpenAddons}
+        <button type="button" class="btn-soft" disabled={installingPack} onclick={() => installOcrPackNow()}>
+          {installingPack ? i18n.msg.addonInstalling : i18n.msg.ocrQuickInstallBtn}
         </button>
       </div>
     {/if}
@@ -147,6 +162,7 @@
   .modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--border); }
   .btn-soft, .btn-outline, .btn-primary { height: 32px; padding: 0 12px; border-radius: 7px; font-size: 12.5px; font-weight: 600; cursor: pointer; }
   .btn-soft { border: 1px solid var(--accent); background: var(--accent-soft); color: var(--accent); align-self: flex-start; }
+  .btn-soft:disabled { opacity: 0.45; cursor: not-allowed; }
   .btn-outline { border: 1px solid var(--border-strong); background: transparent; color: var(--ink); }
   .btn-primary { border: none; background: var(--accent); color: var(--accent-ink); }
   .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }

@@ -105,6 +105,21 @@ fn image_to_nchw_tensor(rgb: &RgbImage) -> ZunResult<Tensor<f32>> {
         .map_err(|e| ZunError::InvalidArgument(format!("ONNX tensor alloc error: {e}")))
 }
 
+fn image_to_rec_nchw_tensor(rgb: &RgbImage) -> ZunResult<Tensor<f32>> {
+    let (w, h) = rgb.dimensions();
+    let mut arr = Array4::<f32>::zeros((1, 3, h as usize, w as usize));
+    for y in 0..h {
+        for x in 0..w {
+            let p = rgb.get_pixel(x, y).0;
+            arr[[0, 0, y as usize, x as usize]] = (f32::from(p[2]) / 255.0 - 0.5) / 0.5;
+            arr[[0, 1, y as usize, x as usize]] = (f32::from(p[1]) / 255.0 - 0.5) / 0.5;
+            arr[[0, 2, y as usize, x as usize]] = (f32::from(p[0]) / 255.0 - 0.5) / 0.5;
+        }
+    }
+    Tensor::from_array(arr)
+        .map_err(|e| ZunError::InvalidArgument(format!("ONNX rec tensor alloc error: {e}")))
+}
+
 fn extract_boxes_from_prob_map(
     prob: &[f32],
     w: usize,
@@ -241,7 +256,7 @@ impl OcrRuntimeSession {
             let rec_rgb = line_crop
                 .resize_exact(target_w, 48, FilterType::Triangle)
                 .to_rgb8();
-            let rec_in = image_to_nchw_tensor(&rec_rgb)?;
+            let rec_in = image_to_rec_nchw_tensor(&rec_rgb)?;
             let rec_out = self
                 .rec_sess
                 .run(ort::inputs![rec_in])

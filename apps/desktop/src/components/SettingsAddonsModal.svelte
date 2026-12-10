@@ -96,15 +96,10 @@
     }
   }
 
-  async function triggerAddonInstall(id: AddonId): Promise<void> {
-    const url = manifestUrls[id]?.trim();
-    if (!url) {
-      studio.showToast(i18n.msg.addonManifestHint);
-      return;
-    }
+  async function triggerAddonInstall(id: AddonId, customUrl = ''): Promise<void> {
     installingId = id;
     try {
-      const updated = await installAddon(id, url);
+      const updated = await installAddon(id, customUrl.trim());
       addons = addons.map((a) => (a.id === id ? updated : a));
       studio.showToast(i18n.msg.addonInstalledOk);
     } catch (err) {
@@ -179,22 +174,53 @@
       {#each addons as pack (pack.id)}
         <div class="addon-card">
           <div class="addon-top">
-            <strong>{pack.id === 'OcrVietnamesePack' ? i18n.msg.addonOcrName : i18n.msg.addonFormsName}</strong>
-            <span class="addon-badge" class:ok={pack.installed}>
-              {pack.installed ? `${pack.size_mb.toFixed(1)} MB` : i18n.msg.addonNotInstalled}
-            </span>
-          </div>
-          <p class="addon-note">{addonDescription(pack)}</p>
-          {#if !pack.installed}
-            <div class="addon-install-row">
-              <input type="url" class="field-in" bind:value={manifestUrls[pack.id]} placeholder={i18n.msg.addonManifestPlaceholder} aria-label={i18n.msg.addonManifestPlaceholder} />
-              <button type="button" class="btn-soft" disabled={installingId === pack.id} onclick={() => triggerAddonInstall(pack.id)}>
-                <Download size={13} /> <span>{i18n.msg.addonInstallBtn}</span>
-              </button>
+            <div class="addon-meta">
+              <strong>{pack.id === 'OcrVietnamesePack' ? i18n.msg.addonOcrName : i18n.msg.addonFormsName}</strong>
+              <p class="addon-note">{addonDescription(pack)}</p>
             </div>
-          {/if}
+            {#if pack.installed}
+              <span class="addon-badge ok">{pack.size_mb.toFixed(1)} MB</span>
+            {:else}
+              <button
+                type="button"
+                class="btn-soft"
+                disabled={installingId !== null}
+                onclick={() => triggerAddonInstall(pack.id)}
+              >
+                <Download size={13} />
+                <span>{installingId === pack.id ? i18n.msg.addonInstalling : i18n.msg.addonAutoInstallBtn}</span>
+              </button>
+            {/if}
+          </div>
         </div>
       {/each}
+
+      {#if addons.some((a) => !a.installed)}
+        <details class="adv-details">
+          <summary>{i18n.msg.addonAdvancedToggle}</summary>
+          <div class="adv-body">
+            {#each addons.filter((a) => !a.installed) as pack (pack.id)}
+              <div class="addon-install-row">
+                <input
+                  type="url"
+                  class="field-in"
+                  bind:value={manifestUrls[pack.id]}
+                  placeholder={`${pack.id === 'OcrVietnamesePack' ? i18n.msg.addonOcrName : i18n.msg.addonFormsName} — ${i18n.msg.addonManifestPlaceholder}`}
+                  aria-label={i18n.msg.addonManifestPlaceholder}
+                />
+                <button
+                  type="button"
+                  class="btn-outline"
+                  disabled={installingId !== null || !(manifestUrls[pack.id] ?? '').trim()}
+                  onclick={() => triggerAddonInstall(pack.id, manifestUrls[pack.id] ?? '')}
+                >
+                  <span>{i18n.msg.addonInstallBtn}</span>
+                </button>
+              </div>
+            {/each}
+          </div>
+        </details>
+      {/if}
     </div>
   </div>
 </dialog>
@@ -217,13 +243,18 @@
   .update-note { font-size: 12px; color: var(--ink-muted); }
   .addons-section { display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; }
   .addon-card { padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-desk); display: flex; flex-direction: column; gap: 6px; }
-  .addon-top { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; }
+  .addon-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px; }
+  .addon-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
   .addon-badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--bg-chrome); color: var(--ink-muted); }
   .addon-badge.ok { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   .addon-note { margin: 0; font-size: 11.5px; color: var(--ink-muted); }
+  .adv-details { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; background: var(--bg-desk); }
+  .adv-details summary { font-size: 11.5px; font-weight: 600; color: var(--ink-muted); cursor: pointer; }
+  .adv-body { margin-top: 8px; display: flex; flex-direction: column; gap: 7px; }
   .addon-install-row { display: flex; gap: 8px; }
   .field-in { flex: 1; height: 30px; padding: 0 9px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); font-size: 12px; }
-  .btn-outline, .btn-soft { height: 30px; padding: 0 11px; border-radius: 7px; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+  .btn-outline, .btn-soft { height: 30px; padding: 0 11px; border-radius: 7px; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap; }
+  .btn-outline:disabled, .btn-soft:disabled { opacity: 0.45; cursor: not-allowed; }
   .btn-outline { border: 1px solid var(--border-strong); background: transparent; color: var(--ink); }
   .btn-soft { border: 1px solid var(--accent); background: var(--accent-soft); color: var(--accent); }
 </style>

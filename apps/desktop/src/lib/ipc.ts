@@ -28,8 +28,24 @@ export interface DecodedRgbaBitmap {
   height: number;
 }
 
+export type BinaryIpcPayload = ArrayBuffer | ArrayBufferView | number[];
+
+function normalizeBinaryBuffer(raw: BinaryIpcPayload): ArrayBuffer {
+  if (raw instanceof ArrayBuffer) return raw;
+  if (ArrayBuffer.isView(raw)) {
+    const copy = new Uint8Array(raw.byteLength);
+    copy.set(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+    return copy.buffer;
+  }
+  if (Array.isArray(raw)) {
+    return Uint8Array.from(raw).buffer;
+  }
+  throw new Error('Unsupported binary IPC payload type');
+}
+
 /** Decode 12-byte LE `(width, height, stride)` + raw RGBA into an offscreen `ImageBitmap`. */
-export async function decodeRgbaIpcPacket(buffer: ArrayBuffer): Promise<DecodedRgbaBitmap> {
+export async function decodeRgbaIpcPacket(raw: BinaryIpcPayload): Promise<DecodedRgbaBitmap> {
+  const buffer = normalizeBinaryBuffer(raw);
   if (buffer.byteLength < 12) {
     throw new Error('Invalid RGBA packet shorter than 12-byte header');
   }
@@ -84,7 +100,7 @@ export async function renderPageBitmap(
   priority = 2,
 ): Promise<DecodedRgbaBitmap> {
   if (IS_TAURI_BRIDGE && !previewDocIds.has(docId)) {
-    const raw = await invoke<ArrayBuffer>('render_page_rgba', {
+    const raw = await invoke<BinaryIpcPayload>('render_page_rgba', {
       docId,
       pageIndex,
       dpi,

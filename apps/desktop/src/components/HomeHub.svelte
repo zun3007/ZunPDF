@@ -4,7 +4,6 @@
     Files,
     FolderOpen,
     GitCompare,
-    Layers,
     LayoutGrid,
     Minimize2,
     PenTool,
@@ -13,6 +12,7 @@
   import { i18n } from '../i18n/index.svelte';
   import logoImg from '../assets/zunpdf-logo.png';
   import {
+    IS_TAURI_BRIDGE,
     mergeDocumentsInteractive,
     openDefaultAppsSettings,
     pickPdfFilesDialog,
@@ -33,43 +33,42 @@
     try {
       if (id === 'merge') {
         const out = await mergeDocumentsInteractive();
-        if (out) {
-          await studio.openPath(out);
-        } else if (typeof window !== 'undefined' && !('__TAURI_INTERNALS__' in window)) {
-          await studio.openPath('preview://contract-2026.pdf');
-          studio.setLens('organize');
-        }
+        if (out) await studio.openPath(out);
         return;
       }
       if (id === 'split') {
         const chosen = await pickPdfFilesDialog();
         const first = chosen[0];
-        if (first && !first.startsWith('preview://')) {
+        if (!first) return;
+        if (!first.startsWith('preview://')) {
           const out = await splitFirstPageInteractive(first);
           if (out) await studio.openPath(out);
           return;
         }
-        await studio.openPath('preview://contract-2026.pdf');
+        await studio.openPath(first);
         studio.setLens('organize');
         return;
       }
       if (id === 'compress') {
         const chosen = await pickPdfFilesDialog();
-        const target = chosen[0] ?? 'preview://pharmedic-cad-a3.pdf';
+        const target = chosen[0] ?? (IS_TAURI_BRIDGE ? null : 'preview://pharmedic-cad-a3.pdf');
+        if (!target) return;
         await studio.openPath(target);
         studio.compressModalOpen = true;
         return;
       }
       if (id === 'sign' || id === 'organize') {
         const chosen = await pickPdfFilesDialog();
-        const target = chosen[0] ?? 'preview://contract-2026.pdf';
+        const target = chosen[0] ?? (IS_TAURI_BRIDGE ? null : 'preview://contract-2026.pdf');
+        if (!target) return;
         await studio.openPath(target);
         studio.setLens(id);
         return;
       }
       if (id === 'compare') {
         const chosen = await pickPdfFilesDialog();
-        const target = chosen[0] ?? 'preview://contract-2026.pdf';
+        const target = chosen[0] ?? (IS_TAURI_BRIDGE ? null : 'preview://contract-2026.pdf');
+        if (!target) return;
         await studio.openPath(target);
         studio.openCompareWorkspace(target);
       }
@@ -132,32 +131,6 @@
         {:else}
           <p class="empty-note">{i18n.msg.emptyRecent}</p>
         {/if}
-
-        <h2 class="section-heading">{i18n.msg.sampleTry}</h2>
-        <div class="sample-pair">
-          <button
-            type="button"
-            class="sample-card"
-            onclick={() => studio.openPath('preview://contract-2026.pdf')}
-          >
-            <div class="sample-icon"><FileText size={17} /></div>
-            <div class="sample-text">
-              <strong>{i18n.msg.sampleContractTitle}</strong>
-              <span>{i18n.msg.sampleContractDesc}</span>
-            </div>
-          </button>
-          <button
-            type="button"
-            class="sample-card"
-            onclick={() => studio.openPath('preview://pharmedic-cad-a3.pdf')}
-          >
-            <div class="sample-icon"><Layers size={17} /></div>
-            <div class="sample-text">
-              <strong>{i18n.msg.sampleCadTitle}</strong>
-              <span>{i18n.msg.sampleCadDesc}</span>
-            </div>
-          </button>
-        </div>
       </div>
 
       <div class="actions-column">
@@ -221,20 +194,13 @@
   .recent-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; }
   .recent-size { font-size: 12px; color: var(--ink-muted); }
   .empty-note { margin: 0; padding: 14px 16px; border-radius: 10px; border: 1px solid var(--border); background-color: var(--bg-chrome); color: var(--ink-muted); font-size: 12.5px; }
-  .sample-pair { display: grid; grid-template-columns: 1fr; gap: 8px; }
-  .sample-card {
-    display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 10px;
-    border: 1px solid var(--border); background-color: var(--bg-chrome); color: var(--ink);
-    cursor: pointer; text-align: left; transition: border-color 140ms ease, transform 140ms ease;
-  }
-  .sample-card:hover { border-color: var(--accent); transform: translateY(-1px); }
-  .sample-icon, .quick-icon {
+  .quick-icon {
     width: 36px; height: 36px; border-radius: 8px; background-color: var(--accent-soft);
     color: var(--accent); display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
   }
-  .sample-text, .quick-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-  .sample-text strong, .quick-meta strong { font-size: 13px; font-weight: 600; }
-  .sample-text span, .quick-meta span { font-size: 12px; color: var(--ink-muted); line-height: 1.35; }
+  .quick-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .quick-meta strong { font-size: 13px; font-weight: 600; }
+  .quick-meta span { font-size: 12px; color: var(--ink-muted); line-height: 1.35; }
   .quick-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
   .quick-card {
     display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 12px;

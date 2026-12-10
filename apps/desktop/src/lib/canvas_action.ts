@@ -55,8 +55,20 @@ export function pageCanvasAction(canvas: HTMLCanvasElement, params: PageCanvasPa
       }
       activeBitmap?.close();
       activeBitmap = frame.bitmap;
-    } catch {
-      // Ignore canceled or superseded render request.
+    } catch (err) {
+      if (canceled || token !== seq) return;
+      console.error('[ZunPDF] Page render failed:', p.pageIndex, err);
+      canvas.width = Math.max(canvas.width || 480, 480);
+      canvas.height = Math.max(canvas.height || 240, 240);
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#fef2f2';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = '#991b1b';
+        ctx.font = '600 13px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(`Render error (page ${p.pageIndex + 1})`, canvas.width / 2, canvas.height / 2);
+      }
     }
   }
 

@@ -153,6 +153,7 @@
     if (!selectedText) return;
     await navigator.clipboard?.writeText(selectedText);
     studio.showToast(i18n.msg.copiedToast);
+    window.getSelection()?.removeAllRanges();
     selectedText = '';
   }
 
@@ -162,14 +163,51 @@
     const tsv = await extractTableTsv(doc.docId, pageIdx);
     await navigator.clipboard?.writeText(tsv);
     studio.showToast(i18n.msg.copiedExcelToast);
+    window.getSelection()?.removeAllRanges();
     selectedText = '';
   }
 
-  function selectSpanText(pageIndex: number, text: string): void {
-    selectedPage = pageIndex;
-    selectedText = text;
+  function projectSpanBox(
+    rect: TextSpan['rect'],
+    box: ReturnType<typeof effectiveBox>,
+    rotDeg: number,
+  ) {
+    const pageW = Math.max(1, box.right - box.left);
+    const pageH = Math.max(1, box.top - box.bottom);
+    const nx0 = (rect.left - box.left) / pageW;
+    const nx1 = (rect.right - box.left) / pageW;
+    const ny0 = (box.top - rect.top) / pageH;
+    const ny1 = (box.top - rect.bottom) / pageH;
+    if (rotDeg === 90) {
+      return { left: 1 - ny1, top: nx0, right: 1 - ny0, bottom: nx1 };
+    }
+    if (rotDeg === 180) {
+      return { left: 1 - nx1, top: 1 - ny1, right: 1 - nx0, bottom: 1 - ny0 };
+    }
+    if (rotDeg === 270) {
+      return { left: ny0, top: 1 - nx1, right: ny1, bottom: 1 - nx0 };
+    }
+    return { left: nx0, top: ny0, right: nx1, bottom: ny1 };
+  }
+
+  function captureDomSelection(pageIndex?: number): void {
+    const sel = window.getSelection();
+    const domSel = sel?.toString().trim() ?? '';
+    if (domSel.length === 0) {
+      if (selectedText) selectedText = '';
+      return;
+    }
+    const anchor = sel?.anchorNode ?? null;
+    const anchorEl = anchor instanceof Element ? anchor : anchor?.parentElement ?? null;
+    if (!anchorEl || !viewportEl?.contains(anchorEl) || !anchorEl.closest('.text-layer')) {
+      return;
+    }
+    selectedText = domSel;
+    selectedPage = pageIndex ?? doc?.currentPage ?? 0;
   }
 </script>
+
+<svelte:document onselectionchange={() => captureDomSelection()} />
 
 {#if doc}
   <div class="viewport-col">
@@ -232,29 +270,35 @@
                 metric={doc.metrics[slot.pageIndex]}
                 viewRotation={doc.viewRotation}
               />
-            {:else if (spansCache[`${doc.docId}:${slot.pageIndex}`]?.length ?? 0) > 0 && doc.viewRotation === 0 && doc.metrics[slot.pageIndex].rotation === 'Deg0'}
+            {:else if (spansCache[`${doc.docId}:${slot.pageIndex}`]?.length ?? 0) > 0}
               {@const box = effectiveBox(doc.metrics[slot.pageIndex])}
-              {@const pageW = Math.max(1, box.right - box.left)}
-              {@const pageH = Math.max(1, box.top - box.bottom)}
-              <div class="text-layer">
+              {@const totalRot = (nativeRotationDeg(doc.metrics[slot.pageIndex].rotation) + doc.viewRotation) % 360}
+              <div
+                class="text-layer"
+                role="presentation"
+                onmouseup={(e) => {
+                  if (e.altKey) {
+                    studio.toggleSplitView(slot.pageIndex);
+                  } else {
+                    captureDomSelection(slot.pageIndex);
+                  }
+                }}
+              >
                 {#each spansCache[`${doc.docId}:${slot.pageIndex}`] as span}
-                  <button
-                    type="button"
+                  {@const p = projectSpanBox(span.rect, box, totalRot)}
+                  {@const hPct = Math.max(0.4, (p.bottom - p.top) * 100)}
+                  {@const isQuarter = totalRot === 90 || totalRot === 270}
+                  {@const linePx = isQuarter ? (p.right - p.left) * slot.widthPx : hPct * 0.01 * slot.heightPx}
+                  {@const fontPx = Math.max(6, Math.round(linePx * 0.88))}
+                  <span
                     class="text-span"
-                    style:left={`${((span.rect.left - box.left) / pageW) * 100}%`}
-                    style:top={`${((box.top - span.rect.top) / pageH) * 100}%`}
-                    style:width={`${((span.rect.right - span.rect.left) / pageW) * 100}%`}
-                    style:height={`${((span.rect.top - span.rect.bottom) / pageH) * 100}%`}
-                    onclick={(e) => {
-                      if (e.altKey) {
-                        studio.toggleSplitView(slot.pageIndex);
-                      } else {
-                        selectSpanText(slot.pageIndex, span.text);
-                      }
-                    }}
-                    title={span.text}
-                    aria-label={span.text}
-                  ></button>
+                    class:vertical={isQuarter}
+                    style:left={`${Math.max(0, p.left * 100)}%`}
+                    style:top={`${Math.max(0, p.top * 100)}%`}
+                    style:width={`${Math.max(0.5, (p.right - p.left) * 100)}%`}
+                    style:height={`${hPct}%`}
+                    style:font-size={`${fontPx}px`}
+                  >{span.text}{' '}</span>
                 {/each}
               </div>
             {/if}
@@ -378,18 +422,28 @@
   .text-layer {
     position: absolute;
     inset: 0;
+    user-select: text;
+    -webkit-user-select: text;
   }
 
   .text-span {
     position: absolute;
-    border: none;
-    background: transparent;
-    padding: 0;
+    color: transparent;
+    line-height: 1;
+    white-space: pre;
+    overflow: hidden;
     cursor: text;
+    user-select: text;
+    -webkit-user-select: text;
     border-radius: 2px;
   }
 
-  .text-span:hover {
-    background: rgba(15, 110, 110, 0.14);
+  .text-span.vertical {
+    writing-mode: vertical-rl;
+  }
+
+  .text-span::selection {
+    background: rgba(15, 110, 110, 0.28);
+    color: transparent;
   }
 </style>

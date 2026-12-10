@@ -39,6 +39,7 @@
   let pendingDrag: { uid: string; startX: number; startY: number } | null = null;
   let saving = $state(false);
   let showToolsMenu = $state(false);
+  $effect(() => { if (studio.toolsModalOpen || studio.compressModalOpen) showToolsMenu = false; });
   let extOpenedDocIds: number[] = [];
   let extTempPaths: string[] = [];
 
@@ -310,9 +311,9 @@
           </button>
           {#if showToolsMenu}
             <div class="tools-menu-pop">
-              <button type="button" onclick={() => { showToolsMenu = false; studio.toolsModalTab = 'watermark'; studio.toolsModalOpen = true; }}><Sparkles size={14} /><span>{i18n.msg.organizeToolsBtn}</span></button>
-              <button type="button" onclick={() => { showToolsMenu = false; studio.compressModalOpen = true; }}><Minimize2 size={14} /><span>{i18n.msg.organizeCompressBtn}</span></button>
-              <button type="button" onclick={() => { showToolsMenu = false; studio.toolsModalTab = 'export'; studio.toolsModalOpen = true; }}><FileSpreadsheet size={14} /><span>{i18n.msg.organizeExportBtn}</span></button>
+              <button type="button" onclick={() => { studio.toolsModalTab = 'watermark'; studio.toolsModalOpen = true; }}><Sparkles size={14} /><span>{i18n.msg.organizeToolsBtn}</span></button>
+              <button type="button" onclick={() => (studio.compressModalOpen = true)}><Minimize2 size={14} /><span>{i18n.msg.organizeCompressBtn}</span></button>
+              <button type="button" onclick={() => { studio.toolsModalTab = 'export'; studio.toolsModalOpen = true; }}><FileSpreadsheet size={14} /><span>{i18n.msg.organizeExportBtn}</span></button>
             </div>
           {/if}
         </div>

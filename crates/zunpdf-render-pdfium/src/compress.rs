@@ -10,6 +10,7 @@ use lopdf::{Document, Object, ObjectId};
 use pdfium_render::prelude::*;
 use zunpdf_core::{
     CompressOptions, CompressPreset, CompressReport, RgbaFrame, SafetyPolicy, ZunError, ZunResult,
+    atomic_replace_file,
 };
 use zunpdf_struct::{
     EncodedPageImage, RasterPagePayload, build_raster_pdf, compress_structural_doc,
@@ -17,7 +18,7 @@ use zunpdf_struct::{
 };
 
 use crate::render::{
-    TempFileGuard, extract_page_text, inspect_page_metrics, maybe_reencrypt_bytes,
+    TempFileGuard, extract_page_text, inspect_page_metrics, maybe_reencrypt_source,
     open_document_path, render_page_rgba, temp_output_path,
 };
 
@@ -419,12 +420,12 @@ fn encode_page_raster(
     policy: &SafetyPolicy,
 ) -> ZunResult<(RasterPagePayload, bool)> {
     let metrics = inspect_page_metrics(page, page_index);
-    let width_pt = (metrics.crop_box.width() * metrics.user_unit)
-        .abs()
-        .max(72.0);
-    let height_pt = (metrics.crop_box.height() * metrics.user_unit)
-        .abs()
-        .max(72.0);
+    let visible_box = metrics
+        .media_box
+        .intersect(metrics.crop_box)
+        .unwrap_or(metrics.media_box);
+    let width_pt = (visible_box.width() * metrics.user_unit).abs().max(72.0);
+    let height_pt = (visible_box.height() * metrics.user_unit).abs().max(72.0);
     let (w_pt, h_pt) = if matches!(
         metrics.rotation,
         zunpdf_core::PageRotation::Deg90 | zunpdf_core::PageRotation::Deg270
@@ -643,15 +644,16 @@ struct CandidateOutcome {
 
 struct CompressCtx<'a> {
     pdfium: &'a Pdfium,
-    temp_path: &'a Path,
     options: &'a CompressOptions,
     policy: &'a SafetyPolicy,
 }
 
 impl CompressCtx<'_> {
     fn measure_ssim(&self, orig_doc: &PdfDocument<'_>, bytes: &[u8]) -> ZunResult<f32> {
-        std::fs::write(self.temp_path, bytes)?;
-        let comp_doc = open_document_path(self.pdfium, self.temp_path, None)?;
+        let comp_doc = self
+            .pdfium
+            .load_pdf_from_byte_slice(bytes, None)
+            .map_err(|err| ZunError::PdfOpen(format!("SSIM byte load failure: {err}")))?;
         Ok(measure_sample_ssim(orig_doc, &comp_doc, self.policy))
     }
 }
@@ -762,20 +764,29 @@ pub fn compress_pdf_safe(
     let mut temp_guard = TempFileGuard::new(temp_path.clone());
     let ctx = CompressCtx {
         pdfium,
-        temp_path: &temp_path,
         options,
         policy: &policy,
     };
-    let final_out =
-        evaluate_ssim_or_fallback(&ctx, &orig_doc, orig_bytes, all_strip_or_scan, initial)?;
+    let final_out = evaluate_ssim_or_fallback(
+        &ctx,
+        &orig_doc,
+        orig_bytes.clone(),
+        all_strip_or_scan,
+        initial,
+    )?;
     let out_bytes = if final_out.used_orig_fallback {
         final_out.bytes
     } else {
-        maybe_reencrypt_bytes(final_out.bytes, password)?
+        let reencrypted = maybe_reencrypt_source(final_out.bytes, input, password)?;
+        if reencrypted.len() > orig_len {
+            orig_bytes
+        } else {
+            reencrypted
+        }
     };
     std::fs::write(&temp_path, &out_bytes)?;
     drop(orig_doc);
-    std::fs::rename(&temp_path, output)?;
+    atomic_replace_file(&temp_path, output)?;
     temp_guard.disarm();
     let compressed_len = out_bytes.len();
     let reduction_pct = if orig_len > 0 {

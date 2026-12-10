@@ -6,6 +6,7 @@
 
   let { open = $bindable(false) }: { open: boolean } = $props();
   let wrapEl = $state<HTMLDivElement | null>(null);
+  let triggerEl = $state<HTMLButtonElement | null>(null);
 
   const activeThemeLabel = $derived(
     studio.theme === 'dark'
@@ -28,7 +29,9 @@
 
   function handleWindowKeydown(event: KeyboardEvent): void {
     if (open && event.key === 'Escape') {
+      event.preventDefault();
       open = false;
+      queueMicrotask(() => triggerEl?.focus({ preventScroll: true }));
     }
   }
 </script>
@@ -37,6 +40,7 @@
 
 <div class="popover-wrap" bind:this={wrapEl}>
   <button
+    bind:this={triggerEl}
     type="button"
     class="icon-btn"
     class:pressed={open}
@@ -44,7 +48,6 @@
     title={activeThemeLabel}
     aria-label={activeThemeLabel}
     aria-expanded={open}
-    aria-haspopup="menu"
   >
     {#if studio.theme === 'dark'}
       <Moon size={15} />
@@ -56,12 +59,11 @@
   </button>
 
   {#if open}
-    <div class="appearance-menu" role="menu">
+    <div class="appearance-menu">
       <div class="menu-group-label">{i18n.msg.themeLight} / {i18n.msg.themeDark}</div>
       <button
         type="button"
-        role="menuitemradio"
-        aria-checked={studio.theme === 'light'}
+        aria-pressed={studio.theme === 'light'}
         class="menu-item"
         class:selected={studio.theme === 'light'}
         onclick={() => selectTheme('light')}
@@ -70,8 +72,7 @@
       </button>
       <button
         type="button"
-        role="menuitemradio"
-        aria-checked={studio.theme === 'sepia'}
+        aria-pressed={studio.theme === 'sepia'}
         class="menu-item"
         class:selected={studio.theme === 'sepia'}
         onclick={() => selectTheme('sepia')}
@@ -80,8 +81,7 @@
       </button>
       <button
         type="button"
-        role="menuitemradio"
-        aria-checked={studio.theme === 'dark'}
+        aria-pressed={studio.theme === 'dark'}
         class="menu-item"
         class:selected={studio.theme === 'dark'}
         onclick={() => selectTheme('dark')}
@@ -105,8 +105,7 @@
       <div class="lang-row">
         <button
           type="button"
-          role="menuitemradio"
-          aria-checked={i18n.locale === 'vi'}
+          aria-pressed={i18n.locale === 'vi'}
           class="lang-pill"
           class:selected={i18n.locale === 'vi'}
           onclick={() => i18n.setLocale('vi')}
@@ -115,8 +114,7 @@
         </button>
         <button
           type="button"
-          role="menuitemradio"
-          aria-checked={i18n.locale === 'en'}
+          aria-pressed={i18n.locale === 'en'}
           class="lang-pill"
           class:selected={i18n.locale === 'en'}
           onclick={() => i18n.setLocale('en')}

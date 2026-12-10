@@ -28,6 +28,7 @@ pub enum RenderPriority {
     Thumbnail = 0,
     Adjacent = 1,
     VisibleViewport = 2,
+    Control = 3,
 }
 
 /// Raw RGBA pixel frame plus 12-byte little-endian binary IPC framing.
@@ -143,11 +144,19 @@ pub struct AttachmentInfo {
     pub size_bytes: Option<u64>,
 }
 
+fn default_span_font_pt() -> f32 {
+    12.0
+}
+
 /// Positioned Unicode text segment in PDF point coordinates (bottom-left origin).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextSpan {
     pub text: String,
     pub rect: PdfRect,
+    #[serde(default = "default_span_font_pt")]
+    pub font_size_pt: f32,
+    #[serde(default)]
+    pub angle_deg: f32,
 }
 
 /// Full-text search hit with context snippet and PDF-point bounding boxes.

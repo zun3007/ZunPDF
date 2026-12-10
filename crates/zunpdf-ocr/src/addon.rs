@@ -8,8 +8,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use zunpdf_core::{
-    AddonId, AddonStatus, ZunError, ZunResult, atomic_replace_file, resolve_verified_socket_addr,
-    validate_safe_url_str,
+    AddonId, AddonStatus, ZunError, ZunResult, atomic_replace_file, next_temp_seq,
+    resolve_verified_socket_addr, validate_safe_url_str,
 };
 
 const ENV_ADDONS_DIR: &str = "ZUNPDF_ADDONS_DIR";
@@ -17,9 +17,15 @@ const ENV_ORT_PATH: &str = "ZUNPDF_ORT_PATH";
 const ENV_PDFIUM_V8_PATH: &str = "ZUNPDF_PDFIUM_V8_PATH";
 const MAX_MANIFEST_BYTES: u64 = 512 * 1024;
 const MAX_ADDON_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const OFFICIAL_ADDON_PREFIX: &str = "https://github.com/zun3007/ZunPDF/releases/download/";
 
-pub const OCR_REQUIRED_FILES: &[&str] =
-    &["onnxruntime.dll", "det.onnx", "rec_vi.onnx", "dict_vi.txt"];
+pub const OCR_REQUIRED_FILES: &[&str] = &[
+    "onnxruntime.dll",
+    "det.onnx",
+    "rec_vi.onnx",
+    "dict_vi.txt",
+    "model_meta.json",
+];
 
 const OCR_MODEL_FILES: &[&str] = &["det.onnx", "rec_vi.onnx", "dict_vi.txt"];
 
@@ -30,6 +36,16 @@ fn platform_ort_lib_name() -> &'static str {
         "libonnxruntime.dylib"
     } else {
         "libonnxruntime.so"
+    }
+}
+
+fn platform_pdfium_lib_name() -> &'static str {
+    if cfg!(windows) {
+        "pdfium.dll"
+    } else if cfg!(target_os = "macos") {
+        "libpdfium.dylib"
+    } else {
+        "libpdfium.so"
     }
 }
 
@@ -122,13 +138,7 @@ pub fn list_addon_statuses() -> Vec<AddonStatus> {
     let ocr_installed = ort_found && ocr_missing.is_empty();
 
     let v8_dir = root.join("pdfium-v8");
-    let v8_lib_name = if cfg!(windows) {
-        "pdfium.dll"
-    } else if cfg!(target_os = "macos") {
-        "libpdfium.dylib"
-    } else {
-        "libpdfium.so"
-    };
+    let v8_lib_name = platform_pdfium_lib_name();
     let v8_override = std::env::var(ENV_PDFIUM_V8_PATH)
         .ok()
         .map(PathBuf::from)
@@ -150,7 +160,7 @@ pub fn list_addon_statuses() -> Vec<AddonStatus> {
             active_note: if ocr_installed {
                 "Sẵn sàng nhận dạng tiếng Việt cục bộ".to_string()
             } else {
-                "Gói tải rời (~22 MB) — chỉ tải khi bạn cần nhận dạng chữ trên bản scan".to_string()
+                "Gói tải rời (~57 MB) — chỉ tải khi bạn cần nhận dạng chữ trên bản scan".to_string()
             },
         },
         AddonStatus {
@@ -203,14 +213,43 @@ fn is_valid_sha256_hex(hex: &str) -> bool {
 fn is_allowed_addon_filename(id: AddonId, name: &str) -> bool {
     match id {
         AddonId::OcrVietnamesePack => {
-            OCR_REQUIRED_FILES.contains(&name)
-                || name == "libonnxruntime.so"
-                || name == "libonnxruntime.dylib"
+            name == platform_ort_lib_name()
+                || OCR_MODEL_FILES.contains(&name)
+                || name == "model_meta.json"
         }
-        AddonId::InteractiveFormsV8 => {
-            matches!(name, "pdfium.dll" | "libpdfium.so" | "libpdfium.dylib")
+        AddonId::InteractiveFormsV8 => name == platform_pdfium_lib_name(),
+    }
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    disarmed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            disarmed: false,
         }
     }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct StagedAddonFile {
+    guard: TempFileGuard,
+    final_path: PathBuf,
 }
 
 struct HashingWriter<W> {
@@ -231,7 +270,7 @@ impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
 }
 
 fn build_addon_http_client(raw_url: &str) -> ZunResult<(reqwest::Url, reqwest::blocking::Client)> {
-    let (norm, host, port, is_loopback) = validate_safe_url_str(raw_url, true)?;
+    let (norm, host, port, is_loopback) = validate_safe_url_str(raw_url, false)?;
     let parsed = reqwest::Url::parse(&norm)
         .map_err(|e| ZunError::InvalidArgument(format!("URL gói mở rộng không hợp lệ: {e}")))?;
     let mut builder = reqwest::blocking::Client::builder()
@@ -292,7 +331,7 @@ fn stream_download_bounded(
 pub fn default_addon_manifest_url(id: AddonId) -> &'static str {
     match id {
         AddonId::OcrVietnamesePack => {
-            "https://github.com/zun3007/ZunPDF/releases/download/addons-v1/addon-ocr-vi-win-x64.json"
+            "https://github.com/zun3007/ZunPDF/releases/download/addons-v2/addon-ocr-vi-win-x64.json"
         }
         AddonId::InteractiveFormsV8 => {
             "https://github.com/zun3007/ZunPDF/releases/download/addons-v1/addon-pdfium-v8-win-x64.json"
@@ -337,35 +376,60 @@ fn fetch_with_safe_redirects(
         .map_err(|e| ZunError::InvalidArgument(format!("HTTP lỗi {label}: {}", e.without_url())))
 }
 
-fn download_and_verify_item(dest_dir: &Path, id: AddonId, item: &AddonRemoteFile) -> ZunResult<()> {
+fn validate_addon_item(id: AddonId, item: &AddonRemoteFile) -> ZunResult<&str> {
+    if !item.url.starts_with(OFFICIAL_ADDON_PREFIX) {
+        return Err(ZunError::InvalidArgument(format!(
+            "URL tệp gói mở rộng phải thuộc nguồn chính thức ({OFFICIAL_ADDON_PREFIX}): {}",
+            item.url
+        )));
+    }
     if !is_valid_sha256_hex(&item.sha256) {
         return Err(ZunError::InvalidArgument(format!(
             "Thiếu chữ ký băm SHA-256 hợp lệ cho {}",
             item.filename
         )));
     }
-    let safe_name = Path::new(&item.filename)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| ZunError::InvalidArgument("Tên tệp không hợp lệ".into()))?;
-    if !is_allowed_addon_filename(id, safe_name) {
+    if item.filename.is_empty()
+        || item.filename.contains('/')
+        || item.filename.contains('\\')
+        || item.filename.contains("..")
+    {
         return Err(ZunError::InvalidArgument(format!(
-            "Tên tệp không nằm trong danh sách cho phép: {safe_name}"
+            "Tên tệp không hợp lệ: {}",
+            item.filename
         )));
     }
+    if !is_allowed_addon_filename(id, &item.filename) {
+        return Err(ZunError::InvalidArgument(format!(
+            "Tên tệp không nằm trong danh sách cho phép: {}",
+            item.filename
+        )));
+    }
+    Ok(item.filename.as_str())
+}
 
+fn stage_and_verify_item(
+    dest_dir: &Path,
+    id: AddonId,
+    item: &AddonRemoteFile,
+) -> ZunResult<StagedAddonFile> {
+    let safe_name = validate_addon_item(id, item)?;
     let final_path = dest_dir.join(safe_name);
-    let tmp_path = dest_dir.join(format!("{safe_name}.{}.tmp", std::process::id()));
+    let tmp_path = dest_dir.join(format!(
+        ".{safe_name}.{}.{}.tmp",
+        std::process::id(),
+        next_temp_seq()
+    ));
+    let guard = TempFileGuard::new(tmp_path.clone());
     let resp = fetch_with_safe_redirects(&item.url, 4, safe_name)?;
 
     let actual_sha = stream_download_bounded(resp, &tmp_path, MAX_ADDON_FILE_BYTES, safe_name)?;
     if !actual_sha.eq_ignore_ascii_case(item.sha256.trim()) {
-        let _ = std::fs::remove_file(&tmp_path);
         return Err(ZunError::InvalidArgument(format!(
             "Kiểm tra toàn vẹn SHA-256 thất bại cho {safe_name}"
         )));
     }
-    atomic_replace_file(&tmp_path, &final_path)
+    Ok(StagedAddonFile { guard, final_path })
 }
 
 /// Download and SHA-256-verify add-on files from `manifest_url` (or official default pack if empty).
@@ -374,29 +438,51 @@ pub fn install_addon_from_manifest(id: AddonId, manifest_url: &str) -> ZunResult
         AddonId::OcrVietnamesePack => "ocr",
         AddonId::InteractiveFormsV8 => "pdfium-v8",
     };
-    let dest_dir = resolve_addons_root().join(subdir);
-    std::fs::create_dir_all(&dest_dir)?;
-
     let resolved = if manifest_url.trim().is_empty() {
         default_addon_manifest_url(id).to_string()
     } else {
         manifest_url.trim().to_string()
     };
+    if !resolved.starts_with(OFFICIAL_ADDON_PREFIX) {
+        return Err(ZunError::InvalidArgument(format!(
+            "Manifest URL phải bắt đầu bằng {OFFICIAL_ADDON_PREFIX}"
+        )));
+    }
+
+    let dest_dir = resolve_addons_root().join(subdir);
+    std::fs::create_dir_all(&dest_dir)?;
+
     let dir_owned = dest_dir.clone();
     std::thread::spawn(move || -> ZunResult<()> {
         let manifest_resp = fetch_with_safe_redirects(&resolved, 4, "manifest")?;
-        let manifest_tmp = dir_owned.join(format!(".manifest.{}.tmp", std::process::id()));
+        let manifest_tmp = dir_owned.join(format!(
+            ".manifest.{}.{}.tmp",
+            std::process::id(),
+            next_temp_seq()
+        ));
+        let manifest_guard = TempFileGuard::new(manifest_tmp.clone());
         let _ =
             stream_download_bounded(manifest_resp, &manifest_tmp, MAX_MANIFEST_BYTES, "manifest")?;
         let manifest_bytes = std::fs::read(&manifest_tmp)?;
-        let _ = std::fs::remove_file(&manifest_tmp);
+        drop(manifest_guard);
+
         let manifest: AddonDownloadManifest = serde_json::from_slice(&manifest_bytes)
             .map_err(|e| ZunError::InvalidArgument(format!("Manifest JSON không hợp lệ: {e}")))?;
 
-        manifest
-            .files
-            .iter()
-            .try_for_each(|item| download_and_verify_item(&dir_owned, id, item))
+        for item in &manifest.files {
+            validate_addon_item(id, item)?;
+        }
+
+        let mut staged = Vec::with_capacity(manifest.files.len());
+        for item in &manifest.files {
+            staged.push(stage_and_verify_item(&dir_owned, id, item)?);
+        }
+
+        for mut entry in staged {
+            atomic_replace_file(&entry.guard.path, &entry.final_path)?;
+            entry.guard.disarm();
+        }
+        Ok(())
     })
     .join()
     .map_err(|_| ZunError::InvalidArgument("Luồng tải gói mở rộng bị gián đoạn".into()))??;
@@ -413,9 +499,99 @@ mod tests {
 
     #[test]
     fn default_manifest_urls_are_https_and_ssrf_redirects_are_blocked() {
-        assert!(default_addon_manifest_url(AddonId::OcrVietnamesePack).starts_with("https://"));
-        assert!(default_addon_manifest_url(AddonId::InteractiveFormsV8).starts_with("https://"));
+        assert!(
+            default_addon_manifest_url(AddonId::OcrVietnamesePack)
+                .starts_with(OFFICIAL_ADDON_PREFIX)
+        );
+        assert!(
+            default_addon_manifest_url(AddonId::InteractiveFormsV8)
+                .starts_with(OFFICIAL_ADDON_PREFIX)
+        );
         assert!(fetch_with_safe_redirects("http://169.254.169.254/latest", 2, "test").is_err());
+        assert!(fetch_with_safe_redirects("https://127.0.0.1/manifest.json", 2, "test").is_err());
         assert!(fetch_with_safe_redirects("file:///etc/passwd", 2, "test").is_err());
+    }
+
+    #[test]
+    fn rejects_untrusted_urls_path_traversal_and_foreign_platform_libs() {
+        let valid_sha = "a".repeat(64);
+        let official_file_url = format!("{OFFICIAL_ADDON_PREFIX}addons-v2/det.onnx");
+
+        // Untrusted manifest URL must fail before network access.
+        let err = install_addon_from_manifest(
+            AddonId::OcrVietnamesePack,
+            "https://evil.example.com/manifest.json",
+        )
+        .expect_err("untrusted manifest url must fail");
+        assert!(err.to_string().contains(OFFICIAL_ADDON_PREFIX));
+
+        // Untrusted item.url in manifest.
+        let bad_url_item = AddonRemoteFile {
+            filename: "det.onnx".to_string(),
+            url: "https://evil.example.com/det.onnx".to_string(),
+            sha256: valid_sha.clone(),
+        };
+        assert!(validate_addon_item(AddonId::OcrVietnamesePack, &bad_url_item).is_err());
+
+        // Path traversal / separators rejected before allowlist check.
+        for bad_name in ["../det.onnx", "sub/det.onnx", r"sub\det.onnx", ".."] {
+            let item = AddonRemoteFile {
+                filename: bad_name.to_string(),
+                url: official_file_url.clone(),
+                sha256: valid_sha.clone(),
+            };
+            assert!(
+                validate_addon_item(AddonId::OcrVietnamesePack, &item).is_err(),
+                "expected rejection for {bad_name}"
+            );
+        }
+
+        // Dynamic libraries restricted to current platform.
+        assert!(is_allowed_addon_filename(
+            AddonId::OcrVietnamesePack,
+            platform_ort_lib_name()
+        ));
+        assert!(is_allowed_addon_filename(
+            AddonId::InteractiveFormsV8,
+            platform_pdfium_lib_name()
+        ));
+        let foreign_ort = if cfg!(windows) {
+            "libonnxruntime.so"
+        } else {
+            "onnxruntime.dll"
+        };
+        let foreign_pdfium = if cfg!(windows) {
+            "libpdfium.so"
+        } else {
+            "pdfium.dll"
+        };
+        assert!(!is_allowed_addon_filename(
+            AddonId::OcrVietnamesePack,
+            foreign_ort
+        ));
+        assert!(!is_allowed_addon_filename(
+            AddonId::InteractiveFormsV8,
+            foreign_pdfium
+        ));
+    }
+
+    #[test]
+    fn temp_file_guard_cleans_up_unless_disarmed() {
+        let dir = std::env::temp_dir();
+        let tmp_drop = dir.join(format!("zunpdf_guard_drop_{}.tmp", next_temp_seq()));
+        std::fs::write(&tmp_drop, b"partial").expect("write tmp");
+        {
+            let _guard = TempFileGuard::new(tmp_drop.clone());
+        }
+        assert!(!tmp_drop.exists(), "guard drop must delete temp file");
+
+        let tmp_keep = dir.join(format!("zunpdf_guard_keep_{}.tmp", next_temp_seq()));
+        std::fs::write(&tmp_keep, b"final").expect("write tmp");
+        {
+            let mut guard = TempFileGuard::new(tmp_keep.clone());
+            guard.disarm();
+        }
+        assert!(tmp_keep.exists(), "disarmed guard must preserve file");
+        let _ = std::fs::remove_file(&tmp_keep);
     }
 }

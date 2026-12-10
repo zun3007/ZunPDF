@@ -2,6 +2,7 @@
   import { onDestroy } from 'svelte';
   import { FolderOpen, GitCompare, X } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
+  import { modalDialog } from '../lib/a11y';
   import { pageCanvasAction } from '../lib/canvas_action';
   import { IS_TAURI_BRIDGE, closeDocument, openDocument, pickPdfFilesDialog } from '../lib/ipc';
   import { compareDocuments, renderCompareDiffBitmap } from '../lib/ipc_office';
@@ -131,18 +132,15 @@
   );
 </script>
 
-<svelte:window
-  onkeydown={(e) => {
-    const modalOpen =
-      studio.commandPaletteOpen || studio.settingsModalOpen || studio.ocrModalOpen || studio.toolsModalOpen;
-    if (e.key === 'Escape' && studio.compareModeOpen && !e.defaultPrevented && !modalOpen) {
-      closeCompare();
-    }
-  }}
-/>
-
 {#if studio.compareModeOpen}
-  <section class="compare-shell" aria-label={i18n.msg.compareTitle}>
+  <div
+    class="compare-shell"
+    role="dialog"
+    aria-modal="true"
+    tabindex="-1"
+    aria-label={i18n.msg.compareTitle}
+    use:modalDialog={{ open: studio.compareModeOpen, onClose: closeCompare }}
+  >
     <header class="compare-bar">
       <div class="bar-left">
         <GitCompare size={16} />
@@ -236,14 +234,17 @@
         <div class="page-pills">
           {#if report}
             {#each report.pages as p (p.page_index)}
+              {@const changed = p.has_text_diff || p.visual_diff_pct > 0.05}
               <button
                 type="button"
                 class="page-pill tabular-nums"
                 class:active={pageIndex === p.page_index}
-                class:changed={p.has_text_diff || p.visual_diff_pct > 0.05}
+                class:changed={changed}
+                aria-current={pageIndex === p.page_index ? 'page' : undefined}
+                aria-label={`${i18n.msg.pageLabel} ${p.page_index + 1} — ${changed ? i18n.msg.compareChangedCount.replace('{count}', '1') : i18n.msg.compareNoDiff}`}
                 onclick={() => (pageIndex = p.page_index)}
               >
-                {i18n.msg.pageLabel} {p.page_index + 1}
+                {i18n.msg.pageLabel} {p.page_index + 1}{changed ? '*' : ''}
               </button>
             {/each}
           {/if}
@@ -271,14 +272,14 @@
         </div>
       </aside>
     </div>
-  </section>
+  </div>
 {/if}
 
 <style>
   .compare-shell {
     position: fixed;
-    inset: 80px 0 28px 0;
-    z-index: 35;
+    inset: 0;
+    z-index: 50;
     display: flex;
     flex-direction: column;
     background: var(--bg-desk);

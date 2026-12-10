@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use pdfium_render::prelude::*;
 use zunpdf_core::{
     CycleGuard, PageMetrics, PageRotation, PageTransform, PdfRect, RgbaFrame, SafetyPolicy,
-    TocEntry, ZunError, ZunResult, compute_union_coverage, detect_strip_slicing,
+    TocEntry, ZunError, ZunResult, atomic_replace_file, compute_union_coverage,
+    detect_strip_slicing, next_temp_seq,
 };
 
 type PdfRectPdfium = pdfium_render::prelude::PdfRect;
@@ -61,8 +62,9 @@ pub fn open_document_path<'a>(
     })
 }
 
-/// Inspect page dimensions, boxes, rotation, and 2D strip-slicing metrics.
-pub fn inspect_page_metrics(page: &PdfPage<'_>, page_index: u32) -> PageMetrics {
+/// Inspect lightweight page geometry (`MediaBox`, `CropBox`, `Rotate`, `UserUnit`) without scanning page objects.
+#[must_use]
+pub fn inspect_page_geometry(page: &PdfPage<'_>, page_index: u32) -> PageMetrics {
     let media_box = page.boundaries().media().map_or_else(
         |_| PdfRect::new(0.0, 0.0, page.width().value, page.height().value),
         |b| rect_from_pdfium(b.bounds),
@@ -74,7 +76,50 @@ pub fn inspect_page_metrics(page: &PdfPage<'_>, page_index: u32) -> PageMetrics 
     let rotation = page
         .rotation()
         .map_or(PageRotation::Deg0, rotation_from_pdfium);
+    let visible = media_box.intersect(crop_box).unwrap_or(media_box);
+    let (vis_w, vis_h) = match rotation {
+        PageRotation::Deg90 | PageRotation::Deg270 => (visible.height(), visible.width()),
+        PageRotation::Deg0 | PageRotation::Deg180 => (visible.width(), visible.height()),
+    };
+    let page_w = page.width().value;
+    let page_h = page.height().value;
+    let user_unit = if vis_w > 0.5
+        && vis_h > 0.5
+        && page_w.is_finite()
+        && page_h.is_finite()
+        && page_w > 0.5
+        && page_h > 0.5
+    {
+        let rw = page_w / vis_w;
+        let rh = page_h / vis_h;
+        if rw.is_finite()
+            && rh.is_finite()
+            && (rw - rh).abs() <= 0.05 * rw.max(1.0)
+            && (rw - 1.0).abs() > 0.01
+        {
+            rw.clamp(0.01, 75_000.0)
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
 
+    PageMetrics {
+        page_index,
+        media_box,
+        crop_box,
+        rotation,
+        user_unit,
+        union_img_coverage: 0.0,
+        is_strip_sliced: false,
+    }
+}
+
+/// Inspect page dimensions, boxes, rotation, and 2D strip-slicing metrics.
+#[must_use]
+pub fn inspect_page_metrics(page: &PdfPage<'_>, page_index: u32) -> PageMetrics {
+    let mut metrics = inspect_page_geometry(page, page_index);
     let mut image_rects = Vec::new();
     for obj in page.objects().iter() {
         if matches!(obj.object_type(), PdfPageObjectType::Image)
@@ -83,34 +128,26 @@ pub fn inspect_page_metrics(page: &PdfPage<'_>, page_index: u32) -> PageMetrics 
             image_rects.push(rect_from_pdfium(bounds.to_rect()));
         }
     }
-
-    let union_img_coverage = compute_union_coverage(media_box, &image_rects);
-    let is_strip_sliced = detect_strip_slicing(media_box, &image_rects);
-
-    PageMetrics {
-        page_index,
-        media_box,
-        crop_box,
-        rotation,
-        user_unit: 1.0,
-        union_img_coverage,
-        is_strip_sliced,
-    }
+    metrics.union_img_coverage = compute_union_coverage(metrics.media_box, &image_rects);
+    metrics.is_strip_sliced = detect_strip_slicing(metrics.media_box, &image_rects);
+    metrics
 }
 
-/// Render a full page to true RGBA pixel buffer, clamping oversized rasters safely.
-pub fn render_page_rgba(
+/// Render a full page to true RGBA pixel buffer with configurable `lcd_text`, clamping oversized rasters safely.
+pub fn render_page_rgba_options(
     page: &PdfPage<'_>,
     dpi: f32,
     policy: &SafetyPolicy,
+    lcd_text: bool,
 ) -> ZunResult<RgbaFrame> {
-    let metrics = inspect_page_metrics(page, 0);
+    let safe_dpi = if dpi.is_finite() { dpi } else { 144.0 };
+    let metrics = inspect_page_geometry(page, 0);
     let tx = PageTransform::new(
         metrics.media_box,
         metrics.crop_box,
         metrics.rotation,
         metrics.user_unit,
-        dpi,
+        safe_dpi,
     );
     let (raw_w, raw_h) = tx.viewport_size_px();
     let (target_w, target_h) = clamp_render_dimensions(raw_w, raw_h, policy.max_tile_bytes);
@@ -120,11 +157,70 @@ pub fn render_page_rgba(
         .set_maximum_height(target_h)
         .render_form_data(true)
         .render_annotations(true)
-        .use_lcd_text_rendering(true);
+        .use_lcd_text_rendering(lcd_text);
 
     let bitmap = page
         .render_with_config(&config)
         .map_err(|err| ZunError::PdfOpen(format!("Render failure: {err}")))?;
+    let width = bitmap.width() as u32;
+    let height = bitmap.height() as u32;
+    let pixels = bitmap.as_rgba_bytes();
+    Ok(RgbaFrame {
+        width,
+        height,
+        stride: width * 4,
+        pixels,
+    })
+}
+
+/// Render a full page to true RGBA pixel buffer, clamping oversized rasters safely.
+pub fn render_page_rgba(
+    page: &PdfPage<'_>,
+    dpi: f32,
+    policy: &SafetyPolicy,
+) -> ZunResult<RgbaFrame> {
+    render_page_rgba_options(page, dpi, policy, true)
+}
+
+/// Render a cropped sub-region of a page at full target DPI without downscaling oversized sheets.
+pub fn render_page_region_rgba(
+    page: &PdfPage<'_>,
+    full_w: u32,
+    full_h: u32,
+    tile_x: u32,
+    tile_y: u32,
+    tile_w: u32,
+    tile_h: u32,
+) -> ZunResult<RgbaFrame> {
+    let tw = i32::try_from(tile_w.max(1))
+        .map_err(|_| ZunError::InvalidArgument("Tile width overflow".into()))?;
+    let th = i32::try_from(tile_h.max(1))
+        .map_err(|_| ZunError::InvalidArgument("Tile height overflow".into()))?;
+    let fw = i32::try_from(full_w.max(1))
+        .map_err(|_| ZunError::InvalidArgument("Full page width overflow".into()))?;
+    let fh = i32::try_from(full_h.max(1))
+        .map_err(|_| ZunError::InvalidArgument("Full page height overflow".into()))?;
+    let ox = i32::try_from(tile_x).unwrap_or(i32::MAX);
+    let oy = i32::try_from(tile_y).unwrap_or(i32::MAX);
+    let max_tile_bytes = SafetyPolicy::default().max_tile_bytes;
+    let tile_bytes = (tw as usize).saturating_mul(th as usize).saturating_mul(4);
+    if tile_bytes > max_tile_bytes {
+        return Err(ZunError::LimitExceeded(format!(
+            "Tile bitmap size ({tile_bytes} bytes) exceeds max_tile_bytes ({max_tile_bytes})"
+        )));
+    }
+
+    let mut bitmap = PdfBitmap::empty(tw, th, PdfBitmapFormat::BGRA)
+        .map_err(|err| ZunError::PdfOpen(format!("Tile bitmap alloc failed: {err}")))?;
+    let config = PdfRenderConfig::new()
+        .set_fixed_size(fw, fh)
+        .set_origin(-ox, -oy)
+        .set_clear_color(PdfColor::WHITE)
+        .render_annotations(true)
+        .render_form_data(true)
+        .use_lcd_text_rendering(false);
+    page.render_into_bitmap_with_config(&mut bitmap, &config)
+        .map_err(|err| ZunError::PdfOpen(format!("Tile render failed: {err}")))?;
     let width = bitmap.width() as u32;
     let height = bitmap.height() as u32;
     let pixels = bitmap.as_rgba_bytes();
@@ -230,8 +326,19 @@ pub fn merge_pdfs_native(pdfium: &Pdfium, inputs: &[PathBuf], output: &Path) -> 
         }
     }
 
-    dest.save_to_file(output)
-        .map_err(|err| ZunError::PdfOpen(format!("save_to_file failed: {err}")))
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = temp_output_path(output);
+    let mut guard = TempFileGuard::new(tmp.clone());
+    dest.save_to_file(&tmp)
+        .map_err(|err| ZunError::PdfOpen(format!("save_to_file failed: {err}")))?;
+    drop(dest);
+    atomic_replace_file(&tmp, output)?;
+    guard.disarm();
+    Ok(())
 }
 
 /// RAII cleanup guard removing temporary sibling output files unless disarmed after rename.
@@ -272,6 +379,11 @@ pub(crate) fn maybe_reencrypt_bytes(bytes: Vec<u8>, password: Option<&str>) -> Z
 }
 
 /// Inspect `input_path` so even owner-password-only encrypted PDFs keep AES-256 protection on save.
+///
+/// When `password` is empty/absent on an encrypted source (owner-locked PDF with an empty user
+/// password), re-encryption assigns a fresh random owner password and intentionally enforces
+/// `allow_print = true`, `allow_copy = true`, and `allow_modify = false`, because the original
+/// owner password and permission bits cannot be recovered from the PDF encryption dictionary.
 pub(crate) fn maybe_reencrypt_source(
     bytes: Vec<u8>,
     input_path: &Path,
@@ -304,9 +416,10 @@ pub(crate) fn temp_output_path(output: &Path) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
+    let seq = next_temp_seq();
     let name = output
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("output.pdf");
-    output.with_file_name(format!(".{name}.{pid}.{nanos}.zunpdf.tmp"))
+    output.with_file_name(format!(".{name}.{pid}.{nanos}.{seq}.zunpdf.tmp"))
 }

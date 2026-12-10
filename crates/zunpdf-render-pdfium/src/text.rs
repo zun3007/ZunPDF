@@ -6,10 +6,10 @@ use image::{ImageFormat, RgbaImage};
 use pdfium_render::prelude::*;
 use zunpdf_core::{
     PdfRect, PrintPageSubset, RgbaFrame, SearchMatch, TextSpan, ZunError, ZunResult,
-    cluster_spans_to_tsv, parse_page_ranges,
+    atomic_replace_file, cluster_spans_to_tsv, parse_page_ranges,
 };
 
-use crate::render::open_document_path;
+use crate::render::{TempFileGuard, maybe_reencrypt_source, open_document_path, temp_output_path};
 
 type PdfiumRect = pdfium_render::prelude::PdfRect;
 
@@ -34,7 +34,72 @@ fn rects_overlap_or_center_inside(span: PdfRect, filter: PdfRect) -> bool {
     center_inside || overlaps
 }
 
-/// Extract positioned text segments from a page, optionally restricted to a PDF-point selection box.
+struct CharRunAcc {
+    text: String,
+    rect: PdfRect,
+    font_size_pt: f32,
+    angle_deg: f32,
+    last_right: f32,
+    baseline_y: f32,
+}
+
+impl CharRunAcc {
+    fn into_span(self, filter_rect: Option<PdfRect>) -> Option<TextSpan> {
+        let trimmed = self.text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(filter) = filter_rect
+            && !rects_overlap_or_center_inside(self.rect, filter)
+        {
+            return None;
+        }
+        Some(TextSpan {
+            text: trimmed.to_string(),
+            rect: self.rect,
+            font_size_pt: self.font_size_pt,
+            angle_deg: self.angle_deg,
+        })
+    }
+}
+
+fn should_break_char_run(
+    run: &CharRunAcc,
+    ch_rect: PdfRect,
+    font_size: f32,
+    angle_deg: f32,
+) -> bool {
+    let angle_diff = (angle_deg - run.angle_deg).abs();
+    if angle_diff > 6.0 {
+        return true;
+    }
+    let size_ratio = font_size.max(0.5) / run.font_size_pt.max(0.5);
+    if !(0.78..=1.28).contains(&size_ratio) {
+        return true;
+    }
+    let tol_y = run.font_size_pt.max(4.0) * 0.45;
+    let is_vert = (angle_deg - 90.0).abs() < 25.0 || (angle_deg + 90.0).abs() < 25.0;
+    if is_vert {
+        return (ch_rect.left - run.rect.left).abs() > tol_y;
+    }
+    if (ch_rect.bottom - run.baseline_y).abs() > tol_y {
+        return true;
+    }
+    let gap_x = ch_rect.left - run.last_right;
+    let backward_jump = ch_rect.right < run.rect.left - font_size * 0.5;
+    backward_jump || gap_x > run.font_size_pt.max(4.0) * 1.15
+}
+
+fn char_effective_rect(ch: &PdfPageTextChar<'_>) -> Option<PdfRect> {
+    let raw = ch.tight_bounds().or_else(|_| ch.loose_bounds()).ok()?;
+    let r = to_core_rect(raw);
+    if (r.right - r.left).abs() > 0.01 || (r.top - r.bottom).abs() > 0.01 {
+        return Some(r);
+    }
+    ch.loose_bounds().ok().map(to_core_rect)
+}
+
+/// Extract positioned text runs directly from character stream without duplicating overlapping spans.
 pub fn extract_page_text_spans(
     page: &PdfPage<'_>,
     filter_rect: Option<PdfRect>,
@@ -43,22 +108,65 @@ pub fn extract_page_text_spans(
         .text()
         .map_err(|err| ZunError::PdfOpen(format!("Text load failure: {err}")))?;
     let mut spans = Vec::new();
-    for seg in text_page.segments().iter() {
-        let raw_text = seg.text();
-        let trimmed = raw_text.trim();
-        if trimmed.is_empty() {
+    let mut active: Option<CharRunAcc> = None;
+
+    for ch in text_page.chars().iter() {
+        let Some(uc) = ch.unicode_char() else {
+            continue;
+        };
+        if uc == '\r' || uc == '\n' {
+            if let Some(done) = active.take().and_then(|r| r.into_span(filter_rect)) {
+                spans.push(done);
+            }
             continue;
         }
-        let rect = to_core_rect(seg.bounds());
-        if let Some(filter) = filter_rect
-            && !rects_overlap_or_center_inside(rect, filter)
-        {
+        if uc.is_control() {
             continue;
         }
-        spans.push(TextSpan {
-            text: trimmed.to_string(),
-            rect,
-        });
+        let Some(ch_rect) = char_effective_rect(&ch) else {
+            continue;
+        };
+        let font_size = ch.scaled_font_size().value.max(2.5);
+        let angle_deg = ch.angle_degrees().unwrap_or(0.0);
+        if uc.is_whitespace() {
+            if let Some(run) = active.as_mut()
+                && !run.text.ends_with(' ')
+            {
+                run.text.push(' ');
+            }
+            continue;
+        }
+        let break_now = active
+            .as_ref()
+            .is_some_and(|run| should_break_char_run(run, ch_rect, font_size, angle_deg));
+        if break_now && let Some(done) = active.take().and_then(|r| r.into_span(filter_rect)) {
+            spans.push(done);
+        }
+        match active.as_mut() {
+            Some(run) => {
+                run.rect = PdfRect::new(
+                    run.rect.left.min(ch_rect.left),
+                    run.rect.bottom.min(ch_rect.bottom),
+                    run.rect.right.max(ch_rect.right),
+                    run.rect.top.max(ch_rect.top),
+                );
+                run.last_right = ch_rect.right;
+                run.text.push(uc);
+            }
+            None => {
+                active = Some(CharRunAcc {
+                    text: uc.to_string(),
+                    rect: ch_rect,
+                    font_size_pt: font_size,
+                    angle_deg,
+                    last_right: ch_rect.right,
+                    baseline_y: ch_rect.bottom,
+                });
+            }
+        }
+    }
+    if let Some(done) = active.take().and_then(|r| r.into_span(filter_rect)) {
+        spans.push(done);
     }
     Ok(spans)
 }
@@ -185,8 +293,17 @@ pub fn split_pdf_native(
     {
         std::fs::create_dir_all(parent)?;
     }
-    dest.save_to_file(output)
-        .map_err(|err| ZunError::PdfOpen(format!("save_to_file failed: {err}")))?;
+    let bytes = dest
+        .save_to_bytes()
+        .map_err(|err| ZunError::PdfOpen(format!("save_to_bytes failed: {err}")))?;
+    drop(dest);
+    drop(src);
+    let final_bytes = maybe_reencrypt_source(bytes, input, password)?;
+    let tmp = temp_output_path(output);
+    let mut guard = TempFileGuard::new(tmp.clone());
+    std::fs::write(&tmp, final_bytes)?;
+    atomic_replace_file(&tmp, output)?;
+    guard.disarm();
     Ok(u32::try_from(selected.len()).unwrap_or(u32::MAX))
 }
 

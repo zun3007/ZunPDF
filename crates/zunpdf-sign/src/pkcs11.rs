@@ -7,8 +7,8 @@ use cryptoki::mechanism::Mechanism;
 use cryptoki::object::{Attribute, AttributeType, CertificateType, ObjectClass};
 use cryptoki::session::{Session, UserType};
 use cryptoki::slot::Slot;
-use cryptoki::types::AuthPin;
-use sha2::{Digest as _, Sha256, Sha384};
+use cryptoki::types::RawAuthPin;
+use sha2::{Digest as _, Sha256, Sha384, Sha512};
 use underskrift::error::CryptoError;
 use underskrift::{CryptoSigner, DigestAlgorithm, SignatureAlgorithm};
 use zunpdf_core::{
@@ -45,6 +45,15 @@ const SHA384_DIGEST_INFO_PREFIX: &[u8] = &[
     0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05,
     0x00, 0x04, 0x30,
 ];
+
+/// ASN.1 DER `DigestInfo` prefix for SHA-512.
+const SHA512_DIGEST_INFO_PREFIX: &[u8] = &[
+    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05,
+    0x00, 0x04, 0x40,
+];
+
+/// Global lock serializing PKCS#11 `C_Initialize` / `C_Finalize` lifecycle calls across threads.
+static PKCS11_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn validate_pkcs11_module_path(raw: &str) -> ZunResult<PathBuf> {
     let trimmed = raw.trim();
@@ -150,11 +159,49 @@ fn probe_pkcs11_modules(explicit: Option<&str>) -> Vec<PathBuf> {
     paths
 }
 
-fn open_pkcs11_ctx(module_path: &Path) -> ZunResult<Pkcs11> {
-    let ctx = Pkcs11::new(module_path)
-        .map_err(|e| ZunError::InvalidArgument(format!("PKCS#11 load error: {e}")))?;
-    let _ = ctx.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK));
-    Ok(ctx)
+struct Pkcs11ContextGuard {
+    ctx: Pkcs11,
+    initialized_by_us: bool,
+}
+
+impl Pkcs11ContextGuard {
+    fn open(module_path: &Path) -> ZunResult<Self> {
+        let _init_guard = PKCS11_INIT_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ctx = Pkcs11::new(module_path)
+            .map_err(|e| ZunError::InvalidArgument(format!("PKCS#11 load error: {e}")))?;
+        let initialized_by_us =
+            match ctx.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
+                Ok(()) => true,
+                Err(cryptoki::error::Error::Pkcs11(
+                    cryptoki::error::RvError::CryptokiAlreadyInitialized,
+                    _,
+                )) => false,
+                Err(e) => {
+                    return Err(ZunError::InvalidArgument(format!(
+                        "PKCS#11 initialize error: {e}"
+                    )));
+                }
+            };
+        Ok(Self {
+            ctx,
+            initialized_by_us,
+        })
+    }
+}
+
+impl Drop for Pkcs11ContextGuard {
+    fn drop(&mut self) {
+        if self.initialized_by_us {
+            let _init_guard = PKCS11_INIT_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(err) = self.ctx.clone().finalize() {
+                eprintln!("PKCS#11 C_Finalize warning: {err}");
+            }
+        }
+    }
 }
 
 /// Enumerate certificates stored inside attached PKCS#11 USB Tokens without failing if absent.
@@ -162,9 +209,10 @@ fn open_pkcs11_ctx(module_path: &Path) -> ZunResult<Pkcs11> {
 pub fn list_pkcs11_token_certs(explicit_module: Option<&str>) -> Vec<AvailableCertificate> {
     let mut out = Vec::new();
     for mod_path in probe_pkcs11_modules(explicit_module) {
-        let Ok(ctx) = open_pkcs11_ctx(&mod_path) else {
+        let Ok(guard) = Pkcs11ContextGuard::open(&mod_path) else {
             continue;
         };
+        let ctx = &guard.ctx;
         let Ok(slots) = ctx.get_slots_with_initialized_token() else {
             continue;
         };
@@ -241,10 +289,11 @@ impl Drop for SessionLogoutGuard<'_> {
 }
 
 struct Pkcs11Signer {
-    ctx: Pkcs11,
+    ctx_guard: Pkcs11ContextGuard,
     slot: Slot,
     pin_bytes: Vec<u8>,
     cka_id: Vec<u8>,
+    cka_label: Vec<u8>,
     cert_der: Vec<u8>,
     digest_alg: DigestAlgorithm,
     sig_alg: SignatureAlgorithm,
@@ -275,10 +324,13 @@ impl Pkcs11Signer {
         cert_id_hex: &str,
         pin: &str,
     ) -> ZunResult<Self> {
-        let ctx = open_pkcs11_ctx(module_path)?;
-        let slots = ctx.get_slots_with_initialized_token().map_err(|e| {
-            ZunError::InvalidArgument(format!("Không tìm thấy khe cắm USB Token: {e}"))
-        })?;
+        let ctx_guard = Pkcs11ContextGuard::open(module_path)?;
+        let slots = ctx_guard
+            .ctx
+            .get_slots_with_initialized_token()
+            .map_err(|e| {
+                ZunError::InvalidArgument(format!("Không tìm thấy khe cắm USB Token: {e}"))
+            })?;
         let slot = match slot_id {
             Some(wanted) => slots
                 .into_iter()
@@ -292,60 +344,79 @@ impl Pkcs11Signer {
                 .ok_or_else(|| ZunError::InvalidArgument("Chưa cắm USB Token PKCS#11".into()))?,
         };
 
-        let session = ctx
-            .open_ro_session(slot)
-            .map_err(|e| ZunError::InvalidArgument(format!("Lỗi mở phiên PKCS#11: {e}")))?;
-        let objs = session
-            .find_objects(&[
-                Attribute::Class(ObjectClass::CERTIFICATE),
-                Attribute::CertificateType(CertificateType::X_509),
-            ])
-            .map_err(|e| {
-                ZunError::InvalidArgument(format!("Không đọc được chứng thư Token: {e}"))
-            })?;
+        let matched_cert = {
+            let session = ctx_guard
+                .ctx
+                .open_ro_session(slot)
+                .map_err(|e| ZunError::InvalidArgument(format!("Lỗi mở phiên PKCS#11: {e}")))?;
+            let objs = session
+                .find_objects(&[
+                    Attribute::Class(ObjectClass::CERTIFICATE),
+                    Attribute::CertificateType(CertificateType::X_509),
+                ])
+                .map_err(|e| {
+                    ZunError::InvalidArgument(format!("Không đọc được chứng thư Token: {e}"))
+                })?;
 
-        let trimmed_id = cert_id_hex.trim();
-        let wildcard = trimmed_id.is_empty();
-        let wanted_id = if wildcard {
-            None
-        } else {
-            Some(decode_hex_bytes(trimmed_id).ok_or_else(|| {
-                ZunError::InvalidArgument("Mã chứng thư Token phải là chuỗi hex hợp lệ".into())
-            })?)
+            let trimmed_id = cert_id_hex.trim();
+            let wildcard = trimmed_id.is_empty();
+            let wanted_id = if wildcard {
+                None
+            } else {
+                Some(decode_hex_bytes(trimmed_id).ok_or_else(|| {
+                    ZunError::InvalidArgument("Mã chứng thư Token phải là chuỗi hex hợp lệ".into())
+                })?)
+            };
+
+            let mut found = None;
+            for obj in objs {
+                let Ok(attrs) = session.get_attributes(
+                    obj,
+                    &[
+                        AttributeType::Value,
+                        AttributeType::Id,
+                        AttributeType::Label,
+                    ],
+                ) else {
+                    continue;
+                };
+                let mut der_opt = None;
+                let mut obj_id = Vec::new();
+                let mut obj_label = Vec::new();
+                for attr in attrs {
+                    match attr {
+                        Attribute::Value(v) => der_opt = Some(v),
+                        Attribute::Id(id) => obj_id = id,
+                        Attribute::Label(lbl) => obj_label = lbl,
+                        _ => {}
+                    }
+                }
+                if let Some(der) = der_opt {
+                    let (_, _, _, fp) = extract_cert_names(&der);
+                    let matched = wildcard
+                        || wanted_id.as_ref().is_some_and(|w| *w == obj_id)
+                        || fp.eq_ignore_ascii_case(trimmed_id);
+                    if matched {
+                        found = Some((der, obj_id, obj_label));
+                        break;
+                    }
+                }
+            }
+            found
         };
 
-        for obj in objs {
-            let Ok(attrs) = session.get_attributes(obj, &[AttributeType::Value, AttributeType::Id])
-            else {
-                continue;
-            };
-            let mut der_opt = None;
-            let mut obj_id = Vec::new();
-            for attr in attrs {
-                match attr {
-                    Attribute::Value(v) => der_opt = Some(v),
-                    Attribute::Id(id) => obj_id = id,
-                    _ => {}
-                }
-            }
-            if let Some(der) = der_opt {
-                let (_, _, _, fp) = extract_cert_names(&der);
-                let matched = wildcard
-                    || wanted_id.as_ref().is_some_and(|w| *w == obj_id)
-                    || fp.eq_ignore_ascii_case(trimmed_id);
-                if matched {
-                    let (digest_alg, sig_alg) = detect_alg_from_cert(&der);
-                    return Ok(Self {
-                        ctx,
-                        slot,
-                        pin_bytes: pin.as_bytes().to_vec(),
-                        cka_id: obj_id,
-                        cert_der: der,
-                        digest_alg,
-                        sig_alg,
-                    });
-                }
-            }
+        if let Some((der, obj_id, obj_label)) = matched_cert {
+            let (digest_alg, sig_alg) = detect_alg_from_cert(&der);
+            return Ok(Self {
+                ctx_guard,
+                slot,
+                pin_bytes: pin.as_bytes().to_vec(),
+                cka_id: obj_id,
+                cka_label: obj_label,
+                cert_der: der,
+                digest_alg,
+                sig_alg,
+            });
         }
 
         Err(ZunError::InvalidArgument(
@@ -357,12 +428,12 @@ impl Pkcs11Signer {
 impl CryptoSigner for Pkcs11Signer {
     fn sign_hash(&self, hash: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let session = self
+            .ctx_guard
             .ctx
             .open_ro_session(self.slot)
             .map_err(|e| CryptoError::SigningFailed(format!("PKCS#11 session: {e}")))?;
-        let pin_str = String::from_utf8_lossy(&self.pin_bytes).into_owned();
-        let auth_pin = AuthPin::new(pin_str.into_boxed_str());
-        let logged_in = match session.login(UserType::User, Some(&auth_pin)) {
+        let raw_pin = RawAuthPin::new(Box::new(self.pin_bytes.clone()));
+        let logged_in = match session.login_with_raw(UserType::User, &raw_pin) {
             Ok(()) => true,
             Err(cryptoki::error::Error::Pkcs11(
                 cryptoki::error::RvError::UserAlreadyLoggedIn,
@@ -385,6 +456,8 @@ impl CryptoSigner for Pkcs11Signer {
         ];
         if !self.cka_id.is_empty() {
             tmpl.push(Attribute::Id(self.cka_id.clone()));
+        } else if !self.cka_label.is_empty() {
+            tmpl.push(Attribute::Label(self.cka_label.clone()));
         }
         let keys = session.find_objects(&tmpl).map_err(|e| {
             CryptoError::SigningFailed(format!("Không tìm thấy khóa ký trên Token: {e}"))
@@ -406,6 +479,7 @@ impl CryptoSigner for Pkcs11Signer {
 
         let prefix = match self.digest_alg {
             DigestAlgorithm::Sha384 => SHA384_DIGEST_INFO_PREFIX,
+            DigestAlgorithm::Sha512 => SHA512_DIGEST_INFO_PREFIX,
             _ => SHA256_DIGEST_INFO_PREFIX,
         };
         let mut digest_info = Vec::with_capacity(prefix.len() + hash.len());
@@ -420,6 +494,7 @@ impl CryptoSigner for Pkcs11Signer {
     fn sign_data(&self, data: &[u8]) -> Result<Vec<u8>, CryptoError> {
         match self.digest_alg {
             DigestAlgorithm::Sha384 => self.sign_hash(&Sha384::digest(data)),
+            DigestAlgorithm::Sha512 => self.sign_hash(&Sha512::digest(data)),
             _ => self.sign_hash(&Sha256::digest(data)),
         }
     }
@@ -447,28 +522,50 @@ pub fn sign_pdf_with_pkcs11(
     out_path: &Path,
     req: &DigitalSignRequest,
 ) -> ZunResult<DigitalSignResult> {
-    let mod_path = match req
+    let signer = if let Some(explicit) = req
         .module_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(explicit) => validate_pkcs11_module_path(explicit)?,
-        None => probe_pkcs11_modules(None)
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
+        let mod_path = validate_pkcs11_module_path(explicit)?;
+        Pkcs11Signer::open(
+            &mod_path,
+            req.slot_id,
+            &req.cert_path_or_id,
+            &req.pin_or_password,
+        )?
+    } else {
+        let candidates = probe_pkcs11_modules(None);
+        if candidates.is_empty() {
+            return Err(ZunError::InvalidArgument(
+                "Không tìm thấy thư viện trình điều khiển PKCS#11 (.dll/.so) của USB Token"
+                    .to_string(),
+            ));
+        }
+        let mut last_err = None;
+        let mut opened = None;
+        for mod_path in candidates {
+            match Pkcs11Signer::open(
+                &mod_path,
+                req.slot_id,
+                &req.cert_path_or_id,
+                &req.pin_or_password,
+            ) {
+                Ok(s) => {
+                    opened = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        opened.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
                 ZunError::InvalidArgument(
-                    "Không tìm thấy thư viện trình điều khiển PKCS#11 (.dll/.so) của USB Token"
-                        .to_string(),
+                    "Không tìm thấy chứng thư khớp trong USB Token".to_string(),
                 )
-            })?,
+            })
+        })?
     };
-    let signer = Pkcs11Signer::open(
-        &mod_path,
-        req.slot_id,
-        &req.cert_path_or_id,
-        &req.pin_or_password,
-    )?;
     run_pdf_signer_blocking(input_path, out_path, req, &signer)
 }

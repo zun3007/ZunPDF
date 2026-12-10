@@ -1,8 +1,11 @@
 <script lang="ts">
   import { Printer, X } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
+  import { modalDialog } from '../lib/a11y';
+  import { pageCanvasAction } from '../lib/canvas_action';
   import { listPrinters, printDocument } from '../lib/ipc';
   import { studio } from '../lib/store.svelte';
+  import { validatePageRangeSpec } from '../lib/viewport_math';
   import type {
     PrintNUp,
     PrintOptions,
@@ -28,6 +31,7 @@
   let pressedOutside = false;
 
   const doc = $derived(studio.activeDoc);
+  const rangeValid = $derived(validatePageRangeSpec(pageRanges, doc?.pageCount ?? 1));
 
   $effect(() => {
     if (!dialogEl) return;
@@ -87,9 +91,10 @@
     return Math.max(1, Math.ceil((effectivePages * multiplier) / perSheet));
   });
 
-  function closeModal(): void {
+  function close(): void {
     errorMsg = null;
     studio.printDialogOpen = false;
+    if (dialogEl) dialogEl.returnValue = '';
   }
 
   function isOutside(e: PointerEvent): boolean {
@@ -100,7 +105,7 @@
 
   async function handleSubmit(event: SubmitEvent): Promise<void> {
     event.preventDefault();
-    if (!doc) return;
+    if (!doc || !rangeValid) return;
     errorMsg = null;
     submitting = true;
     try {
@@ -117,7 +122,7 @@
       };
       const sheets = await printDocument(doc.docId, options);
       studio.showToast(`${i18n.msg.print}: ${sheets}`);
-      closeModal();
+      close();
     } catch (err) {
       errorMsg = String(err);
     } finally {
@@ -128,21 +133,25 @@
 
 <dialog
   bind:this={dialogEl}
+  use:modalDialog={{ open: studio.printDialogOpen, onClose: close }}
   closedby="any"
   aria-labelledby="print-dialog-title"
   class="print-dialog"
-  onclose={() => {
-    studio.printDialogOpen = false;
-    if (dialogEl) dialogEl.returnValue = '';
+  oncancel={(e) => {
+    e.preventDefault();
+    close();
   }}
+  onclose={close}
   onpointerdown={(e) => (pressedOutside = isOutside(e))}
   onpointerup={(e) => {
-    if (pressedOutside && isOutside(e)) closeModal();
+    const outside = pressedOutside && isOutside(e);
+    pressedOutside = false;
+    if (outside) close();
   }}
 >
   <div class="dialog-header">
     <h1 id="print-dialog-title">{i18n.msg.printTitle}</h1>
-    <button type="button" class="close-btn" onclick={closeModal} aria-label={i18n.msg.cancel}>
+    <button type="button" class="close-btn" onclick={close} aria-label={i18n.msg.cancel}>
       <X size={16} />
     </button>
   </div>
@@ -152,8 +161,22 @@
       <div class="preview-title">{i18n.msg.printPreviewTitle}</div>
       <div class="sheet-mock" class:gray={grayscale}>
         <div class="sheet-cells" class:cols-2={nUp === 'Four' || nUp === 'Two' || booklet}>
-          {#each Array.from({ length: nUp === 'Four' ? 4 : nUp === 'Two' || booklet ? 2 : 1 }) as _}
-            <div class="mini-page"></div>
+          {#each Array.from({ length: nUp === 'Four' ? 4 : nUp === 'Two' || booklet ? 2 : 1 }, (_, slotIdx) => slotIdx) as slotIdx (slotIdx)}
+            {#if doc && slotIdx < doc.pageCount}
+              <canvas
+                class="mini-page-canvas"
+                use:pageCanvasAction={{
+                  docId: doc.docId,
+                  pageIndex: slotIdx,
+                  dpi: 96,
+                  version: doc.versionBump,
+                  rotation: doc.viewRotation,
+                  priority: 0,
+                }}
+              ></canvas>
+            {:else}
+              <div class="mini-page"></div>
+            {/if}
           {/each}
         </div>
       </div>
@@ -229,15 +252,17 @@
         </label>
       </div>
 
-      {#if errorMsg}
+      {#if !rangeValid}
+        <div class="inline-error" role="alert">{i18n.msg.printInvalidRange}</div>
+      {:else if errorMsg}
         <div class="inline-error" role="alert">{errorMsg}</div>
       {/if}
 
       <div class="dialog-footer">
-        <button type="button" class="btn-outline" onclick={closeModal}>
+        <button type="button" class="btn-outline" onclick={close}>
           {i18n.msg.cancel}
         </button>
-        <button type="submit" class="btn-accent" disabled={submitting || estimatedSheets === 0}>
+        <button type="submit" class="btn-accent" disabled={submitting || !rangeValid || estimatedSheets === 0}>
           <Printer size={15} />
           <span>{i18n.msg.printSubmit}</span>
         </button>
@@ -330,9 +355,9 @@
     grid-template-columns: 1fr 1fr;
   }
 
-  .mini-page {
-    border: 1px solid #C9C4B8;
-    background: linear-gradient(180deg, #E5F2F1 0%, #FFFFFF 36%);
+  .mini-page, .mini-page-canvas {
+    width: 100%; height: 100%; object-fit: contain;
+    border: 1px solid #C9C4B8; background: #FFFFFF;
   }
 
   .controls-col {
@@ -359,7 +384,7 @@
   .field select {
     height: 32px;
     padding: 0 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-control);
     border-radius: 6px;
     background-color: var(--bg-desk);
     color: var(--ink);
@@ -415,8 +440,8 @@
   }
 
   .btn-outline {
-    border: 1px solid var(--border-strong);
+    border: 1px solid var(--border-control);
     background: transparent;
-    color: var(--ink-muted);
+    color: var(--ink);
   }
 </style>

@@ -3,6 +3,7 @@
   import { applyStampBytes, dataUrlToPngBytes, pickSavePdfDialog } from '../lib/ipc_office';
   import { studio } from '../lib/store.svelte';
   import type { PageMetrics, PdfRect } from '../lib/types';
+  import { effectiveBox, nativeRotationDeg } from '../lib/viewport_math';
 
   interface Props {
     docPath: string;
@@ -16,21 +17,6 @@
 
   let dragBox = $state<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   let stampTapStart = $state<{ x: number; y: number } | null>(null);
-
-  function nativeRotationDeg(rot: PageMetrics['rotation']): number {
-    if (rot === 'Deg90') return 90;
-    if (rot === 'Deg180') return 180;
-    if (rot === 'Deg270') return 270;
-    return 0;
-  }
-
-  function effectiveBox(m: PageMetrics): PdfRect {
-    const left = Math.max(m.media_box.left, m.crop_box.left);
-    const bottom = Math.max(m.media_box.bottom, m.crop_box.bottom);
-    const right = Math.min(m.media_box.right, m.crop_box.right);
-    const top = Math.min(m.media_box.top, m.crop_box.top);
-    return right > left && top > bottom ? { left, bottom, right, top } : m.media_box;
-  }
 
   function normFracToPdfPoint(fx: number, fy: number): { x: number; y: number } {
     const box = effectiveBox(metric);
@@ -57,11 +43,9 @@
   function pdfRectToOverlayPct(rect: PdfRect) {
     const a = pdfPointToNormFrac(rect.left, rect.bottom);
     const b = pdfPointToNormFrac(rect.right, rect.top);
-    const left = Math.min(a.fx, b.fx) * 100;
-    const top = Math.min(a.fy, b.fy) * 100;
     return {
-      left,
-      top,
+      left: Math.min(a.fx, b.fx) * 100,
+      top: Math.min(a.fy, b.fy) * 100,
       width: Math.abs(b.fx - a.fx) * 100,
       height: Math.abs(b.fy - a.fy) * 100,
     };
@@ -77,7 +61,7 @@
       stampTapStart = { x: e.clientX, y: e.clientY };
       return;
     }
-    if (studio.activeLens === 'annotate') {
+    if (studio.activeLens === 'annotate' || (studio.activeLens === 'sign' && studio.pickSignatureSpotActive)) {
       target.setPointerCapture(e.pointerId);
       dragBox = { x0: fx, y0: fy, x1: fx, y1: fy };
     }
@@ -86,9 +70,11 @@
   function handlePointerMove(e: PointerEvent): void {
     if (!dragBox) return;
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    const fx = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
-    const fy = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
-    dragBox = { ...dragBox, x1: fx, y1: fy };
+    dragBox = {
+      ...dragBox,
+      x1: Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width))),
+      y1: Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height))),
+    };
   }
 
   function handlePointerUp(e: PointerEvent): void {
@@ -107,20 +93,56 @@
     if (!dragBox) return;
     const { x0, y0, x1, y1 } = dragBox;
     dragBox = null;
-    if (Math.abs(x1 - x0) < 0.01 || Math.abs(y1 - y0) < 0.01) return;
     const p0 = normFracToPdfPoint(x0, y0);
     const p1 = normFracToPdfPoint(x1, y1);
-    studio.queueRedactionRegion({
-      page_index: pageIndex,
-      rect: {
-        left: Math.min(p0.x, p1.x),
-        bottom: Math.min(p0.y, p1.y),
-        right: Math.max(p0.x, p1.x),
-        top: Math.max(p0.y, p1.y),
-      },
-      label: null,
-      fill_rgb: [20, 24, 30],
-    });
+    const left = Math.min(p0.x, p1.x);
+    const bottom = Math.min(p0.y, p1.y);
+    const right = Math.max(p0.x, p1.x);
+    const top = Math.max(p0.y, p1.y);
+
+    if (studio.activeLens === 'sign' && studio.pickSignatureSpotActive) {
+      const sigRect: [number, number, number, number] =
+        Math.abs(x1 - x0) < 0.015
+          ? [left, Math.max(0, bottom - 48), left + 180, bottom]
+          : [left, bottom, right, top];
+      studio.pickedSignatureSpot = { pageIndex, rect: sigRect };
+      studio.pickSignatureSpotActive = false;
+      studio.showToast(i18n.msg.signSpotPickedToast);
+      return;
+    }
+
+    if (studio.annotateMode === 'StickyNote') {
+      studio.queueAnnotation({
+        page_index: pageIndex,
+        kind: 'StickyNote',
+        rect: [left, Math.max(0, top - 22), left + 22, top],
+        color_rgb: studio.annotateColorRgb,
+        opacity: 1.0,
+        contents: i18n.msg.annotateDefaultNoteText,
+        author: 'ZunPDF',
+      });
+      return;
+    }
+
+    if (Math.abs(x1 - x0) < 0.01 || Math.abs(y1 - y0) < 0.01) return;
+    if (studio.annotateMode === 'redact') {
+      studio.queueRedactionRegion({
+        page_index: pageIndex,
+        rect: { left, bottom, right, top },
+        label: null,
+        fill_rgb: [20, 24, 30],
+      });
+    } else {
+      studio.queueAnnotation({
+        page_index: pageIndex,
+        kind: studio.annotateMode,
+        rect: [left, bottom, right, top],
+        color_rgb: studio.annotateColorRgb,
+        opacity: studio.annotateMode === 'Highlight' ? 0.42 : 1.0,
+        contents: studio.annotateMode === 'FreeText' ? i18n.msg.annotateDefaultNoteText : '',
+        author: 'ZunPDF',
+      });
+    }
   }
 
   async function placeStampAt(fx: number, fy: number): Promise<void> {
@@ -187,10 +209,50 @@
         {#if box.label}<span>{box.label}</span>{/if}
       </div>
     {/each}
+
+    {#each studio.pendingAnnotations.filter((a) => a.page_index === pageIndex) as ann (ann.uid)}
+      {@const pct = pdfRectToOverlayPct({
+        left: ann.rect[0],
+        bottom: ann.rect[1],
+        right: ann.rect[2],
+        top: ann.rect[3],
+      })}
+      {@const rgb = `${ann.color_rgb[0]}, ${ann.color_rgb[1]}, ${ann.color_rgb[2]}`}
+      <div
+        class="annot-preview"
+        class:underline={ann.kind === 'Underline'}
+        class:note={ann.kind === 'StickyNote' || ann.kind === 'FreeText'}
+        style:left={`${pct.left}%`}
+        style:top={`${pct.top}%`}
+        style:width={`${pct.width}%`}
+        style:height={`${pct.height}%`}
+        style:border-color={`rgb(${rgb})`}
+        style:background={ann.kind === 'Highlight'
+          ? `rgba(${rgb}, 0.35)`
+          : ann.kind === 'FreeText'
+            ? 'rgba(255, 252, 232, 0.9)'
+            : `rgba(${rgb}, 0.16)`}
+      >
+        {#if (ann.kind === 'StickyNote' || ann.kind === 'FreeText') && ann.contents}
+          <span class="annot-label">{ann.contents}</span>
+        {/if}
+      </div>
+    {/each}
+  {:else if studio.activeLens === 'sign' && studio.pickedSignatureSpot?.pageIndex === pageIndex}
+    {@const sig = studio.pickedSignatureSpot.rect}
+    {@const pct = pdfRectToOverlayPct({ left: sig[0], bottom: sig[1], right: sig[2], top: sig[3] })}
+    <div
+      class="sig-spot-preview"
+      style:left={`${pct.left}%`}
+      style:top={`${pct.top}%`}
+      style:width={`${pct.width}%`}
+      style:height={`${pct.height}%`}
+    ></div>
   {/if}
   {#if dragBox}
     <div
       class="redact-preview drafting"
+      class:annot-draft={studio.activeLens === 'annotate' && studio.annotateMode !== 'redact'}
       style:left={`${Math.min(dragBox.x0, dragBox.x1) * 100}%`}
       style:top={`${Math.min(dragBox.y0, dragBox.y1) * 100}%`}
       style:width={`${Math.abs(dragBox.x1 - dragBox.x0) * 100}%`}
@@ -203,4 +265,10 @@
   .tool-overlay { position: absolute; inset: 0; cursor: crosshair; touch-action: none; }
   .redact-preview { position: absolute; border: 2px solid var(--danger); background: rgba(20, 24, 30, 0.72); color: #ffffff; font-size: 11px; font-weight: 600; display: flex; align-items: center; justify-content: center; pointer-events: none; }
   .redact-preview.drafting { background: rgba(185, 28, 28, 0.24); }
+  .redact-preview.annot-draft { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 22%, transparent); }
+  .annot-preview { position: absolute; pointer-events: none; border: 1px solid transparent; border-radius: 2px; overflow: hidden; }
+  .annot-preview.underline { border-width: 0 0 2.5px 0; background: transparent !important; }
+  .annot-preview.note { border-width: 1.5px; padding: 2px 4px; color: #161a1e; font-size: 10.5px; font-weight: 500; }
+  .annot-label { display: -webkit-box; line-clamp: 2; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .sig-spot-preview { position: absolute; pointer-events: none; border: 2px dashed var(--accent); background: color-mix(in srgb, var(--accent) 22%, transparent); border-radius: 4px; }
 </style>

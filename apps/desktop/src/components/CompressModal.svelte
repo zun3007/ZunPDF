@@ -1,6 +1,7 @@
 <script lang="ts">
   import { CheckCircle2, Minimize2, X } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
+  import { modalDialog } from '../lib/a11y';
   import { compressDocument, pickSavePdfDialog } from '../lib/ipc_office';
   import { studio } from '../lib/store.svelte';
   import type { CompressPreset, CompressReport } from '../lib/types';
@@ -76,6 +77,7 @@
 
 <dialog
   bind:this={dialogEl}
+  use:modalDialog={{ open: studio.compressModalOpen, onClose: close }}
   class="compress-dialog"
   aria-label={i18n.msg.compressTitle}
   oncancel={(e) => {

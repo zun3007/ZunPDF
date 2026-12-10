@@ -2,6 +2,7 @@
   import { Download, RefreshCw, Settings, Sparkles, X } from 'lucide-svelte';
   import logoImg from '../assets/zunpdf-logo.png';
   import { i18n } from '../i18n/index.svelte';
+  import { modalDialog } from '../lib/a11y';
   import { openDefaultAppsSettings } from '../lib/ipc';
   import { checkForAppUpdate, installAddon, installAppUpdate, listAddons } from '../lib/ipc_phase3';
   import { studio } from '../lib/store.svelte';
@@ -15,7 +16,7 @@
   let updateAvailable = $state(false);
   let installingUpdate = $state(false);
   let checkingUpdate = $state(false);
-  let appVersion = $state('0.3.0');
+  let appVersion = $state('0.4.0');
   let pressedOutside = false;
 
   function isOutside(e: PointerEvent): boolean {
@@ -112,9 +113,14 @@
 
 <dialog
   bind:this={dialogEl}
+  use:modalDialog={{ open: studio.settingsModalOpen, onClose: close }}
   closedby="any"
   aria-labelledby="settings-modal-title"
   class="settings-dialog"
+  oncancel={(e) => {
+    e.preventDefault();
+    close();
+  }}
   onclose={close}
   onpointerdown={(e) => (pressedOutside = isOutside(e))}
   onpointerup={(e) => {
@@ -252,9 +258,9 @@
   .adv-details summary { font-size: 11.5px; font-weight: 600; color: var(--ink-muted); cursor: pointer; }
   .adv-body { margin-top: 8px; display: flex; flex-direction: column; gap: 7px; }
   .addon-install-row { display: flex; gap: 8px; }
-  .field-in { flex: 1; height: 30px; padding: 0 9px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); font-size: 12px; }
+  .field-in { flex: 1; height: 30px; padding: 0 9px; border: 1px solid var(--border-control); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); font-size: 12px; }
   .btn-outline, .btn-soft { height: 30px; padding: 0 11px; border-radius: 7px; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap; }
   .btn-outline:disabled, .btn-soft:disabled { opacity: 0.45; cursor: not-allowed; }
-  .btn-outline { border: 1px solid var(--border-strong); background: transparent; color: var(--ink); }
+  .btn-outline { border: 1px solid var(--border-control); background: transparent; color: var(--ink); }
   .btn-soft { border: 1px solid var(--accent); background: var(--accent-soft); color: var(--accent); }
 </style>

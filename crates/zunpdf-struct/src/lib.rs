@@ -14,10 +14,12 @@ pub use compress::{
     compress_structural_doc, encode_png_up_flate, save_compact_pdf,
 };
 pub use export_office::{export_pages_to_docx, export_tables_to_xlsx};
-pub use inspect::{StructuralReport, inspect_structure};
+pub use inspect::{StructuralReport, inspect_structure, inspect_structure_bytes};
 pub use ocg::{parse_ocg_layers, patch_ocg_visibility};
 pub use redact_scrub::scrub_redacted_cos;
-pub use repair::{LoadedStructDoc, load_document_tolerant, preprocess_pdf_bytes};
+pub use repair::{
+    LoadedStructDoc, load_document_tolerant, load_document_tolerant_bytes, preprocess_pdf_bytes,
+};
 pub use security::{decrypt_pdf_file, encrypt_pdf_aes256, encrypt_pdf_bytes_aes256};
 pub use strings::decode_pdf_string;
 

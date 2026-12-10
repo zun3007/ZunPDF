@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use zip::CompressionMethod;
 use zip::write::{SimpleFileOptions, ZipWriter};
 use zunpdf_core::{
-    OfficeExportFormat, OfficeExportReport, ZunError, ZunResult, atomic_replace_file,
+    OfficeExportFormat, OfficeExportReport, ZunError, ZunResult, atomic_replace_file, next_temp_seq,
 };
 
 struct AtomicTempGuard {
@@ -30,11 +30,12 @@ fn temp_sibling_path(target: &Path) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
+    let seq = next_temp_seq();
     let name = target.file_name().map_or_else(
         || "export.bin".to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
-    target.with_file_name(format!(".{name}.{pid}.{nanos}.zunpdf.tmp"))
+    target.with_file_name(format!(".{name}.{pid}.{nanos}.{seq}.zunpdf.tmp"))
 }
 
 fn escape_xml(raw: &str) -> String {
@@ -192,12 +193,13 @@ fn col_index_to_letters(mut idx_1based: usize) -> String {
     chars.into_iter().rev().collect()
 }
 
-fn unique_sheet_name(raw: &str, fallback_idx: usize, seen: &mut HashSet<String>) -> String {
+fn unique_sheet_name(raw: &str, fallback_idx: usize, seen_lower: &mut HashSet<String>) -> String {
     let base: String = raw
         .chars()
         .filter(|c| !matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\'))
         .collect::<String>()
         .trim()
+        .trim_matches('\'')
         .chars()
         .take(26)
         .collect();
@@ -208,7 +210,7 @@ fn unique_sheet_name(raw: &str, fallback_idx: usize, seen: &mut HashSet<String>)
     };
     let mut candidate = stem.clone();
     let mut suffix = 2_usize;
-    while !seen.insert(candidate.clone()) {
+    while !seen_lower.insert(candidate.to_lowercase()) {
         candidate = format!("{}_{suffix}", stem.chars().take(24).collect::<String>());
         suffix += 1;
     }
@@ -216,6 +218,9 @@ fn unique_sheet_name(raw: &str, fallback_idx: usize, seen: &mut HashSet<String>)
 }
 
 fn is_safe_excel_number(trimmed: &str) -> bool {
+    if trimmed.starts_with('+') {
+        return false;
+    }
     let unsigned = trimmed.strip_prefix('-').unwrap_or(trimmed);
     if unsigned.is_empty() {
         return false;

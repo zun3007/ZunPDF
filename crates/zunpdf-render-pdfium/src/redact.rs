@@ -8,8 +8,8 @@ use image::{DynamicImage, Rgba};
 use pdfium_render::prelude::*;
 use sha2::{Digest, Sha256};
 use zunpdf_core::{
-    PageMetrics, PageTransform, PdfRect, Point2D, PxRect, RedactionReceipt, RedactionRegion,
-    RgbaFrame, SafetyPolicy, ZunError, ZunResult,
+    PageMetrics, PageTransform, PdfRect, PxRect, RedactionReceipt, RedactionRegion, RgbaFrame,
+    SafetyPolicy, ZunError, ZunResult, atomic_replace_file,
 };
 use zunpdf_struct::{
     EncodedPageImage, RasterPagePayload, build_raster_pdf, encode_png_up_flate, scrub_redacted_cos,
@@ -17,7 +17,7 @@ use zunpdf_struct::{
 
 use crate::compress::quantize_cad_indexed;
 use crate::render::{
-    TempFileGuard, inspect_page_metrics, maybe_reencrypt_bytes, open_document_path,
+    TempFileGuard, inspect_page_metrics, maybe_reencrypt_source, open_document_path,
     render_page_rgba, temp_output_path,
 };
 use crate::text::extract_page_text_spans;
@@ -285,16 +285,16 @@ fn verify_redacted_pixel_mask(
     };
 
     if x1 <= x0 || y1 <= y0 {
-        return true;
+        return false;
     }
-    let inset_x = if x1 - x0 > 4 { 2 } else { 0 };
-    let inset_y = if y1 - y0 > 4 { 2 } else { 0 };
+    let inset_x = if x1 - x0 > 6 { 2 } else { 0 };
+    let inset_y = if y1 - y0 > 6 { 2 } else { 0 };
     let ix0 = x0 + inset_x;
     let iy0 = y0 + inset_y;
     let ix1 = x1 - inset_x;
     let iy1 = y1 - inset_y;
     if ix1 <= ix0 || iy1 <= iy0 {
-        return true;
+        return false;
     }
     for py in iy0..iy1 {
         for px in ix0..ix1 {
@@ -472,7 +472,8 @@ pub fn apply_redactions(
         .create_new_pdf()
         .map_err(|err| ZunError::PdfOpen(format!("create_new_pdf failed: {err}")))?;
 
-    for idx in 0..page_count {
+    let mut idx = 0_u32;
+    while idx < page_count {
         if let Some(page_regs) = by_page.get(&idx) {
             append_redacted_page(
                 pdfium,
@@ -483,11 +484,22 @@ pub fn apply_redactions(
                 &policy,
                 &mut tracking,
             )?;
+            idx += 1;
         } else {
+            let start = idx;
+            while idx + 1 < page_count && !by_page.contains_key(&(idx + 1)) {
+                idx += 1;
+            }
+            let range = if start == idx {
+                format!("{}", start + 1)
+            } else {
+                format!("{}-{}", start + 1, idx + 1)
+            };
             let target_idx = dest.pages().len();
             dest.pages_mut()
-                .copy_pages_from_document(&orig_doc, &(idx + 1).to_string(), target_idx)
+                .copy_pages_from_document(&orig_doc, &range, target_idx)
                 .map_err(|err| ZunError::PdfOpen(err.to_string()))?;
+            idx += 1;
         }
     }
 
@@ -496,7 +508,7 @@ pub fn apply_redactions(
         .map_err(|err| ZunError::PdfOpen(format!("Redacted save_to_bytes failed: {err}")))?;
     drop(dest);
     let scrubbed_bytes = scrub_redacted_cos(&raw_bytes, regions)?;
-    let final_bytes = maybe_reencrypt_bytes(scrubbed_bytes, password)?;
+    let final_bytes = maybe_reencrypt_source(scrubbed_bytes, input, password)?;
 
     if let Some(parent) = output.parent()
         && !parent.as_os_str().is_empty()
@@ -518,7 +530,7 @@ pub fn apply_redactions(
     )?;
 
     drop(orig_doc);
-    std::fs::rename(&temp_path, output)?;
+    atomic_replace_file(&temp_path, output)?;
     temp_guard.disarm();
 
     Ok(RedactionReceipt {
@@ -531,6 +543,3 @@ pub fn apply_redactions(
         metadata_scrubbed: true,
     })
 }
-
-#[allow(dead_code)]
-fn _point_unused(_p: Point2D) {}

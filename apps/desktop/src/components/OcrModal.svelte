@@ -1,6 +1,7 @@
 <script lang="ts">
   import { ScanText, X } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
+  import { modalDialog } from '../lib/a11y';
   import { pickSavePdfDialog } from '../lib/ipc_office';
   import { installAddon, listAddons, runOcrDocument } from '../lib/ipc_phase3';
   import { studio } from '../lib/store.svelte';
@@ -46,6 +47,7 @@
   }
 
   function close(): void {
+    errorMsg = null;
     studio.ocrModalOpen = false;
   }
 
@@ -73,7 +75,7 @@
     try {
       report = await runOcrDocument(
         doc.path,
-        { language: 'vi+en', auto_rotate: autoRotate, deskew, page_ranges: pageRanges, render_dpi: 240 },
+        { language: 'vi+en', auto_rotate: autoRotate, deskew, page_ranges: pageRanges, render_dpi: 300 },
         out,
         doc.password,
       );
@@ -96,10 +98,15 @@
 
 <dialog
   bind:this={dialogEl}
+  use:modalDialog={{ open: studio.ocrModalOpen, onClose: close }}
   closedby="any"
   aria-labelledby="ocr-modal-title"
   class="ocr-dialog"
-  onclose={() => (studio.ocrModalOpen = false)}
+  oncancel={(e) => {
+    e.preventDefault();
+    close();
+  }}
+  onclose={close}
   onpointerdown={(e) => (pressedOutside = isOutside(e))}
   onpointerup={(e) => {
     const outside = pressedOutside && isOutside(e);
@@ -155,7 +162,7 @@
   .hint-text { margin: 0; font-size: 12.5px; color: var(--ink-muted); line-height: 1.45; }
   .pack-warn { padding: 10px; border-radius: 8px; border: 1px solid var(--warn-ink); background: var(--warn-soft); color: var(--warn-ink); font-size: 12px; display: flex; flex-direction: column; gap: 8px; }
   .field-label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 500; }
-  .field-in { height: 34px; padding: 0 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg-desk); color: var(--ink); font-size: 12.5px; }
+  .field-in { height: 34px; padding: 0 10px; border: 1px solid var(--border-control); border-radius: 7px; background: var(--bg-desk); color: var(--ink); font-size: 12.5px; }
   .check-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer; }
   .result-card { padding: 10px; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent-soft); color: var(--accent); font-size: 12.5px; font-weight: 500; }
   .err-text { margin: 0; font-size: 12px; color: var(--danger); }
@@ -163,7 +170,7 @@
   .btn-soft, .btn-outline, .btn-primary { height: 32px; padding: 0 12px; border-radius: 7px; font-size: 12.5px; font-weight: 600; cursor: pointer; }
   .btn-soft { border: 1px solid var(--accent); background: var(--accent-soft); color: var(--accent); align-self: flex-start; }
   .btn-soft:disabled { opacity: 0.45; cursor: not-allowed; }
-  .btn-outline { border: 1px solid var(--border-strong); background: transparent; color: var(--ink); }
+  .btn-outline { border: 1px solid var(--border-control); background: transparent; color: var(--ink); }
   .btn-primary { border: none; background: var(--accent); color: var(--accent-ink); }
   .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
 </style>

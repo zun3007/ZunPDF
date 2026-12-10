@@ -1,17 +1,20 @@
 //! Phase 2 actor task definitions and execution handlers kept separate from core `actor.rs`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use pdfium_render::prelude::Pdfium;
 use zunpdf_core::{
-    CompareReport, CompressOptions, CompressReport, PageNumberOptions, PageOpSpec,
+    AnnotationReceipt, AnnotationSpec, CompareReport, CompressOptions, CompressReport,
+    FormFieldInfo, FormFieldUpdate, FormFillReport, PageNumberOptions, PageOpSpec,
     RedactionReceipt, RedactionRegion, RenderPriority, RgbaFrame, SafetyPolicy, StampPlacement,
     WatermarkOptions, ZunResult,
 };
 
 use crate::actor::{ActorTask, PdfiumActor};
+use crate::annotations::apply_annotations_native;
 use crate::compress::compress_pdf_safe;
+use crate::forms::{fill_form_fields, list_form_fields};
 use crate::office_ops::{
     CompareSide, apply_page_numbers, apply_stamp_image, apply_watermark, compare_documents,
     compare_documents_summary, compare_page_diff, images_to_pdf, organize_pages,
@@ -92,6 +95,46 @@ pub(crate) enum OfficeTask {
         dpi: f32,
         reply: mpsc::SyncSender<ZunResult<RgbaFrame>>,
     },
+    ApplyAnnotations {
+        input: PathBuf,
+        password: Option<String>,
+        specs: Vec<AnnotationSpec>,
+        output: PathBuf,
+        reply: mpsc::SyncSender<ZunResult<AnnotationReceipt>>,
+    },
+    ListFormFields {
+        input: PathBuf,
+        password: Option<String>,
+        reply: mpsc::SyncSender<ZunResult<Vec<FormFieldInfo>>>,
+    },
+    FillFormFields {
+        input: PathBuf,
+        password: Option<String>,
+        updates: Vec<FormFieldUpdate>,
+        flatten: bool,
+        output: PathBuf,
+        reply: mpsc::SyncSender<ZunResult<FormFillReport>>,
+    },
+}
+
+impl OfficeTask {
+    pub(crate) fn output_target(&self) -> Option<&Path> {
+        match self {
+            Self::Compress { output, .. }
+            | Self::Redact { output, .. }
+            | Self::Organize { output, .. }
+            | Self::ImagesToPdf { output, .. }
+            | Self::ApplyStamp { output, .. }
+            | Self::ApplyWatermark { output, .. }
+            | Self::ApplyPageNumbers { output, .. }
+            | Self::ApplyAnnotations { output, .. }
+            | Self::FillFormFields { output, .. } => Some(output.as_path()),
+            Self::Compare { .. }
+            | Self::CompareSummary { .. }
+            | Self::ComparePageDiff { .. }
+            | Self::ListFormFields { .. } => None,
+        }
+    }
 }
 
 pub(crate) fn execute_office_task(pdfium: &Pdfium, policy: &SafetyPolicy, task: OfficeTask) {
@@ -205,6 +248,51 @@ fn execute_stamp_and_compare_task(pdfium: &Pdfium, policy: &SafetyPolicy, task: 
     }
 }
 
+fn execute_annotation_or_form_task(pdfium: &Pdfium, task: OfficeTask) {
+    match task {
+        OfficeTask::ApplyAnnotations {
+            input,
+            password,
+            specs,
+            output,
+            reply,
+        } => {
+            let _ = reply.send(apply_annotations_native(
+                pdfium,
+                &input,
+                password.as_deref(),
+                &specs,
+                &output,
+            ));
+        }
+        OfficeTask::ListFormFields {
+            input,
+            password,
+            reply,
+        } => {
+            let _ = reply.send(list_form_fields(pdfium, &input, password.as_deref()));
+        }
+        OfficeTask::FillFormFields {
+            input,
+            password,
+            updates,
+            flatten,
+            output,
+            reply,
+        } => {
+            let _ = reply.send(fill_form_fields(
+                pdfium,
+                &input,
+                password.as_deref(),
+                &updates,
+                flatten,
+                &output,
+            ));
+        }
+        _ => {}
+    }
+}
+
 fn execute_compare_task(pdfium: &Pdfium, policy: &SafetyPolicy, task: OfficeTask) {
     match task {
         OfficeTask::Compare {
@@ -267,7 +355,7 @@ fn execute_compare_task(pdfium: &Pdfium, policy: &SafetyPolicy, task: OfficeTask
                 policy,
             ));
         }
-        _ => {}
+        other => execute_annotation_or_form_task(pdfium, other),
     }
 }
 
@@ -280,7 +368,7 @@ impl PdfiumActor {
         options: CompressOptions,
         output: PathBuf,
     ) -> ZunResult<CompressReport> {
-        self.request(RenderPriority::VisibleViewport, None, |reply| {
+        self.request(RenderPriority::Adjacent, None, |reply| {
             ActorTask::Office(OfficeTask::Compress {
                 input,
                 password,
@@ -299,7 +387,7 @@ impl PdfiumActor {
         regions: Vec<RedactionRegion>,
         output: PathBuf,
     ) -> ZunResult<RedactionReceipt> {
-        self.request(RenderPriority::VisibleViewport, None, |reply| {
+        self.request(RenderPriority::Adjacent, None, |reply| {
             ActorTask::Office(OfficeTask::Redact {
                 input,
                 password,
@@ -318,7 +406,7 @@ impl PdfiumActor {
         ops: Vec<PageOpSpec>,
         output: PathBuf,
     ) -> ZunResult<u32> {
-        self.request(RenderPriority::VisibleViewport, None, |reply| {
+        self.request(RenderPriority::Adjacent, None, |reply| {
             ActorTask::Office(OfficeTask::Organize {
                 input,
                 password,
@@ -331,7 +419,7 @@ impl PdfiumActor {
 
     /// Assemble raster images into a crisp multi-page PDF.
     pub fn images_to_pdf(&self, images: Vec<PathBuf>, output: PathBuf) -> ZunResult<u32> {
-        self.request(RenderPriority::VisibleViewport, None, |reply| {
+        self.request(RenderPriority::Adjacent, None, |reply| {
             ActorTask::Office(OfficeTask::ImagesToPdf {
                 images,
                 output,
@@ -349,7 +437,7 @@ impl PdfiumActor {
         placement: StampPlacement,
         output: PathBuf,
     ) -> ZunResult<()> {
-        self.request(RenderPriority::VisibleViewport, None, |reply| {
+        self.request(RenderPriority::Adjacent, None, |reply| {
             ActorTask::Office(OfficeTask::ApplyStamp {
                 input,
                 password,
@@ -369,7 +457,7 @@ impl PdfiumActor {
         options: WatermarkOptions,
         output: PathBuf,
     ) -> ZunResult<u32> {
-        self.request(RenderPriority::VisibleViewport, None, |reply| {
+        self.request(RenderPriority::Adjacent, None, |reply| {
             ActorTask::Office(OfficeTask::ApplyWatermark {
                 input,
                 password,
@@ -388,7 +476,7 @@ impl PdfiumActor {
         options: PageNumberOptions,
         output: PathBuf,
     ) -> ZunResult<u32> {
-        self.request(RenderPriority::VisibleViewport, None, |reply| {
+        self.request(RenderPriority::Adjacent, None, |reply| {
             ActorTask::Office(OfficeTask::ApplyPageNumbers {
                 input,
                 password,
@@ -406,7 +494,7 @@ impl PdfiumActor {
         right_path: PathBuf,
         dpi: f32,
     ) -> ZunResult<(CompareReport, Vec<(u32, RgbaFrame)>)> {
-        self.request(RenderPriority::VisibleViewport, None, |reply| {
+        self.request(RenderPriority::Adjacent, None, |reply| {
             ActorTask::Office(OfficeTask::Compare {
                 left_path,
                 right_path,
@@ -425,7 +513,7 @@ impl PdfiumActor {
         right_password: Option<String>,
         dpi: f32,
     ) -> ZunResult<CompareReport> {
-        self.request(RenderPriority::VisibleViewport, None, |reply| {
+        self.request(RenderPriority::Adjacent, None, |reply| {
             ActorTask::Office(OfficeTask::CompareSummary {
                 left_path,
                 left_password,
@@ -447,7 +535,7 @@ impl PdfiumActor {
         page_index: u32,
         dpi: f32,
     ) -> ZunResult<RgbaFrame> {
-        self.request(RenderPriority::VisibleViewport, None, |reply| {
+        self.request(RenderPriority::Adjacent, None, |reply| {
             ActorTask::Office(OfficeTask::ComparePageDiff {
                 left_path,
                 left_password,
@@ -455,6 +543,61 @@ impl PdfiumActor {
                 right_password,
                 page_index,
                 dpi,
+                reply,
+            })
+        })
+    }
+
+    /// Persist native ISO 32000-1 non-destructive annotations (`Highlight`, `Underline`, `StickyNote`, `FreeText`).
+    pub fn apply_annotations(
+        &self,
+        input: PathBuf,
+        password: Option<String>,
+        specs: Vec<AnnotationSpec>,
+        output: PathBuf,
+    ) -> ZunResult<AnnotationReceipt> {
+        self.request(RenderPriority::Adjacent, None, |reply| {
+            ActorTask::Office(OfficeTask::ApplyAnnotations {
+                input,
+                password,
+                specs,
+                output,
+                reply,
+            })
+        })
+    }
+
+    /// Enumerate interactive `AcroForm` widgets across every page of `input`.
+    pub fn list_form_fields(
+        &self,
+        input: PathBuf,
+        password: Option<String>,
+    ) -> ZunResult<Vec<FormFieldInfo>> {
+        self.request(RenderPriority::Adjacent, None, |reply| {
+            ActorTask::Office(OfficeTask::ListFormFields {
+                input,
+                password,
+                reply,
+            })
+        })
+    }
+
+    /// Update `AcroForm` field values (preserving Vietnamese UTF-16BE & optional static flattening).
+    pub fn fill_form_fields(
+        &self,
+        input: PathBuf,
+        password: Option<String>,
+        updates: Vec<FormFieldUpdate>,
+        flatten: bool,
+        output: PathBuf,
+    ) -> ZunResult<FormFillReport> {
+        self.request(RenderPriority::Adjacent, None, |reply| {
+            ActorTask::Office(OfficeTask::FillFormFields {
+                input,
+                password,
+                updates,
+                flatten,
+                output,
                 reply,
             })
         })

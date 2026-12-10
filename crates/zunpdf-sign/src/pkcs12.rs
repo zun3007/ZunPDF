@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use underskrift::{
     Color, CryptoSigner, FontSpec, PadesLevel, PdfSigner, SignatureLayout, SignatureRect,
@@ -10,7 +11,7 @@ use underskrift::{
     VisibleSignatureConfig,
 };
 use zunpdf_core::{
-    DigitalSignRequest, DigitalSignResult, ZunError, ZunResult, atomic_replace_file,
+    DigitalSignRequest, DigitalSignResult, ZunError, ZunResult, atomic_replace_file, next_temp_seq,
     resolve_verified_socket_addr, validate_safe_url_str,
 };
 
@@ -39,11 +40,12 @@ pub(crate) fn write_bytes_atomic(out_path: &Path, bytes: &[u8]) -> ZunResult<u64
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
+    let seq = next_temp_seq();
     let name = out_path.file_name().map_or_else(
         || "signed.pdf".to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
-    let tmp = out_path.with_file_name(format!(".{name}.{pid}.{nanos}.zunpdf.tmp"));
+    let tmp = out_path.with_file_name(format!(".{name}.{pid}.{seq}.{nanos}.zunpdf.tmp"));
     let mut guard = AtomicTmp {
         path: tmp.clone(),
         committed: false,
@@ -58,6 +60,63 @@ pub(crate) fn write_bytes_atomic(out_path: &Path, bytes: &[u8]) -> ZunResult<u64
     atomic_replace_file(&tmp, out_path)?;
     guard.committed = true;
     Ok(bytes.len() as u64)
+}
+
+fn load_vietnamese_font_bytes() -> Option<(Vec<u8>, &'static str)> {
+    static CACHED: OnceLock<Option<(Vec<u8>, &'static str)>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
+            if cfg!(windows) {
+                let win_dir =
+                    std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+                let fonts = Path::new(&win_dir).join("Fonts");
+                candidates.push((fonts.join("segoeui.ttf"), "SegoeUI"));
+                candidates.push((fonts.join("arial.ttf"), "Arial"));
+                candidates.push((fonts.join("tahoma.ttf"), "Tahoma"));
+            } else if cfg!(target_os = "macos") {
+                candidates.push((
+                    PathBuf::from("/System/Library/Fonts/Supplemental/Arial.ttf"),
+                    "Arial",
+                ));
+                candidates.push((
+                    PathBuf::from("/Library/Fonts/Arial Unicode.ttf"),
+                    "ArialUnicodeMS",
+                ));
+            } else {
+                candidates.push((
+                    PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+                    "DejaVuSans",
+                ));
+                candidates.push((
+                    PathBuf::from(
+                        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                    ),
+                    "LiberationSans",
+                ));
+                candidates.push((
+                    PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+                    "NotoSans-Regular",
+                ));
+            }
+            for (path, name) in candidates {
+                if let Ok(bytes) = std::fs::read(path) {
+                    return Some((bytes, name));
+                }
+            }
+            None
+        })
+        .clone()
+}
+
+fn visible_signature_font() -> FontSpec {
+    if let Some((data, name)) = load_vietnamese_font_bytes() {
+        return FontSpec::Embedded {
+            data,
+            name: name.to_string(),
+        };
+    }
+    FontSpec::Standard14(Standard14Font::Helvetica)
 }
 
 fn validate_optional_tsa_url(raw: Option<&str>) -> ZunResult<Option<String>> {
@@ -93,7 +152,7 @@ fn build_signing_options(
                         req.reason.trim()
                     }),
                 ],
-                font: FontSpec::Standard14(Standard14Font::Helvetica),
+                font: visible_signature_font(),
                 font_size: 8.5,
                 color: Color::new(0.06, 0.09, 0.16),
                 line_spacing: 1.25,

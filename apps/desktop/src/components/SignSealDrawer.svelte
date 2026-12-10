@@ -1,15 +1,24 @@
 <script lang="ts">
   import { Eraser, PenTool, Stamp, Trash2, Upload } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
-  import { cleanImageWhiteBackgroundDataUrl } from '../lib/ipc_office';
+  import { rovingTabs } from '../lib/a11y';
+  import {
+    applyStampBytes,
+    cleanImageWhiteBackgroundDataUrl,
+    dataUrlToPngBytes,
+    pickSavePdfDialog,
+  } from '../lib/ipc_office';
   import { studio } from '../lib/store.svelte';
+  import { effectiveBox } from '../lib/viewport_math';
   import DigitalSignTab from './DigitalSignTab.svelte';
+  import FormFieldsPanel from './FormFieldsPanel.svelte';
 
-  let activeTab = $state<'draw' | 'seal' | 'digital'>('draw');
+  let activeTab = $state<'draw' | 'seal' | 'digital' | 'forms'>('draw');
   let inkColor = $state<'#111827' | '#1d4ed8'>('#1d4ed8');
   let padCanvas = $state<HTMLCanvasElement | null>(null);
   let drawing = false;
   let hasStrokes = $state(false);
+  let placingStamp = $state(false);
 
   let sealFile = $state<File | null>(null);
   let removeWhiteBg = $state(true);
@@ -110,6 +119,45 @@
       heightPt: Math.round(widthPt * aspect),
     });
   }
+
+  async function placeStampAtCenter(): Promise<void> {
+    if (!doc || !studio.activeStampToPlace || placingStamp) return;
+    const stamp = studio.activeStampToPlace;
+    placingStamp = true;
+    try {
+      const outPath = await pickSavePdfDialog(`signed-${doc.title}`);
+      if (!outPath) return;
+      const metric = doc.metrics[doc.currentPage];
+      const box = metric ? effectiveBox(metric) : { left: 0, bottom: 0, right: 595, top: 842 };
+      const cx = (box.left + box.right) / 2;
+      const cy = (box.bottom + box.top) / 2;
+      const w = studio.stampWidthPt;
+      const h = Math.round(w * (stamp.heightPt / Math.max(1, stamp.widthPt)));
+      const pngBytes = await dataUrlToPngBytes(stamp.dataUrl);
+      await applyStampBytes(
+        doc.path,
+        pngBytes,
+        {
+          page_index: doc.currentPage,
+          rect: { left: cx - w / 2, bottom: cy - h / 2, right: cx + w / 2, top: cy + h / 2 },
+          remove_white_bg: stamp.removeWhiteBg,
+          white_threshold: 235,
+          opacity: 0.95,
+        },
+        outPath,
+        doc.password,
+      );
+      studio.activeStampToPlace = null;
+      studio.showToast(i18n.msg.signStampedSuccess);
+      if (!outPath.startsWith('preview://')) {
+        await studio.openOrReloadPath(outPath, doc.password);
+      }
+    } catch (err) {
+      studio.showToast(String(err));
+    } finally {
+      placingStamp = false;
+    }
+  }
 </script>
 
 {#if doc && studio.activeLens === 'sign'}
@@ -119,10 +167,11 @@
         <PenTool size={15} />
         <strong>{i18n.msg.signTitle}</strong>
       </div>
-      <div class="mode-tabs" role="tablist">
+      <div class="mode-tabs" role="tablist" use:rovingTabs>
         <button
           type="button"
           role="tab"
+          tabindex={activeTab === 'draw' ? 0 : -1}
           class="mode-btn"
           class:selected={activeTab === 'draw'}
           aria-selected={activeTab === 'draw'}
@@ -133,6 +182,7 @@
         <button
           type="button"
           role="tab"
+          tabindex={activeTab === 'seal' ? 0 : -1}
           class="mode-btn"
           class:selected={activeTab === 'seal'}
           aria-selected={activeTab === 'seal'}
@@ -143,6 +193,7 @@
         <button
           type="button"
           role="tab"
+          tabindex={activeTab === 'digital' ? 0 : -1}
           class="mode-btn"
           class:selected={activeTab === 'digital'}
           aria-selected={activeTab === 'digital'}
@@ -150,18 +201,32 @@
         >
           {i18n.msg.signTabDigital}
         </button>
+        <button
+          type="button"
+          role="tab"
+          tabindex={activeTab === 'forms' ? 0 : -1}
+          class="mode-btn"
+          class:selected={activeTab === 'forms'}
+          aria-selected={activeTab === 'forms'}
+          onclick={() => (activeTab = 'forms')}
+        >
+          {i18n.msg.signTabForms}
+        </button>
       </div>
     </div>
 
     <div class="drawer-body">
       {#if activeTab === 'digital'}
         <DigitalSignTab />
+      {:else if activeTab === 'forms'}
+        <FormFieldsPanel />
       {:else if activeTab === 'draw'}
         <div class="ink-row">
           <button
             type="button"
             class="chip-btn"
             class:selected={inkColor === '#111827'}
+            aria-pressed={inkColor === '#111827'}
             onclick={() => (inkColor = '#111827')}
           >
             {i18n.msg.signInkBlack}
@@ -170,6 +235,7 @@
             type="button"
             class="chip-btn"
             class:selected={inkColor === '#1d4ed8'}
+            aria-pressed={inkColor === '#1d4ed8'}
             onclick={() => (inkColor = '#1d4ed8')}
           >
             {i18n.msg.signInkBlue}
@@ -227,7 +293,7 @@
         {/if}
       {/if}
 
-      {#if activeTab !== 'digital'}
+      {#if activeTab !== 'digital' && activeTab !== 'forms'}
         <div class="vault-section">
           <span class="vault-heading">{i18n.msg.signVaultTitle}</span>
           {#each studio.savedStamps as item (item.id)}
@@ -269,6 +335,14 @@
           </label>
           <button
             type="button"
+            class="btn-primary"
+            disabled={placingStamp}
+            onclick={() => void placeStampAtCenter()}
+          >
+            {i18n.msg.signStampCenterBtn}
+          </button>
+          <button
+            type="button"
             class="chip-btn"
             onclick={() => (studio.activeStampToPlace = null)}
           >
@@ -281,15 +355,15 @@
 {/if}
 
 <style>
-  .sign-drawer { width: 324px; min-width: 296px; border-left: 1px solid var(--border); background-color: var(--bg-chrome); display: flex; flex-direction: column; overflow: hidden; }
+  .sign-drawer { width: 324px; min-width: 296px; align-self: flex-start; max-height: 100%; border-left: 1px solid var(--border); border-bottom: 1px solid var(--border); border-bottom-left-radius: 12px; background-color: var(--bg-chrome); display: flex; flex-direction: column; overflow: hidden; }
   .drawer-head { padding: 12px 14px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px; }
   .head-row { display: flex; align-items: center; gap: 8px; color: var(--accent); font-size: 13.5px; }
-  .mode-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
-  .mode-btn { height: 30px; padding: 0 6px; white-space: nowrap; border: 1px solid var(--border); border-radius: 7px; background: var(--bg-desk); color: var(--ink-muted); font-size: 11px; font-weight: 600; cursor: pointer; }
+  .mode-tabs { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .mode-btn { min-height: 28px; padding: 0 6px; white-space: nowrap; border: 1px solid var(--border); border-radius: 7px; background: var(--bg-desk); color: var(--ink-muted); font-size: 12px; font-weight: 600; cursor: pointer; }
   .mode-btn.selected { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
-  .drawer-body { flex: 1; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+  .drawer-body { flex: 0 1 auto; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
   .ink-row { display: flex; flex-wrap: wrap; gap: 8px; }
-  .chip-btn { height: 28px; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg-desk); color: var(--ink); font-size: 11.5px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+  .chip-btn { height: 28px; padding: 0 10px; border: 1px solid var(--border-control); border-radius: 6px; background: var(--bg-desk); color: var(--ink); font-size: 12px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
   .chip-btn.selected { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   .ink-pad { width: 100%; height: 116px; border: 1.5px dashed var(--border-strong); border-radius: 8px; background-color: #ffffff; cursor: crosshair; touch-action: none; }
   .upload-box { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 12px; border: 1.5px dashed var(--border-strong); border-radius: 8px; background: var(--bg-desk); color: var(--ink); font-size: 12px; font-weight: 600; cursor: pointer; }
@@ -302,9 +376,9 @@
   }
   .seal-checker img { max-width: 100%; max-height: 100%; object-fit: contain; }
   .btn-primary { height: 32px; border: none; border-radius: 8px; background: var(--accent); color: var(--accent-ink); font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; gap: 8px; cursor: pointer; }
-  .btn-primary:disabled { opacity: 0.4; cursor: not-allowed; }
+  .btn-primary:disabled { background: var(--bg-desk); color: var(--ink-muted); border: 1px solid var(--border-strong); cursor: not-allowed; }
   .vault-section { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
-  .vault-heading { font-size: 11.5px; font-weight: 600; color: var(--ink-muted); }
+  .vault-heading { font-size: 12px; font-weight: 600; color: var(--ink-muted); }
   .vault-card { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-desk); }
   .vault-card.armed { border-color: var(--accent); background: var(--accent-soft); }
   .vault-pick { flex: 1; display: flex; align-items: center; gap: 8px; border: none; background: transparent; color: var(--ink); font-size: 12px; cursor: pointer; text-align: left; }
@@ -312,7 +386,7 @@
   .del-btn { width: 28px; height: 28px; border: none; border-radius: 6px; background: transparent; color: var(--ink-muted); cursor: pointer; }
   .place-banner { padding: 10px; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent-soft); display: flex; flex-direction: column; gap: 8px; font-size: 12px; }
   .place-banner p { margin: 0; font-weight: 500; }
-  .size-row { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; }
+  .size-row { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 
   @media (max-width: 720px) {
     .sign-drawer {

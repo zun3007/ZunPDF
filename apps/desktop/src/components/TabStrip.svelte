@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Home, Minus, Plus, Square, X } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
+  import { rovingTabs } from '../lib/a11y';
   import { closeMainWindow, minimizeWindow, toggleMaximizeWindow } from '../lib/ipc';
   import { studio } from '../lib/store.svelte';
 </script>
@@ -11,45 +12,59 @@
   aria-label={i18n.msg.appName}
 >
   <div class="tabs-scroll" data-tauri-drag-region>
-    <button
-      type="button"
-      class="tab-home"
-      class:active={studio.activeTabId === 'home'}
-      onclick={() => (studio.activeTabId = 'home')}
-      title={i18n.msg.homeTitle}
-      aria-label={i18n.msg.homeTitle}
-    >
-      <Home size={14} strokeWidth={2} />
-      <span>{i18n.msg.homeTitle}</span>
-    </button>
-
-    {#each studio.tabs as tab (tab.tabId)}
-      <div
-        class="doc-tab"
-        class:active={studio.activeTabId === tab.tabId}
+    <div class="tabs-list" role="tablist" aria-label={i18n.msg.homeTitle} use:rovingTabs>
+      <button
+        type="button"
+        role="tab"
+        class="tab-home"
+        class:active={studio.activeTabId === 'home'}
+        aria-selected={studio.activeTabId === 'home'}
+        tabindex={studio.activeTabId === 'home' ? 0 : -1}
+        onclick={() => (studio.activeTabId = 'home')}
+        title={i18n.msg.homeTitle}
+        aria-label={i18n.msg.homeTitle}
       >
-        <button
-          type="button"
-          class="doc-tab-select"
-          onclick={() => (studio.activeTabId = tab.tabId)}
-          title={tab.title}
+        <Home size={14} strokeWidth={2} />
+        <span>{i18n.msg.homeTitle}</span>
+      </button>
+
+      {#each studio.tabs as tab (tab.tabId)}
+        <div
+          class="doc-tab"
+          class:active={studio.activeTabId === tab.tabId}
+          onauxclick={(e) => {
+            if (e.button === 1) {
+              e.preventDefault();
+              void studio.closeTab(tab.tabId);
+            }
+          }}
         >
-          <span class="doc-tab-title">{tab.title}</span>
-          {#if tab.isEncrypted}
-            <span class="doc-dot" aria-label={i18n.msg.encryptedBadge}></span>
-          {/if}
-        </button>
-        <button
-          type="button"
-          class="doc-tab-close"
-          onclick={() => studio.closeTab(tab.tabId)}
-          aria-label={`${i18n.msg.closeTab} ${tab.title}`}
-          title={i18n.msg.closeTab}
-        >
-          <X size={13} strokeWidth={2} />
-        </button>
-      </div>
-    {/each}
+          <button
+            type="button"
+            role="tab"
+            class="doc-tab-select"
+            aria-selected={studio.activeTabId === tab.tabId}
+            tabindex={studio.activeTabId === tab.tabId ? 0 : -1}
+            onclick={() => (studio.activeTabId = tab.tabId)}
+            title={tab.title}
+          >
+            <span class="doc-tab-title">{tab.title}</span>
+            {#if tab.isEncrypted}
+              <span class="doc-dot" aria-label={i18n.msg.encryptedBadge}></span>
+            {/if}
+          </button>
+          <button
+            type="button"
+            class="doc-tab-close"
+            onclick={() => studio.closeTab(tab.tabId)}
+            aria-label={`${i18n.msg.closeTab} ${tab.title}`}
+            title={i18n.msg.closeTab}
+          >
+            <X size={13} strokeWidth={2} />
+          </button>
+        </div>
+      {/each}
+    </div>
 
     <button
       type="button"
@@ -117,6 +132,13 @@
     padding-top: 4px;
   }
 
+  .tabs-list {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+    min-width: 0;
+  }
+
   @media (max-width: 560px) {
     .tab-home span {
       display: none;
@@ -154,7 +176,9 @@
   .doc-tab {
     height: 30px;
     min-width: 132px;
-    max-width: 210px;
+    max-width: 300px;
+    gap: 8px;
+    padding-right: 4px;
     display: flex;
     align-items: center;
     border: 1px solid transparent;
@@ -207,9 +231,9 @@
   }
 
   .doc-tab-close {
-    width: 24px;
-    height: 24px;
-    margin-right: 4px;
+    width: 28px;
+    height: 28px;
+    margin-right: 2px;
     display: inline-flex;
     align-items: center;
     justify-content: center;

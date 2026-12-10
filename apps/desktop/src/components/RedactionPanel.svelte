@@ -5,6 +5,12 @@
   import { studio } from '../lib/store.svelte';
   import type { RedactionReceipt, RedactionRegion } from '../lib/types';
 
+  interface Props {
+    embedded?: boolean;
+  }
+
+  let { embedded = false }: Props = $props();
+
   let confirmed = $state(false);
   let running = $state(false);
   let receipt = $state<RedactionReceipt | null>(null);
@@ -42,15 +48,19 @@
   }
 </script>
 
-{#if doc && studio.activeLens === 'annotate'}
-  <aside class="redact-drawer" aria-label={i18n.msg.redactTitle}>
-    <div class="drawer-header">
-      <div class="title-row">
-        <ShieldAlert size={16} />
-        <strong>{i18n.msg.redactTitle}</strong>
+{#if doc && (embedded || studio.activeLens === 'annotate')}
+  <div class={embedded ? 'redact-embedded' : 'redact-drawer'} aria-label={i18n.msg.redactTitle}>
+    {#if !embedded}
+      <div class="drawer-header">
+        <div class="title-row">
+          <ShieldAlert size={16} />
+          <strong>{i18n.msg.redactTitle}</strong>
+        </div>
+        <p class="hint">{i18n.msg.redactHint}</p>
       </div>
-      <p class="hint">{i18n.msg.redactHint}</p>
-    </div>
+    {:else}
+      <p class="hint embedded-hint">{i18n.msg.redactHint}</p>
+    {/if}
 
     <div class="regions-list">
       {#if studio.pendingRedactions.length === 0}
@@ -123,10 +133,22 @@
         <span>{running ? i18n.msg.redactApplying : i18n.msg.redactApply}</span>
       </button>
     </div>
-  </aside>
+  </div>
 {/if}
 
 <style>
+  .redact-embedded {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .embedded-hint {
+    padding: 10px 12px 0;
+  }
+
   .redact-drawer {
     width: 296px;
     min-width: 272px;
@@ -282,11 +304,11 @@
   }
 
   .btn-danger-cta {
-    height: 34px;
+    min-height: 34px;
     border: none;
     border-radius: 8px;
-    background-color: var(--danger);
-    color: #ffffff;
+    background-color: var(--danger-bg);
+    color: var(--danger-ink);
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;

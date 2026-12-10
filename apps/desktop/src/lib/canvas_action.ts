@@ -39,6 +39,8 @@ export function pageCanvasAction(canvas: HTMLCanvasElement, params: PageCanvasPa
       canvas.height = swap ? frame.width : frame.height;
       const ctx = canvas.getContext('2d');
       if (ctx) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
         ctx.save();
         if (p.rotation === 90) {
           ctx.translate(canvas.width, 0);

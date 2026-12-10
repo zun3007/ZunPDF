@@ -1,14 +1,35 @@
 <script lang="ts">
-  import { Grid2x2, Layers, ListTree, Search } from 'lucide-svelte';
+  import { ChevronDown, ChevronUp, Grid2x2, Layers, ListTree, RotateCcw, Search } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
+  import { rovingTabs } from '../lib/a11y';
   import { pageCanvasAction } from '../lib/canvas_action';
   import { studio } from '../lib/store.svelte';
   import type { SideRailTab } from '../lib/types';
 
+  const THUMB_PITCH = 224;
   let searchInput = $state('');
+  let matchCase = $state(false);
+  let hasSearched = $state(false);
+  let lastSearchTabId = '';
+  let railBodyEl = $state<HTMLDivElement | null>(null);
+  let searchInputEl = $state<HTMLInputElement | null>(null);
+  let railScrollTop = $state(0);
+  let railClientH = $state(520);
 
   const doc = $derived(studio.activeDoc);
   const hasLayers = $derived((doc?.layers.length ?? 0) > 0);
+  const visibleThumbRange = $derived.by(() => {
+    const count = doc?.pageCount ?? 0;
+    const start = Math.max(0, Math.floor(railScrollTop / THUMB_PITCH) - 3);
+    const end = Math.min(count, Math.ceil((railScrollTop + railClientH) / THUMB_PITCH) + 3);
+    return {
+      start,
+      end,
+      pages: Array.from({ length: Math.max(0, end - start) }, (_, idx) => start + idx),
+      topPad: start * THUMB_PITCH,
+      bottomPad: Math.max(0, (count - end) * THUMB_PITCH),
+    };
+  });
 
   $effect(() => {
     if (!hasLayers && studio.sideRailTab === 'layers') {
@@ -16,13 +37,38 @@
     }
   });
 
+  $effect(() => {
+    if (!doc) { hasSearched = false; lastSearchTabId = ''; return; }
+    if (doc.tabId !== lastSearchTabId) {
+      lastSearchTabId = doc.tabId;
+      searchInput = doc.searchQuery;
+      matchCase = doc.searchMatchCase;
+      hasSearched = false;
+    }
+  });
+
+  $effect(() => {
+    const _seq = studio.focusSearchSeq;
+    if (studio.sideRailOpen && studio.sideRailTab === 'search' && searchInputEl) {
+      queueMicrotask(() => {
+        searchInputEl?.focus();
+        searchInputEl?.select();
+      });
+    }
+  });
+
   function setRailTab(next: SideRailTab): void {
     studio.sideRailTab = next;
   }
 
-  function submitSearch(): void {
-    if (!searchInput.trim()) return;
-    void studio.runSearch(searchInput);
+  async function submitSearch(): Promise<void> {
+    if (!searchInput.trim()) {
+      hasSearched = false;
+      await studio.runSearch('', matchCase);
+      return;
+    }
+    await studio.runSearch(searchInput, matchCase);
+    hasSearched = true;
   }
 
   function handleSearchKeydown(event: KeyboardEvent): void {
@@ -31,17 +77,22 @@
         return;
       }
       event.preventDefault();
-      submitSearch();
+      if (event.shiftKey && (doc?.searchResults.length ?? 0) > 0) {
+        studio.stepSearchMatch(-1);
+      } else {
+        submitSearch();
+      }
     }
   }
 </script>
 
 {#if doc && studio.sideRailOpen}
   <aside class="side-rail">
-    <div class="rail-tabs" role="tablist">
+    <div class="rail-tabs" role="tablist" use:rovingTabs>
       <button
         type="button"
         role="tab"
+        tabindex={studio.sideRailTab === 'thumbs' ? 0 : -1}
         class="rail-tab"
         class:selected={studio.sideRailTab === 'thumbs'}
         aria-selected={studio.sideRailTab === 'thumbs'}
@@ -54,6 +105,7 @@
       <button
         type="button"
         role="tab"
+        tabindex={studio.sideRailTab === 'toc' ? 0 : -1}
         class="rail-tab"
         class:selected={studio.sideRailTab === 'toc'}
         aria-selected={studio.sideRailTab === 'toc'}
@@ -66,6 +118,7 @@
       <button
         type="button"
         role="tab"
+        tabindex={studio.sideRailTab === 'search' ? 0 : -1}
         class="rail-tab"
         class:selected={studio.sideRailTab === 'search'}
         aria-selected={studio.sideRailTab === 'search'}
@@ -79,6 +132,7 @@
         <button
           type="button"
           role="tab"
+          tabindex={studio.sideRailTab === 'layers' ? 0 : -1}
           class="rail-tab"
           class:selected={studio.sideRailTab === 'layers'}
           aria-selected={studio.sideRailTab === 'layers'}
@@ -91,19 +145,30 @@
       {/if}
     </div>
 
-    <div class="rail-body">
+    <div
+      class="rail-body"
+      bind:this={railBodyEl}
+      bind:clientHeight={railClientH}
+      onscroll={() => {
+        if (railBodyEl) railScrollTop = railBodyEl.scrollTop;
+      }}
+    >
       {#if studio.sideRailTab === 'thumbs'}
         <div class="thumbs-list">
-          {#each Array.from({ length: doc.pageCount }, (_, i) => i) as pageIdx (pageIdx)}
+          {#if visibleThumbRange.topPad > 0}
+            <div class="thumbs-spacer" style:height={`${visibleThumbRange.topPad}px`} aria-hidden="true"></div>
+          {/if}
+          {#each visibleThumbRange.pages as pageIdx (pageIdx)}
             <button
               type="button"
               class="thumb-card"
               class:active={doc.currentPage === pageIdx}
+              aria-current={doc.currentPage === pageIdx ? 'page' : undefined}
               onclick={(e) => {
                 if (e.altKey) {
                   studio.toggleSplitView(pageIdx);
                 } else {
-                  studio.setCurrentPage(pageIdx);
+                  studio.jumpToPage(pageIdx);
                 }
               }}
             >
@@ -121,6 +186,9 @@
               <span class="thumb-num tabular-nums">{pageIdx + 1}</span>
             </button>
           {/each}
+          {#if visibleThumbRange.bottomPad > 0}
+            <div class="thumbs-spacer" style:height={`${visibleThumbRange.bottomPad}px`} aria-hidden="true"></div>
+          {/if}
         </div>
       {:else if studio.sideRailTab === 'toc'}
         {#if doc.toc.length === 0}
@@ -137,7 +205,7 @@
                   if (e.altKey) {
                     studio.toggleSplitView(entry.page_index);
                   } else {
-                    studio.setCurrentPage(entry.page_index);
+                    studio.jumpToPage(entry.page_index);
                   }
                 }}
               >
@@ -160,24 +228,64 @@
           <input
             type="search"
             class="search-input"
+            bind:this={searchInputEl}
             bind:value={searchInput}
             placeholder={i18n.msg.searchInputPlaceholder}
             aria-label={i18n.msg.railSearch}
+            oninput={() => { if (!searchInput.trim()) { hasSearched = false; void studio.runSearch('', matchCase); } }}
             onkeydown={handleSearchKeydown}
           />
           <button type="submit" class="search-btn">{i18n.msg.searchButton}</button>
         </form>
 
+        <label class="match-case-row">
+          <input
+            type="checkbox"
+            bind:checked={matchCase}
+            onchange={async () => {
+              if (searchInput.trim()) { await studio.runSearch(searchInput, matchCase); hasSearched = true; }
+            }}
+          />
+          <span>{i18n.msg.searchMatchCase}</span>
+        </label>
+
         {#if doc.searchResults.length > 0}
-          <div class="search-count">
-            {i18n.format(i18n.msg.searchMatchesCount, { count: doc.searchResults.length })}
+          <div class="search-nav-row" aria-live="polite">
+            <span class="search-count tabular-nums">
+              {doc.activeSearchMatchIndex + 1} / {doc.searchResults.length}
+            </span>
+            <div class="search-nav-btns">
+              <button
+                type="button"
+                class="nav-step-btn"
+                onclick={() => studio.stepSearchMatch(-1)}
+                title={i18n.msg.searchPrevMatch}
+                aria-label={i18n.msg.searchPrevMatch}
+              >
+                <ChevronUp size={14} />
+              </button>
+              <button
+                type="button"
+                class="nav-step-btn"
+                onclick={() => studio.stepSearchMatch(1)}
+                title={i18n.msg.searchNextMatch}
+                aria-label={i18n.msg.searchNextMatch}
+              >
+                <ChevronDown size={14} />
+              </button>
+            </div>
           </div>
           <div class="toc-list">
-            {#each doc.searchResults as hit}
+            {#each doc.searchResults as hit, idx}
               <button
                 type="button"
                 class="search-hit"
-                onclick={() => studio.setCurrentPage(hit.page_index)}
+                class:active={doc.activeSearchMatchIndex === idx}
+                aria-current={doc.activeSearchMatchIndex === idx ? 'true' : undefined}
+                onclick={() => {
+                  doc.activeSearchMatchIndex = idx;
+                  studio.jumpToPage(hit.page_index, hit.rects[0]);
+                }}
               >
                 <span class="hit-page tabular-nums">{i18n.msg.pageLabel} {hit.page_index + 1}</span>
                 <span class="hit-snippet">{hit.snippet}</span>
@@ -185,10 +293,21 @@
             {/each}
           </div>
         {:else}
-          <p class="rail-empty">{i18n.msg.searchEmpty}</p>
+          <p class="rail-empty">{hasSearched ? i18n.msg.searchNoResults : i18n.msg.searchEmpty}</p>
         {/if}
       {:else if studio.sideRailTab === 'layers' && hasLayers}
-        <p class="layers-hint">{i18n.msg.layersHint}</p>
+        <div class="layers-head">
+          <p class="layers-hint">{i18n.msg.layersHint}</p>
+          <button
+            type="button"
+            class="layers-reset-btn"
+            onclick={() => void studio.resetAllLayers()}
+            title={i18n.msg.layersReset}
+          >
+            <RotateCcw size={12} />
+            <span>{i18n.msg.layersReset}</span>
+          </button>
+        </div>
         <div class="layers-list">
           {#each doc.layers as layer (layer.object_id.join(':'))}
             <label class="layer-row">
@@ -224,204 +343,63 @@
   }
   @media (prefers-reduced-motion: reduce) { .side-rail { animation: none; } }
 
-  .rail-tabs {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-    padding: 8px;
-    border-bottom: 1px solid var(--border);
-  }
-
+  .rail-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 8px; border-bottom: 1px solid var(--border); }
   .rail-tab {
-    height: 30px;
-    padding: 0 8px;
-    border: 1px solid transparent;
-    border-radius: 6px;
-    background: var(--bg-desk);
-    color: var(--ink-muted);
-    font-size: 12px;
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 4px;
-    cursor: pointer;
-    white-space: nowrap;
+    height: 30px; padding: 0 8px; border: 1px solid transparent; border-radius: 6px;
+    background: var(--bg-desk); color: var(--ink-muted); font-size: 12px; font-weight: 500;
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px; cursor: pointer; white-space: nowrap;
   }
-
-  .rail-tab.selected {
-    background-color: var(--accent-soft);
-    color: var(--accent);
-    font-weight: 600;
-  }
-
-  .rail-body {
-    flex: 1;
-    overflow-y: auto;
-    padding: 8px;
-  }
-
-  .thumbs-list {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    align-items: center;
-  }
-
+  .rail-tab.selected { background-color: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .rail-body { flex: 1; overflow-y: auto; padding: 8px; }
+  .thumbs-list { display: flex; flex-direction: column; gap: 12px; align-items: center; }
+  .thumbs-spacer { width: 100%; flex-shrink: 0; }
   .thumb-card {
-    width: 152px;
-    padding: 8px;
-    border-radius: 8px;
-    border: 2px solid transparent;
-    background-color: var(--bg-desk);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 8px;
-    cursor: pointer;
+    width: 152px; height: 212px; padding: 8px; border-radius: 8px; border: 2px solid transparent;
+    background-color: var(--bg-desk); display: flex; flex-direction: column;
+    align-items: center; justify-content: space-between; gap: 6px; cursor: pointer;
   }
-
-  .thumb-card.active {
-    border-color: var(--accent);
-    background-color: var(--accent-soft);
-  }
-
+  .thumb-card.active { border-color: var(--accent); background-color: var(--accent-soft); }
   .thumb-canvas {
-    width: 100%;
-    height: auto;
-    background-color: var(--bg-paper);
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
-    filter: var(--paper-filter);
+    max-width: 100%; max-height: 174px; width: auto; height: auto; object-fit: contain;
+    background-color: var(--bg-paper); box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12); filter: var(--paper-filter);
   }
-
-  .thumb-num {
-    font-size: 11px;
-    color: var(--ink-muted);
-  }
-
-  .toc-list,
-  .layers-list {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
+  .thumb-num { font-size: 12px; color: var(--ink-muted); }
+  .toc-list, .layers-list { display: flex; flex-direction: column; gap: 4px; }
 
   .toc-row {
-    width: 100%;
-    padding: 8px 12px;
-    border: none;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--ink);
-    font-size: 12px;
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 8px;
-    text-align: left;
-    cursor: pointer;
+    width: 100%; padding: 8px 12px; border: none; border-radius: 6px; background: transparent;
+    color: var(--ink); font-size: 12px; display: flex; align-items: flex-start;
+    justify-content: space-between; gap: 8px; text-align: left; cursor: pointer;
   }
-
-  .toc-row:hover {
-    background-color: var(--bg-desk);
-  }
-
-  .toc-title {
-    flex: 1;
-    line-height: 1.35;
-  }
-
-  .toc-page {
-    font-size: 11px;
-    color: var(--ink-muted);
-  }
-
-  .search-form {
-    display: flex;
-    gap: 4px;
-    margin-bottom: 8px;
-  }
-
+  .toc-row:hover, .layer-row:hover { background-color: var(--bg-desk); }
+  .toc-title { flex: 1; line-height: 1.35; }
+  .toc-page { font-size: 12px; color: var(--ink-muted); }
+  .search-form { display: flex; gap: 4px; margin-bottom: 8px; }
   .search-input {
-    flex: 1;
-    min-width: 0;
-    height: 30px;
-    padding: 0 8px;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background-color: var(--bg-desk);
-    color: var(--ink);
-    font-size: 12px;
+    flex: 1; min-width: 0; height: 30px; padding: 0 8px; border: 1px solid var(--border-control);
+    border-radius: 6px; background-color: var(--bg-desk); color: var(--ink); font-size: 12px;
   }
-
   .search-btn {
-    height: 30px;
-    padding: 0 8px;
-    border: none;
-    border-radius: 6px;
-    background-color: var(--accent);
-    color: var(--accent-ink);
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
+    height: 30px; padding: 0 8px; border: none; border-radius: 6px;
+    background-color: var(--accent); color: var(--accent-ink); font-size: 12px; font-weight: 600; cursor: pointer;
   }
-
-  .search-count {
-    font-size: 11.5px;
-    color: var(--accent);
-    font-weight: 600;
-    padding: 4px 8px;
-  }
-
+  .search-count { font-size: 12px; color: var(--accent); font-weight: 600; padding: 4px 8px; }
   .search-hit {
-    width: 100%;
-    padding: 8px;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background-color: var(--bg-desk);
-    color: var(--ink);
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    text-align: left;
-    cursor: pointer;
+    width: 100%; padding: 8px; border: 1px solid var(--border); border-radius: 6px;
+    background-color: var(--bg-desk); color: var(--ink); display: flex;
+    flex-direction: column; gap: 4px; text-align: left; cursor: pointer;
   }
-
-  .hit-page {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--accent);
-  }
-
-  .hit-snippet {
-    font-size: 12px;
-    color: var(--ink-muted);
-    line-height: 1.35;
-  }
-
-  .layers-hint,
-  .rail-empty {
-    margin: 0 0 8px 0;
-    padding: 8px;
-    font-size: 12px;
-    color: var(--ink-muted);
-    line-height: 1.4;
-  }
-
-  .layer-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px;
-    border-radius: 6px;
-    font-size: 12px;
-    cursor: pointer;
-  }
-
-  .layer-row:hover {
-    background-color: var(--bg-desk);
-  }
-
+  .hit-page { font-size: 12px; font-weight: 600; color: var(--accent); }
+  .hit-snippet { font-size: 12px; color: var(--ink-muted); line-height: 1.35; }
+  .match-case-row { display: flex; align-items: center; gap: 6px; padding: 0 4px 6px; font-size: 12px; color: var(--ink-muted); cursor: pointer; }
+  .search-nav-row { display: flex; align-items: center; justify-content: space-between; padding: 4px 6px; }
+  .search-nav-btns { display: inline-flex; gap: 4px; }
+  .nav-step-btn { width: 28px; height: 28px; border: 1px solid var(--border-control); border-radius: 6px; background: var(--bg-desk); color: var(--ink); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+  .search-hit.active { border-color: var(--accent); background-color: var(--accent-soft); }
+  .layers-head { display: flex; flex-direction: column; gap: 6px; margin-bottom: 6px; }
+  .layers-reset-btn { height: 28px; padding: 0 10px; border: 1px solid var(--border-control); border-radius: 6px; background: var(--bg-desk); color: var(--ink); font-size: 12px; display: inline-flex; align-items: center; justify-content: center; gap: 5px; cursor: pointer; }
+  .layers-hint, .rail-empty { margin: 0; padding: 8px; font-size: 12px; color: var(--ink-muted); line-height: 1.4; }
+  .layer-row { display: flex; align-items: center; gap: 8px; padding: 8px; border-radius: 6px; font-size: 12px; cursor: pointer; }
   @media (max-width: 720px) {
     .side-rail { width: 100%; min-width: 0; height: auto; max-height: 36vh; border-right: none; border-bottom: 1px solid var(--border); }
   }

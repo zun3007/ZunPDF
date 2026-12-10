@@ -2,8 +2,17 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{ZunError, ZunResult};
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Return a monotonically increasing sequence number for collision-free temporary file paths.
+#[must_use]
+pub fn next_temp_seq() -> u64 {
+    TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Returns `true` if `ip` belongs to loopback, private, link-local, CGNAT, unspecified,
 /// documentation, or multicast ranges that must never be reached via remote HTTP redirects or DNS.
@@ -145,7 +154,12 @@ pub fn validate_safe_url_str(
     let is_loopback =
         is_exact_loopback_name(&host) || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
 
-    if scheme == "http" && (!allow_loopback_http || !is_loopback) {
+    if is_loopback && !allow_loopback_http {
+        return Err(ZunError::InvalidArgument(
+            "Chặn kết nối tới địa chỉ loopback (localhost / 127.0.0.1 / [::1])".into(),
+        ));
+    }
+    if scheme == "http" && !is_loopback {
         return Err(ZunError::InvalidArgument(
             "Kết nối HTTP chỉ cho phép tới localhost / 127.0.0.1 / [::1]".into(),
         ));
@@ -168,15 +182,15 @@ pub fn validate_safe_url_str(
 }
 
 /// Resolve `host:port` via system DNS and verify ALL returned IPs are safe (non-private/metadata).
-pub fn resolve_verified_socket_addr(
+pub fn resolve_verified_socket_addrs(
     host: &str,
     port: u16,
     is_loopback: bool,
-) -> ZunResult<Option<std::net::SocketAddr>> {
+) -> ZunResult<Vec<std::net::SocketAddr>> {
     use std::net::ToSocketAddrs as _;
 
     if is_loopback || host.parse::<IpAddr>().is_ok() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let addrs: Vec<std::net::SocketAddr> = (host, port)
         .to_socket_addrs()
@@ -194,10 +208,25 @@ pub fn resolve_verified_socket_addr(
             ));
         }
     }
-    Ok(addrs.into_iter().next())
+    Ok(addrs)
+}
+
+/// Resolve `host:port` via system DNS and return the first verified public `SocketAddr`.
+pub fn resolve_verified_socket_addr(
+    host: &str,
+    port: u16,
+    is_loopback: bool,
+) -> ZunResult<Option<std::net::SocketAddr>> {
+    Ok(resolve_verified_socket_addrs(host, port, is_loopback)?
+        .into_iter()
+        .next())
 }
 
 /// Safely replace `dest` with sibling staging file `tmp` without deleting `dest` upfront.
+///
+/// Precondition: `tmp` MUST reside on the same filesystem/mount as `dest` (typically a sibling
+/// temporary file in the same parent directory) so `std::fs::rename` remains atomic and never
+/// fails with a cross-device (`EXDEV`) error.
 pub fn atomic_replace_file(tmp: &Path, dest: &Path) -> ZunResult<()> {
     match std::fs::rename(tmp, dest) {
         Ok(()) => Ok(()),
@@ -206,11 +235,13 @@ pub fn atomic_replace_file(tmp: &Path, dest: &Path) -> ZunResult<()> {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.subsec_nanos());
+            let seq = next_temp_seq();
             let name = dest.file_name().map_or_else(
                 || "target.bin".to_string(),
                 |n| n.to_string_lossy().into_owned(),
             );
-            let backup: PathBuf = dest.with_file_name(format!(".{name}.{pid}.{nanos}.zunpdf.bak"));
+            let backup: PathBuf =
+                dest.with_file_name(format!(".{name}.{pid}.{nanos}.{seq}.zunpdf.bak"));
             std::fs::rename(dest, &backup)?;
             match std::fs::rename(tmp, dest) {
                 Ok(()) => {
@@ -234,9 +265,15 @@ mod tests {
     #[test]
     fn rejects_ipv6_cgnat_trailing_dot_and_spoofed_localhost() {
         assert!(validate_safe_url_str("https://api.openai.com/v1", true).is_ok());
+        assert!(validate_safe_url_str("https://api.openai.com/v1", false).is_ok());
         assert!(validate_safe_url_str("http://127.0.0.1:11434/v1", true).is_ok());
+        assert!(validate_safe_url_str("https://127.0.0.1:11434/v1", true).is_ok());
         assert!(validate_safe_url_str("http://[::1]:11434/v1", true).is_ok());
+        assert!(validate_safe_url_str("https://localhost:8443/v1", true).is_ok());
         assert!(validate_safe_url_str("http://127.0.0.1:11434/v1", false).is_err());
+        assert!(validate_safe_url_str("https://127.0.0.1:11434/v1", false).is_err());
+        assert!(validate_safe_url_str("https://localhost:8443/v1", false).is_err());
+        assert!(validate_safe_url_str("https://[::1]:11434/v1", false).is_err());
 
         for bad in [
             "http://localhost.evil.com/manifest.json",

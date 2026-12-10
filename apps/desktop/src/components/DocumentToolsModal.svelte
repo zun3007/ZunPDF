@@ -1,6 +1,7 @@
 <script lang="ts">
   import { FileImage, FileSpreadsheet, Hash, KeyRound, Type, X } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
+  import { modalDialog, rovingTabs } from '../lib/a11y';
   import {
     applyPageNumbers,
     applyWatermark,
@@ -220,6 +221,7 @@
 
 <dialog
   bind:this={dialogEl}
+  use:modalDialog={{ open: studio.toolsModalOpen, onClose: close }}
   class="tools-dialog"
   aria-label={i18n.msg.toolsTitle}
   oncancel={(e) => {
@@ -241,11 +243,12 @@
     </button>
   </header>
 
-  <div class="tab-bar" role="tablist">
+  <div class="tab-bar" role="tablist" use:rovingTabs>
     {#each tabs as tab (tab.id)}
       <button
         type="button"
         role="tab"
+        tabindex={studio.toolsModalTab === tab.id ? 0 : -1}
         class="tab-btn"
         class:selected={studio.toolsModalTab === tab.id}
         aria-selected={studio.toolsModalTab === tab.id}
@@ -308,10 +311,10 @@
       </button>
     {:else if studio.toolsModalTab === 'security'}
       <div class="seg-row">
-        <button type="button" class="seg-btn" class:selected={secMode === 'protect'} onclick={() => (secMode = 'protect')}>
+        <button type="button" class="seg-btn" class:selected={secMode === 'protect'} aria-pressed={secMode === 'protect'} onclick={() => (secMode = 'protect')}>
           {i18n.msg.secModeProtect}
         </button>
-        <button type="button" class="seg-btn" class:selected={secMode === 'unlock'} onclick={() => (secMode = 'unlock')}>
+        <button type="button" class="seg-btn" class:selected={secMode === 'unlock'} aria-pressed={secMode === 'unlock'} onclick={() => (secMode = 'unlock')}>
           {i18n.msg.secModeUnlock}
         </button>
       </div>
@@ -387,14 +390,14 @@
   .tab-btn.selected { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
   .modal-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; max-height: 70vh; overflow-y: auto; }
   .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-muted); }
-  .field input[type="text"], .field input[type="number"], .field input[type="password"], .field select { height: 32px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--border-strong); background: var(--bg-desk); color: var(--ink); font-size: 12.5px; }
+  .field input[type="text"], .field input[type="number"], .field input[type="password"], .field select { height: 32px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--border-control); background: var(--bg-desk); color: var(--ink); font-size: 12.5px; }
   .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   .seg-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .seg-btn { height: 30px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg-desk); color: var(--ink-muted); font-size: 12px; font-weight: 600; cursor: pointer; }
+  .seg-btn { height: 30px; border-radius: 7px; border: 1px solid var(--border-control); background: var(--bg-desk); color: var(--ink-muted); font-size: 12px; font-weight: 600; cursor: pointer; }
   .seg-btn.selected { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
   .check-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer; }
   .btn-outline, .btn-primary { height: 34px; padding: 0 14px; border-radius: 8px; font-size: 12.5px; font-weight: 600; cursor: pointer; }
-  .btn-outline { border: 1px solid var(--border-strong); background: var(--bg-desk); color: var(--ink); }
+  .btn-outline { border: 1px solid var(--border-control); background: var(--bg-desk); color: var(--ink); }
   .btn-primary { border: none; background: var(--accent); color: var(--accent-ink); margin-top: 4px; }
   .seg-row .btn-primary { margin-top: 0; }
   .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }

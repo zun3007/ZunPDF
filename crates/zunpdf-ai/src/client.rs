@@ -11,8 +11,33 @@ use zunpdf_core::{
     AiChatRequest, AiChatResponse, AiProviderConfig, AiProviderKind, ZunError, ZunResult,
 };
 
-use crate::openapi::{build_safe_http_client, execute_custom_openapi_chat};
+use crate::openapi::{
+    MAX_AI_RESPONSE_BYTES, build_safe_http_client, execute_custom_openapi_chat,
+    read_bounded_response_bytes,
+};
 use crate::pii::mask_vietnamese_pii;
+
+fn sanitize_error_urls(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find("http://").or_else(|| rest.find("https://")) {
+        out.push_str(&rest[..pos]);
+        let url_tail = &rest[pos..];
+        let end = url_tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>'))
+            .unwrap_or(url_tail.len());
+        let url_slice = &url_tail[..end];
+        if let Some(q) = url_slice.find('?') {
+            out.push_str(&url_slice[..q]);
+            out.push_str("?[redacted]");
+        } else {
+            out.push_str(url_slice);
+        }
+        rest = &url_tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
 
 fn default_base_url(kind: AiProviderKind) -> Option<&'static str> {
     match kind {
@@ -49,7 +74,7 @@ pub async fn list_provider_models(config: &AiProviderConfig) -> ZunResult<Vec<St
         .filter(|s| !s.is_empty())
         .or_else(|| default_base_url(config.provider))
         .ok_or_else(|| ZunError::InvalidArgument("Thiếu địa chỉ máy chủ AI".into()))?;
-    let (validated_base, client) = build_safe_http_client(raw_base, "ZunPDF-AI/0.3", 30)?;
+    let (validated_base, client) = build_safe_http_client(raw_base, "ZunPDF-AI/0.3", 30).await?;
     let base_clean = validated_base.as_str().trim_end_matches('/');
 
     let mut req = match config.provider {
@@ -75,7 +100,7 @@ pub async fn list_provider_models(config: &AiProviderConfig) -> ZunResult<Vec<St
     };
     let _ = &mut req;
 
-    let body: Value = req
+    let resp = req
         .send()
         .await
         .map_err(|e| {
@@ -87,12 +112,10 @@ pub async fn list_provider_models(config: &AiProviderConfig) -> ZunResult<Vec<St
         .error_for_status()
         .map_err(|e| {
             ZunError::InvalidArgument(format!("Lỗi xác thực hoặc endpoint: {}", e.without_url()))
-        })?
-        .json()
-        .await
-        .map_err(|e| {
-            ZunError::InvalidArgument(format!("JSON danh sách model lỗi: {}", e.without_url()))
         })?;
+    let body_bytes = read_bounded_response_bytes(resp, MAX_AI_RESPONSE_BYTES).await?;
+    let body: Value = serde_json::from_slice(&body_bytes)
+        .map_err(|e| ZunError::InvalidArgument(format!("JSON danh sách model lỗi: {e}")))?;
 
     let mut models = Vec::new();
     for arr_ptr in ["/data", "/models"] {
@@ -115,6 +138,28 @@ pub async fn list_provider_models(config: &AiProviderConfig) -> ZunResult<Vec<St
     Ok(models)
 }
 
+fn prepare_masked_inputs(req: &AiChatRequest) -> (String, String, String, usize) {
+    if !req.mask_pii {
+        return (
+            req.document_context.clone(),
+            req.user_prompt.clone(),
+            req.system_prompt.clone(),
+            0,
+        );
+    }
+    let preview_ctx = mask_vietnamese_pii(&req.document_context, &req.custom_redact_terms);
+    let preview_prompt = mask_vietnamese_pii(&req.user_prompt, &req.custom_redact_terms);
+    let preview_sys = mask_vietnamese_pii(&req.system_prompt, &req.custom_redact_terms);
+    (
+        preview_ctx.masked_text,
+        preview_prompt.masked_text,
+        preview_sys.masked_text,
+        preview_ctx.total_redactions
+            + preview_prompt.total_redactions
+            + preview_sys.total_redactions,
+    )
+}
+
 /// Execute an opt-in AI request across built-in providers (`genai`) or Custom `OpenAPI` 3.x.
 pub async fn execute_ai_chat(
     config: &AiProviderConfig,
@@ -126,21 +171,13 @@ pub async fn execute_ai_chat(
         ));
     }
     let started = Instant::now();
-    let (effective_context, effective_prompt, pii_count) = if req.mask_pii {
-        let preview_ctx = mask_vietnamese_pii(&req.document_context, &req.custom_redact_terms);
-        let preview_prompt = mask_vietnamese_pii(&req.user_prompt, &req.custom_redact_terms);
-        (
-            preview_ctx.masked_text,
-            preview_prompt.masked_text,
-            preview_ctx.total_redactions + preview_prompt.total_redactions,
-        )
-    } else {
-        (req.document_context.clone(), req.user_prompt.clone(), 0)
-    };
+    let (effective_context, effective_prompt, effective_system, pii_count) =
+        prepare_masked_inputs(req);
 
     if config.provider == AiProviderKind::CustomOpenApi {
         let mut safe_req = req.clone();
         safe_req.user_prompt = effective_prompt;
+        safe_req.system_prompt = effective_system;
         let reply = execute_custom_openapi_chat(config, &safe_req, &effective_context).await?;
         return Ok(AiChatResponse {
             reply_text: reply,
@@ -157,7 +194,8 @@ pub async fn execute_ai_chat(
         .filter(|s| !s.is_empty())
         .or_else(|| default_base_url(config.provider))
         .ok_or_else(|| ZunError::InvalidArgument("Thiếu địa chỉ máy chủ AI".into()))?;
-    let (validated_url, safe_http) = build_safe_http_client(raw_target_base, "ZunPDF-AI/0.3", 120)?;
+    let (validated_url, safe_http) =
+        build_safe_http_client(raw_target_base, "ZunPDF-AI/0.3", 120).await?;
     let custom_base = config
         .base_url
         .as_deref()
@@ -186,7 +224,12 @@ pub async fn execute_ai_chat(
             Ok(target)
         })
         .build()
-        .map_err(|e| ZunError::InvalidArgument(format!("AI client init failed: {e}")))?;
+        .map_err(|e| {
+            ZunError::InvalidArgument(format!(
+                "AI client init failed: {}",
+                sanitize_error_urls(&e.to_string())
+            ))
+        })?;
 
     let combined_user = if effective_context.trim().is_empty() {
         effective_prompt
@@ -196,8 +239,8 @@ pub async fn execute_ai_chat(
         )
     };
     let mut chat_req = ChatRequest::new(vec![ChatMessage::user(combined_user)]);
-    if !req.system_prompt.trim().is_empty() {
-        chat_req = chat_req.with_system(req.system_prompt.clone());
+    if !effective_system.trim().is_empty() {
+        chat_req = chat_req.with_system(effective_system);
     }
     let chat_opts = req
         .temperature
@@ -206,7 +249,12 @@ pub async fn execute_ai_chat(
     let res = client
         .exec_chat(config.model.trim(), chat_req, chat_opts.as_ref())
         .await
-        .map_err(|e| ZunError::InvalidArgument(format!("Yêu cầu AI thất bại: {e}")))?;
+        .map_err(|e| {
+            ZunError::InvalidArgument(format!(
+                "Yêu cầu AI thất bại: {}",
+                sanitize_error_urls(&e.to_string())
+            ))
+        })?;
 
     let reply_text = res
         .first_text()

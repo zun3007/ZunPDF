@@ -11,10 +11,11 @@
   --bg-chrome-subtle: #E3E7EC;
   --bg-paper: #FFFFFF;
   --ink: #161A1E;
-  --ink-muted: #525B66;
-  --ink-subtle: #6E7782;
+  --ink-muted: #4A535E;
+  --ink-subtle: #57606A;
   --border: #D9DFE6;
   --border-strong: #C1CAD4;
+  --border-control: #7B8694;
   --accent: #0F6E6E;
   --accent-hover: #0B5858;
   --accent-soft: #E1F0F0;
@@ -25,6 +26,8 @@
   --warn-soft: #FDF2E4;
   --warn-ink: #8C4A08;
   --danger: #B91C1C;
+  --danger-bg: #B91C1C;
+  --danger-ink: #FFFFFF;
   --danger-soft: #FEE2E2;
   --shadow-paper: 0 4px 18px rgba(16, 24, 32, 0.08), 0 1px 3px rgba(16, 24, 32, 0.06);
   --shadow-float: 0 12px 32px rgba(16, 24, 32, 0.14), 0 2px 8px rgba(16, 24, 32, 0.08);
@@ -38,11 +41,12 @@
   --bg-chrome-subtle: #EAE0CA;
   --bg-paper: #FCF8EE;
   --ink: #2D261D;
-  --ink-muted: #6E6356;
-  --ink-subtle: #897D6E;
+  --ink-muted: #5C5246;
+  --ink-subtle: #64594C;
   --border: #DDD2BC;
   --border-strong: #C9BBA0;
-  --accent: #8B5A2B;
+  --border-control: #8C7F6C;
+  --accent: #7D4E22;
   --accent-hover: #73481F;
   --accent-soft: #F3E5D4;
   --accent-ink: #FFFFFF;
@@ -52,6 +56,8 @@
   --warn-soft: #FAE9CE;
   --warn-ink: #7A3E05;
   --danger: #991B1B;
+  --danger-bg: #991B1B;
+  --danger-ink: #FFFFFF;
   --danger-soft: #FDE8E8;
   --shadow-paper: 0 4px 16px rgba(45, 38, 29, 0.09), 0 1px 3px rgba(45, 38, 29, 0.06);
   --shadow-float: 0 12px 28px rgba(45, 38, 29, 0.16), 0 2px 6px rgba(45, 38, 29, 0.08);
@@ -64,10 +70,11 @@
   --bg-chrome-subtle: #25282D;
   --bg-paper: #FFFFFF;
   --ink: #F2F0EC;
-  --ink-muted: #A4AAB2;
-  --ink-subtle: #828992;
+  --ink-muted: #B0B6BE;
+  --ink-subtle: #969DA6;
   --border: #2C3036;
   --border-strong: #3E434B;
+  --border-control: #6B7280;
   --accent: #3EC4C4;
   --accent-hover: #52D4D4;
   --accent-soft: #142A2B;
@@ -78,6 +85,8 @@
   --warn-soft: #332616;
   --warn-ink: #F7B76D;
   --danger: #F87171;
+  --danger-bg: #DC2626;
+  --danger-ink: #FFFFFF;
   --danger-soft: #3B1B1B;
   --shadow-paper: 0 10px 30px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.35);
   --shadow-float: 0 16px 38px rgba(0, 0, 0, 0.58), 0 2px 10px rgba(0, 0, 0, 0.4);
@@ -89,6 +98,17 @@
 
 * {
   box-sizing: border-box;
+}
+
+:where(button, a, input, select, textarea, [tabindex], [role='tab'], [role='menuitem']):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (max-width: 1120px) {
+  .tb-label-compact {
+    display: none;
+  }
 }
 
 input[type='checkbox'],

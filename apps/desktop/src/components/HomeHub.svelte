@@ -16,7 +16,6 @@
     mergeDocumentsInteractive,
     openDefaultAppsSettings,
     pickPdfFilesDialog,
-    splitFirstPageInteractive,
   } from '../lib/ipc';
   import { studio } from '../lib/store.svelte';
 
@@ -38,13 +37,8 @@
       }
       if (id === 'split') {
         const chosen = await pickPdfFilesDialog();
-        const first = chosen[0];
+        const first = chosen[0] ?? (IS_TAURI_BRIDGE ? null : 'preview://contract-2026.pdf');
         if (!first) return;
-        if (!first.startsWith('preview://')) {
-          const out = await splitFirstPageInteractive(first);
-          if (out) await studio.openPath(out);
-          return;
-        }
         await studio.openPath(first);
         studio.setLens('organize');
         return;

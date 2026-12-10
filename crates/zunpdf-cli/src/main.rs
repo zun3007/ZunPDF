@@ -1,468 +1,19 @@
 //! `zunpdf` command-line entrypoint dispatching subcommands to `ZunPDF` Core & `PDFium`.
 
+mod cli;
 mod commands;
 mod commands_office;
 mod commands_phase3;
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::Parser;
 use zunpdf_core::{
-    AiProviderKind, CertificateSourceKind, CompressPreset, DigitalSignRequest, OcrOptions,
-    PageNumberOptions, PageNumberPosition, PrintNUp, PrintOptions, PrintPageSubset, PrintScaleMode,
-    ProtectOptions, StampPlacement, WatermarkOptions, ZunError,
+    AddonId, CertificateSourceKind, DigitalSignRequest, OcrOptions, PageNumberOptions,
+    PrintOptions, PrintPageSubset, ProtectOptions, StampPlacement, WatermarkOptions, ZunError,
 };
 
-#[derive(Parser)]
-#[command(
-    name = "zunpdf",
-    version,
-    about = "ZunPDF high-speed office PDF toolkit & renderer"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum ScaleArg {
-    Actual,
-    Fit,
-    ShrinkA4,
-    PosterA3,
-}
-
-impl From<ScaleArg> for PrintScaleMode {
-    fn from(value: ScaleArg) -> Self {
-        match value {
-            ScaleArg::Actual => Self::Actual,
-            ScaleArg::Fit => Self::FitToPage,
-            ScaleArg::ShrinkA4 => Self::ShrinkToA4,
-            ScaleArg::PosterA3 => Self::PosterA3To2A4,
-        }
-    }
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum NUpArg {
-    #[value(name = "1")]
-    One,
-    #[value(name = "2")]
-    Two,
-    #[value(name = "4")]
-    Four,
-}
-
-impl From<NUpArg> for PrintNUp {
-    fn from(value: NUpArg) -> Self {
-        match value {
-            NUpArg::One => Self::One,
-            NUpArg::Two => Self::Two,
-            NUpArg::Four => Self::Four,
-        }
-    }
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum PresetArg {
-    Email,
-    Balanced,
-    Print,
-}
-
-impl From<PresetArg> for CompressPreset {
-    fn from(value: PresetArg) -> Self {
-        match value {
-            PresetArg::Email => Self::EmailSmallest,
-            PresetArg::Balanced => Self::Balanced,
-            PresetArg::Print => Self::PrintQuality,
-        }
-    }
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum PageNumPosArg {
-    BottomCenter,
-    BottomRight,
-    TopRight,
-}
-
-impl From<PageNumPosArg> for PageNumberPosition {
-    fn from(value: PageNumPosArg) -> Self {
-        match value {
-            PageNumPosArg::BottomCenter => Self::BottomCenter,
-            PageNumPosArg::BottomRight => Self::BottomRight,
-            PageNumPosArg::TopRight => Self::TopRight,
-        }
-    }
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum AiProviderArg {
-    Openai,
-    Anthropic,
-    Gemini,
-    Deepseek,
-    Groq,
-    Ollama,
-    Openrouter,
-    CustomOpenapi,
-}
-
-impl From<AiProviderArg> for AiProviderKind {
-    fn from(value: AiProviderArg) -> Self {
-        match value {
-            AiProviderArg::Openai => Self::OpenAi,
-            AiProviderArg::Anthropic => Self::Anthropic,
-            AiProviderArg::Gemini => Self::Gemini,
-            AiProviderArg::Deepseek => Self::DeepSeek,
-            AiProviderArg::Groq => Self::Groq,
-            AiProviderArg::Ollama => Self::Ollama,
-            AiProviderArg::Openrouter => Self::OpenRouter,
-            AiProviderArg::CustomOpenapi => Self::CustomOpenApi,
-        }
-    }
-}
-
-#[derive(Subcommand)]
-enum Commands {
-    /// Inspect page boxes, version, encryption, OCG layers, attachments, and strip slicing
-    Info {
-        file: PathBuf,
-        #[arg(long)]
-        password: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Render selected pages (e.g. "1-3,5") to PNG files
-    Render {
-        file: PathBuf,
-        #[arg(long, default_value = "1")]
-        pages: String,
-        #[arg(long, default_value_t = 150.0)]
-        dpi: f32,
-        #[arg(long, default_value = ".")]
-        out: PathBuf,
-        #[arg(long)]
-        password: Option<String>,
-    },
-    /// Extract Unicode text from a 1-based page (0 = all pages)
-    Text {
-        file: PathBuf,
-        #[arg(long, default_value_t = 1)]
-        page: u32,
-        #[arg(long)]
-        password: Option<String>,
-    },
-    /// Search Unicode text across the document
-    Search {
-        file: PathBuf,
-        query: String,
-        #[arg(long)]
-        match_case: bool,
-        #[arg(long, default_value_t = 100)]
-        limit: usize,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Extract document bookmarks / TOC
-    Toc {
-        file: PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Inspect CAD / map OCG layers
-    Layers {
-        file: PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Extract spatial table text as tab-separated TSV for Excel
-    TableTsv {
-        file: PathBuf,
-        #[arg(long, default_value_t = 1)]
-        page: u32,
-    },
-    /// Losslessly merge multiple PDFs into one output PDF
-    Merge {
-        #[arg(required = true)]
-        inputs: Vec<PathBuf>,
-        #[arg(short, long)]
-        out: PathBuf,
-    },
-    /// Losslessly extract 1-based page ranges into a new PDF
-    Split {
-        file: PathBuf,
-        #[arg(long)]
-        pages: String,
-        #[arg(short, long)]
-        out: PathBuf,
-        #[arg(long)]
-        password: Option<String>,
-    },
-    /// List printers or print sheets via Windows GDI
-    Print {
-        file: Option<PathBuf>,
-        #[arg(long)]
-        list_printers: bool,
-        #[arg(long)]
-        printer: Option<String>,
-        #[arg(long, default_value = "")]
-        pages: String,
-        #[arg(long, default_value_t = 1)]
-        copies: u16,
-        #[arg(long)]
-        grayscale: bool,
-        #[arg(long)]
-        booklet: bool,
-        #[arg(long, value_enum, default_value_t = ScaleArg::Fit)]
-        scale: ScaleArg,
-        #[arg(long, value_enum, default_value_t = NUpArg::One)]
-        n_up: NUpArg,
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Micro-benchmark file open + page-1 render latency
-    Bench {
-        file: PathBuf,
-        #[arg(long, default_value_t = 150.0)]
-        dpi: f32,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Safely compress CAD/scanned/text PDF with SSIM verification
-    Compress {
-        file: PathBuf,
-        #[arg(long, value_enum, default_value_t = PresetArg::Balanced)]
-        preset: PresetArg,
-        #[arg(long)]
-        strip_metadata: bool,
-        #[arg(short, long)]
-        out: PathBuf,
-        #[arg(long)]
-        password: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Permanently redact text/images inside `<page_1based>:<l,b,r,t>` rectangles
-    Redact {
-        file: PathBuf,
-        #[arg(long = "rect", required = true)]
-        rects: Vec<String>,
-        #[arg(long)]
-        label: Option<String>,
-        #[arg(short, long)]
-        out: PathBuf,
-        #[arg(long)]
-        password: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Reorder, rotate, or delete pages using `"<page_1based>:<rotate_deg>,..."`
-    Organize {
-        file: PathBuf,
-        #[arg(long)]
-        spec: String,
-        #[arg(short, long)]
-        out: PathBuf,
-        #[arg(long)]
-        password: Option<String>,
-    },
-    /// Convert PNG/JPG/WEBP images into a single PDF
-    ImagesToPdf {
-        #[arg(required = true)]
-        images: Vec<PathBuf>,
-        #[arg(short, long)]
-        out: PathBuf,
-    },
-    /// Stamp a translucent watermark onto selected pages
-    Watermark {
-        file: PathBuf,
-        #[arg(long)]
-        text: String,
-        #[arg(long, default_value_t = 0.25)]
-        opacity: f32,
-        #[arg(long, default_value_t = 48.0)]
-        font_size: f32,
-        #[arg(long, default_value_t = 38.0)]
-        angle: f32,
-        #[arg(long, default_value = "")]
-        pages: String,
-        #[arg(short, long)]
-        out: PathBuf,
-        #[arg(long)]
-        password: Option<String>,
-    },
-    /// Add sequential Bates or page numbers
-    PageNumbers {
-        file: PathBuf,
-        #[arg(long, default_value = "Trang ")]
-        prefix: String,
-        #[arg(long, default_value_t = 1)]
-        start: u32,
-        #[arg(long, default_value_t = 1)]
-        pad: u8,
-        #[arg(long, value_enum, default_value_t = PageNumPosArg::BottomCenter)]
-        position: PageNumPosArg,
-        #[arg(long, default_value = "")]
-        pages: String,
-        #[arg(short, long)]
-        out: PathBuf,
-        #[arg(long)]
-        password: Option<String>,
-    },
-    /// Place a visual signature or red seal image (optionally removing white paper bg)
-    Stamp {
-        file: PathBuf,
-        #[arg(long)]
-        image: PathBuf,
-        #[arg(long, default_value_t = 1)]
-        page: u32,
-        #[arg(long)]
-        rect: String,
-        #[arg(long)]
-        remove_white: bool,
-        #[arg(long, default_value_t = 1.0)]
-        opacity: f32,
-        #[arg(short, long)]
-        out: PathBuf,
-        #[arg(long)]
-        password: Option<String>,
-    },
-    /// Lock PDF with AES-256 PDF 2.0 encryption
-    Protect {
-        file: PathBuf,
-        #[arg(long)]
-        user_pw: String,
-        #[arg(long)]
-        owner_pw: Option<String>,
-        #[arg(long)]
-        no_print: bool,
-        #[arg(long)]
-        no_copy: bool,
-        #[arg(long)]
-        no_modify: bool,
-        #[arg(short, long)]
-        out: PathBuf,
-        #[arg(long)]
-        password: Option<String>,
-    },
-    /// Decrypt a password-protected PDF
-    Unlock {
-        file: PathBuf,
-        #[arg(long)]
-        password: String,
-        #[arg(short, long)]
-        out: PathBuf,
-    },
-    /// Compare two PDFs for text and visual differences
-    Compare {
-        left: PathBuf,
-        right: PathBuf,
-        #[arg(long)]
-        diff_dir: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Verify digital signatures (`PAdES` / `DocTimestamp` / Legacy SHA-1 / UR3)
-    VerifySig {
-        file: PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Digitally sign a PDF via `.pfx`/`.p12`, Windows Certificate Store, or PKCS#11 USB Token
-    Sign {
-        file: PathBuf,
-        #[arg(short, long)]
-        out: PathBuf,
-        #[arg(long)]
-        pfx: Option<PathBuf>,
-        #[arg(long, default_value = "")]
-        password: String,
-        #[arg(long)]
-        windows_thumbprint: Option<String>,
-        #[arg(long)]
-        pkcs11_dll: Option<String>,
-        #[arg(long, default_value = "")]
-        cert_id: String,
-        #[arg(long, default_value = "")]
-        reason: String,
-        #[arg(long, default_value = "")]
-        location: String,
-        #[arg(long)]
-        tsa_url: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Run local Vietnamese/English OCR and embed searchable invisible text layer
-    Ocr {
-        file: PathBuf,
-        #[arg(short, long)]
-        out: PathBuf,
-        #[arg(long, default_value = "vi+en")]
-        lang: String,
-        #[arg(long, default_value = "")]
-        pages: String,
-        #[arg(long)]
-        password: Option<String>,
-        #[arg(long)]
-        no_rotate: bool,
-        #[arg(long)]
-        no_deskew: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Export extracted Unicode text pages to Word `.docx`
-    ExportDocx {
-        file: PathBuf,
-        #[arg(short, long)]
-        out: PathBuf,
-        #[arg(long)]
-        password: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Export extracted spatial tables to Excel `.xlsx`
-    ExportXlsx {
-        file: PathBuf,
-        #[arg(short, long)]
-        out: PathBuf,
-        #[arg(long)]
-        password: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Check local status of optional OCR and Interactive Forms add-ons
-    Addons {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Opt-in multi-provider AI document query with Vietnamese PII masking
-    Ai {
-        file: PathBuf,
-        #[arg(long)]
-        prompt: String,
-        #[arg(long, value_enum, default_value_t = AiProviderArg::Openai)]
-        provider: AiProviderArg,
-        #[arg(long, default_value = "")]
-        model: String,
-        #[arg(long)]
-        base_url: Option<String>,
-        #[arg(long)]
-        api_key_env: Option<String>,
-        #[arg(long)]
-        openapi_spec: Option<PathBuf>,
-        #[arg(long)]
-        password: Option<String>,
-        #[arg(long)]
-        no_mask_pii: bool,
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        json: bool,
-    },
-}
+use crate::cli::{AddonArg, Cli, Commands, FormsSubcommand};
 
 fn dispatch(cli: Cli) -> zunpdf_core::ZunResult<()> {
     match cli.command {
@@ -488,12 +39,29 @@ fn dispatch(cli: Cli) -> zunpdf_core::ZunResult<()> {
             query,
             match_case,
             limit,
+            password,
             json,
-        } => commands::run_search(&file, &query, match_case, limit, json),
-        Commands::Toc { file, json } => commands::run_toc(&file, json),
-        Commands::Layers { file, json } => commands::run_layers(&file, json),
-        Commands::TableTsv { file, page } => commands::run_table_tsv(&file, page),
-        Commands::Merge { inputs, out } => commands::run_merge(inputs, &out),
+        } => commands::run_search(&file, password, &query, match_case, limit, json),
+        Commands::Toc {
+            file,
+            password,
+            json,
+        } => commands::run_toc(&file, password, json),
+        Commands::Layers {
+            file,
+            password,
+            json,
+        } => commands::run_layers(&file, password.as_deref(), json),
+        Commands::TableTsv {
+            file,
+            page,
+            password,
+        } => commands::run_table_tsv(&file, password, page),
+        Commands::Merge {
+            inputs,
+            out,
+            password,
+        } => commands::run_merge(inputs, password.as_deref(), &out),
         Commands::Split {
             file,
             pages,
@@ -510,9 +78,11 @@ fn dispatch(cli: Cli) -> zunpdf_core::ZunResult<()> {
             booklet,
             scale,
             n_up,
+            password,
             dry_run,
         } => commands::run_print(
             file,
+            password,
             list_printers,
             PrintOptions {
                 printer_name: printer,
@@ -527,7 +97,12 @@ fn dispatch(cli: Cli) -> zunpdf_core::ZunResult<()> {
             },
             dry_run,
         ),
-        Commands::Bench { file, dpi, json } => commands::run_bench(&file, dpi, json),
+        Commands::Bench {
+            file,
+            dpi,
+            password,
+            json,
+        } => commands::run_bench(&file, password, dpi, json),
         other => dispatch_office(other),
     }
 }
@@ -672,9 +247,57 @@ fn dispatch_office_security_compare(cmd: Commands) -> zunpdf_core::ZunResult<()>
         Commands::Compare {
             left,
             right,
+            left_password,
+            right_password,
+            password,
             diff_dir,
             json,
-        } => commands_office::run_compare(left, right, diff_dir, json),
+        } => commands_office::run_compare(
+            left,
+            left_password.or_else(|| password.clone()),
+            right,
+            right_password.or(password),
+            diff_dir,
+            json,
+        ),
+        Commands::Annotate {
+            file,
+            kind,
+            page,
+            rect,
+            text,
+            author,
+            color,
+            out,
+            password,
+            json,
+        } => commands_office::run_annotate(
+            file,
+            password,
+            kind.into(),
+            page,
+            &rect,
+            text,
+            author,
+            &color,
+            &out,
+            json,
+        ),
+        Commands::Forms { action } => match action {
+            FormsSubcommand::List {
+                file,
+                password,
+                json,
+            } => commands_office::run_forms_list(file, password, json),
+            FormsSubcommand::Fill {
+                file,
+                fields,
+                flatten,
+                out,
+                password,
+                json,
+            } => commands_office::run_forms_fill(file, password, &fields, flatten, &out, json),
+        },
         other => dispatch_phase3(other),
     }
 }
@@ -682,6 +305,9 @@ fn dispatch_office_security_compare(cmd: Commands) -> zunpdf_core::ZunResult<()>
 fn dispatch_phase3(cmd: Commands) -> zunpdf_core::ZunResult<()> {
     match cmd {
         Commands::VerifySig { file, json } => commands_phase3::run_verify_sig(&file, json),
+        Commands::ListCerts { pkcs11_dll, json } => {
+            commands_phase3::run_list_certs(pkcs11_dll.as_deref(), json)
+        }
         Commands::Sign {
             file,
             out,
@@ -689,10 +315,13 @@ fn dispatch_phase3(cmd: Commands) -> zunpdf_core::ZunResult<()> {
             password,
             windows_thumbprint,
             pkcs11_dll,
+            slot_id,
             cert_id,
             reason,
             location,
             tsa_url,
+            visible_page,
+            visible_rect,
             json,
         } => {
             let (source, cert_path_or_id) = if let Some(p) = pfx {
@@ -709,6 +338,22 @@ fn dispatch_phase3(cmd: Commands) -> zunpdf_core::ZunResult<()> {
                     "Supply --pfx, --windows-thumbprint, or --pkcs11-dll".to_string(),
                 ));
             };
+            let visible_page_index = match visible_page {
+                Some(0) => {
+                    return Err(ZunError::InvalidArgument(
+                        "--visible-page must be >= 1".to_string(),
+                    ));
+                }
+                Some(p) => Some(p - 1),
+                None => None,
+            };
+            let parsed_vis_rect = visible_rect
+                .as_deref()
+                .map(|r| {
+                    let pr = commands_office::parse_rect_csv(r)?;
+                    Ok::<[f32; 4], ZunError>([pr.left, pr.bottom, pr.right, pr.top])
+                })
+                .transpose()?;
             commands_phase3::run_sign(
                 &file,
                 &out,
@@ -717,16 +362,21 @@ fn dispatch_phase3(cmd: Commands) -> zunpdf_core::ZunResult<()> {
                     cert_path_or_id,
                     pin_or_password: password,
                     module_path: pkcs11_dll,
-                    slot_id: None,
+                    slot_id,
                     reason,
                     location,
                     tsa_url,
-                    visible_page_index: None,
-                    visible_rect: None,
+                    visible_page_index,
+                    visible_rect: parsed_vis_rect,
                 },
                 json,
             )
         }
+        Commands::DetectScanned {
+            file,
+            password,
+            json,
+        } => commands_phase3::run_detect_scanned(&file, password.as_deref(), json),
         Commands::Ocr {
             file,
             out,
@@ -744,7 +394,7 @@ fn dispatch_phase3(cmd: Commands) -> zunpdf_core::ZunResult<()> {
                 auto_rotate: !no_rotate,
                 deskew: !no_deskew,
                 page_ranges: pages,
-                render_dpi: 240.0,
+                render_dpi: 300.0,
             },
             &out,
             json,
@@ -767,7 +417,18 @@ fn dispatch_phase3_tools(cmd: Commands) -> zunpdf_core::ZunResult<()> {
             password,
             json,
         } => commands_phase3::run_export_xlsx(file, password, &out, json),
-        Commands::Addons { json } => commands_phase3::run_addons_status(json),
+        Commands::Addons {
+            install,
+            manifest_url,
+            json,
+        } => commands_phase3::run_addons(
+            install.map(|a| match a {
+                AddonArg::OcrVi => AddonId::OcrVietnamesePack,
+                AddonArg::FormsV8 => AddonId::InteractiveFormsV8,
+            }),
+            manifest_url.as_deref(),
+            json,
+        ),
         Commands::Ai {
             file,
             prompt,
@@ -813,7 +474,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_print_and_split_cli_arguments() {
+    fn parses_print_split_forms_annotate_and_sign_cli_arguments() {
         let parsed = Cli::try_parse_from([
             "zunpdf",
             "print",
@@ -826,6 +487,8 @@ mod tests {
             "2",
             "--grayscale",
             "--booklet",
+            "--password",
+            "sec",
             "--dry-run",
         ])
         .expect("parse print args");
@@ -835,6 +498,7 @@ mod tests {
                 grayscale: true,
                 booklet: true,
                 dry_run: true,
+                password: Some(_),
                 ..
             }
         ));
@@ -845,41 +509,64 @@ mod tests {
         .expect("parse split args");
         assert!(matches!(split.command, Commands::Split { .. }));
 
-        let comp = Cli::try_parse_from([
-            "zunpdf", "compress", "cad.pdf", "--preset", "email", "--out", "min.pdf", "--json",
+        let ann = Cli::try_parse_from([
+            "zunpdf",
+            "annotate",
+            "doc.pdf",
+            "--kind",
+            "highlight",
+            "--page",
+            "2",
+            "--rect",
+            "10,20,100,40",
+            "--out",
+            "out.pdf",
         ])
-        .expect("parse compress");
+        .expect("parse annotate");
+        assert!(matches!(ann.command, Commands::Annotate { page: 2, .. }));
+
+        let frm = Cli::try_parse_from([
+            "zunpdf",
+            "forms",
+            "fill",
+            "form.pdf",
+            "--set",
+            "Name=An",
+            "--flatten",
+            "--out",
+            "filled.pdf",
+        ])
+        .expect("parse forms fill");
         assert!(matches!(
-            comp.command,
-            Commands::Compress { json: true, .. }
+            frm.command,
+            Commands::Forms {
+                action: FormsSubcommand::Fill { flatten: true, .. }
+            }
         ));
 
-        let red = Cli::try_parse_from([
+        let sign = Cli::try_parse_from([
             "zunpdf",
-            "redact",
+            "sign",
             "doc.pdf",
-            "--rect",
-            "1:10,20,100,80",
             "--out",
-            "red.pdf",
+            "signed.pdf",
+            "--pkcs11-dll",
+            "C:\\Windows\\System32\\vnpt.dll",
+            "--slot-id",
+            "2",
+            "--visible-page",
+            "1",
+            "--visible-rect",
+            "40,40,220,90",
         ])
-        .expect("parse redact");
-        assert!(matches!(red.command, Commands::Redact { .. }));
-
-        let prot = Cli::try_parse_from([
-            "zunpdf",
-            "protect",
-            "a.pdf",
-            "--user-pw",
-            "pw",
-            "--no-copy",
-            "--out",
-            "b.pdf",
-        ])
-        .expect("parse protect");
+        .expect("parse sign");
         assert!(matches!(
-            prot.command,
-            Commands::Protect { no_copy: true, .. }
+            sign.command,
+            Commands::Sign {
+                slot_id: Some(2),
+                visible_page: Some(1),
+                ..
+            }
         ));
     }
 }

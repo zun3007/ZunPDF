@@ -37,6 +37,9 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &[&open_item, &pick_item, &warm_item, &sep, &quit_item])?;
 
     let warm_handle = warm_item.clone();
+    if let Ok(mut slot) = app.state::<AppState>().tray_warm_item.lock() {
+        *slot = Some(warm_item.clone());
+    }
     let icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
 
     TrayIconBuilder::with_id("zunpdf-tray")

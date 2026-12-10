@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use zunpdf_ai::{execute_ai_chat_blocking, mask_vietnamese_pii};
 use zunpdf_core::{
-    AiChatRequest, AiProviderConfig, AiProviderKind, DigitalSignRequest, OcrOptions, SafetyPolicy,
-    ZunError, ZunResult,
+    AddonId, AiChatRequest, AiProviderConfig, AiProviderKind, DigitalSignRequest, OcrOptions,
+    SafetyPolicy, ZunError, ZunResult,
 };
-use zunpdf_ocr::{list_addon_statuses, run_ocr_document};
+use zunpdf_ocr::{
+    detect_scanned_pages, install_addon_from_manifest, list_addon_statuses, run_ocr_document,
+};
 use zunpdf_render_pdfium::PdfiumActor;
-use zunpdf_sign::{sign_pdf_digital, verify_pdf_signatures};
+use zunpdf_sign::{list_available_certificates, sign_pdf_digital, verify_pdf_signatures};
 use zunpdf_struct::{export_pages_to_docx, export_tables_to_xlsx};
 
 fn spawn_actor() -> ZunResult<PdfiumActor> {
@@ -146,8 +148,56 @@ pub fn run_export_xlsx(
     Ok(())
 }
 
-/// Inspect installed status of on-demand OCR & Interactive Forms add-ons.
-pub fn run_addons_status(json: bool) -> ZunResult<()> {
+/// List Windows Personal store and PKCS#11 USB Token signing certificates.
+pub fn run_list_certs(pkcs11_dll: Option<&str>, json: bool) -> ZunResult<()> {
+    let certs = list_available_certificates(pkcs11_dll)?;
+    if json {
+        return print_json(&certs);
+    }
+    for c in &certs {
+        println!(
+            "[{:?}] {} | id={} | issuer={} | valid_to={}",
+            c.source, c.common_name, c.id, c.issuer, c.valid_to
+        );
+    }
+    println!("{} certificate(s)", certs.len());
+    Ok(())
+}
+
+/// Detect scanned or image-stripped page indices (reported 1-based).
+pub fn run_detect_scanned(file: &Path, password: Option<&str>, json: bool) -> ZunResult<()> {
+    let actor = spawn_actor()?;
+    let pages = detect_scanned_pages(&actor, file, password)?;
+    let one_based: Vec<u32> = pages.iter().map(|p| p + 1).collect();
+    if json {
+        return print_json(&one_based);
+    }
+    if one_based.is_empty() {
+        println!("{}: no scanned pages detected", file.display());
+    } else {
+        println!("{}: scanned page(s) {:?}", file.display(), one_based);
+    }
+    Ok(())
+}
+
+/// Inspect installed status of on-demand OCR & Interactive Forms add-ons, or install one.
+pub fn run_addons(
+    install: Option<AddonId>,
+    manifest_url: Option<&str>,
+    json: bool,
+) -> ZunResult<()> {
+    if let Some(addon_id) = install {
+        let manifest = manifest_url.unwrap_or("");
+        let installed = install_addon_from_manifest(addon_id, manifest)?;
+        if json {
+            return print_json(&installed);
+        }
+        println!(
+            "{:?}: installed={} | {:.2} MB | {}",
+            installed.id, installed.installed, installed.size_mb, installed.install_dir
+        );
+        return Ok(());
+    }
     let statuses = list_addon_statuses();
     if json {
         return print_json(&statuses);
@@ -191,10 +241,11 @@ pub fn run_ai_prompt(
         let preview = if mask_pii {
             mask_vietnamese_pii(&context, &[])
         } else {
+            let original_chars = context.chars().count();
             zunpdf_core::AiPrivacyPreview {
                 masked_text: context,
                 total_redactions: 0,
-                original_chars: 0,
+                original_chars,
                 counts: Vec::new(),
             }
         };
@@ -209,9 +260,22 @@ pub fn run_ai_prompt(
         return Ok(());
     }
 
-    let api_key = api_key_env
-        .and_then(|name| std::env::var(name).ok())
-        .unwrap_or_default();
+    let api_key = match api_key_env {
+        Some(var_name) => {
+            let val = std::env::var(var_name).map_err(|_| {
+                ZunError::InvalidArgument(format!(
+                    "Biến môi trường API key '{var_name}' chưa được thiết lập"
+                ))
+            })?;
+            if val.trim().is_empty() {
+                return Err(ZunError::InvalidArgument(format!(
+                    "Biến môi trường API key '{var_name}' đang rỗng"
+                )));
+            }
+            val
+        }
+        None => String::new(),
+    };
     let openapi_spec_json = openapi_spec.map(std::fs::read_to_string).transpose()?;
 
     let cfg = AiProviderConfig {

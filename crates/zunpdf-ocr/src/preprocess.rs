@@ -34,7 +34,8 @@ pub fn page_needs_ocr(metrics: &PageMetrics, extracted_text: &str) -> bool {
     };
     let raster_scan =
         valid_chars < 15 && (metrics.union_img_coverage >= 0.70 || metrics.is_strip_sliced);
-    raster_scan || (total_non_ws >= 10 && garbled_ratio > 0.35)
+    let hybrid_scan = valid_chars < 120 && metrics.union_img_coverage >= 0.85;
+    raster_scan || hybrid_scan || (total_non_ws >= 10 && garbled_ratio > 0.35)
 }
 
 fn projection_variances(gray: &GrayImage) -> (f64, f64, f64, f64, f64, f64) {
@@ -108,13 +109,14 @@ pub fn estimate_orientation_4way(gray: &GrayImage) -> u16 {
     if row_var + col_var < 1e-4 {
         return 0;
     }
-    if col_var > row_var * 1.25 {
+    if col_var > row_var * 1.35 {
         if left_ink > right_ink * 1.35 {
             return 90;
         }
         return 270;
     }
-    if bottom_ink > top_ink * 1.45 && top_ink > 1.0 && row_var > col_var * 1.15 {
+    // Require extreme bottom-heavy asymmetry before rotating 180°, avoiding false flips on upright invoices.
+    if bottom_ink > top_ink * 3.0 && top_ink > 1.0 && row_var > col_var * 1.35 {
         return 180;
     }
     0
@@ -131,7 +133,32 @@ pub fn rotate_dynamic_cw(img: &DynamicImage, deg: u16) -> DynamicImage {
     }
 }
 
-/// Apply deskew rotation around image center with white fill for angles >= `0.5` degrees.
+fn bilinear_sample_rgba(src: &RgbaImage, sx: f64, sy: f64) -> Rgba<u8> {
+    let (w, h) = src.dimensions();
+    if sx < 0.0 || sy < 0.0 || sx >= f64::from(w) || sy >= f64::from(h) {
+        return Rgba([255, 255, 255, 255]);
+    }
+    let x0 = (sx.floor() as u32).min(w - 1);
+    let y0 = (sy.floor() as u32).min(h - 1);
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = sx - f64::from(x0);
+    let fy = sy - f64::from(y0);
+    let p00 = src.get_pixel(x0, y0).0;
+    let p10 = src.get_pixel(x1, y0).0;
+    let p01 = src.get_pixel(x0, y1).0;
+    let p11 = src.get_pixel(x1, y1).0;
+    let mut out = [255_u8; 4];
+    for c in 0..4 {
+        let top = f64::from(p00[c]) * (1.0 - fx) + f64::from(p10[c]) * fx;
+        let bot = f64::from(p01[c]) * (1.0 - fx) + f64::from(p11[c]) * fx;
+        let val = top * (1.0 - fy) + bot * fy;
+        out[c] = val.round().clamp(0.0, 255.0) as u8;
+    }
+    Rgba(out)
+}
+
+/// Apply bilinear deskew rotation around image center with white fill for angles >= `0.5` degrees.
 #[must_use]
 pub fn deskew_dynamic_deg(img: &DynamicImage, skew_deg: f32) -> DynamicImage {
     if skew_deg.abs() < 0.5 {
@@ -149,11 +176,9 @@ pub fn deskew_dynamic_deg(img: &DynamicImage, skew_deg: f32) -> DynamicImage {
         let fy = f64::from(dy) - cy;
         for dx in 0..w {
             let fx = f64::from(dx) - cx;
-            let sx = (fx * cos_a - fy * sin_a + cx).round() as i64;
-            let sy = (fx * sin_a + fy * cos_a + cy).round() as i64;
-            if sx >= 0 && sx < i64::from(w) && sy >= 0 && sy < i64::from(h) {
-                dst.put_pixel(dx, dy, *src.get_pixel(sx as u32, sy as u32));
-            }
+            let sx = fx * cos_a - fy * sin_a + cx;
+            let sy = fx * sin_a + fy * cos_a + cy;
+            dst.put_pixel(dx, dy, bilinear_sample_rgba(&src, sx, sy));
         }
     }
     DynamicImage::ImageRgba8(dst)
@@ -353,23 +378,49 @@ fn rect_iou_and_ios(a: &[f32; 4], b: &[f32; 4]) -> (f32, f32) {
     (iou, ios)
 }
 
-/// Deduplicate overlapping OCR boxes across tile boundaries via Non-Maximum Suppression + `IoS` containment.
+/// Deduplicate overlapping OCR boxes across tile boundaries and sort into visual reading order.
 #[must_use]
 pub fn merge_tile_boxes_nms(mut boxes: Vec<OcrTextBlock>, iou_threshold: f32) -> Vec<OcrTextBlock> {
+    // Prefer full uncut lines spanning tile seams over shorter high-confidence partial crops.
     boxes.sort_by(|a, b| {
-        b.confidence
-            .partial_cmp(&a.confidence)
+        let aw = (a.bbox_pt[2] - a.bbox_pt[0]).abs().max(1.0);
+        let bw = (b.bbox_pt[2] - b.bbox_pt[0]).abs().max(1.0);
+        let a_score = a.confidence * aw.sqrt();
+        let b_score = b.confidence * bw.sqrt();
+        b_score
+            .partial_cmp(&a_score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     let mut kept: Vec<OcrTextBlock> = Vec::with_capacity(boxes.len());
     for cand in boxes {
+        let cand_h = (cand.bbox_pt[3] - cand.bbox_pt[1]).abs().max(0.5);
         let dup = kept.iter().any(|k| {
             let (iou, ios) = rect_iou_and_ios(&k.bbox_pt, &cand.bbox_pt);
-            iou >= iou_threshold || ios >= 0.75
+            let k_h = (k.bbox_pt[3] - k.bbox_pt[1]).abs().max(0.5);
+            let height_ratio = cand_h.min(k_h) / cand_h.max(k_h);
+            iou >= iou_threshold || (ios >= 0.75 && height_ratio >= 0.55)
         });
         if !dup {
             kept.push(cand);
         }
     }
+    kept.sort_by(|a, b| {
+        let ay_mid = f32::midpoint(a.bbox_pt[1], a.bbox_pt[3]);
+        let by_mid = f32::midpoint(b.bbox_pt[1], b.bbox_pt[3]);
+        let band_tol = ((a.bbox_pt[3] - a.bbox_pt[1]).abs())
+            .min((b.bbox_pt[3] - b.bbox_pt[1]).abs())
+            .max(6.0)
+            * 0.55;
+        if (ay_mid - by_mid).abs() <= band_tol {
+            a.bbox_pt[0]
+                .partial_cmp(&b.bbox_pt[0])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        } else {
+            // PDF origin is bottom-left: higher Y comes earlier in top-to-bottom reading order.
+            by_mid
+                .partial_cmp(&ay_mid)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }
+    });
     kept
 }

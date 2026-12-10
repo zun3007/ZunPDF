@@ -9,7 +9,7 @@ use zunpdf_core::{
 };
 
 use crate::ocg::parse_ocg_layers;
-use crate::repair::load_document_tolerant;
+use crate::repair::{LoadedStructDoc, load_document_tolerant, load_document_tolerant_bytes};
 use crate::strings::decode_pdf_string;
 
 /// Comprehensive structural profile produced by `zunpdf-struct`.
@@ -274,12 +274,8 @@ fn collect_signatures(doc: &Document, policy: &SafetyPolicy) -> Vec<SignatureCla
     out
 }
 
-/// Inspect structural traits, encryption, OCG layers, recursive attachments, and signature classes.
-pub fn inspect_structure(path: &Path, passwords: &[&str]) -> ZunResult<StructuralReport> {
-    let policy = SafetyPolicy::default();
-    let loaded = load_document_tolerant(path, passwords)?;
+fn inspect_loaded_doc(loaded: &LoadedStructDoc, policy: &SafetyPolicy) -> StructuralReport {
     let doc = &loaded.doc;
-
     let catalog = doc.catalog().ok();
     let is_tagged = catalog.is_some_and(|c| c.has(b"StructTreeRoot"));
     let acro = catalog
@@ -291,15 +287,33 @@ pub fn inspect_structure(path: &Path, passwords: &[&str]) -> ZunResult<Structura
         .and_then(|o| deref_dict(doc, o))
         .is_some_and(|n| n.has(b"JavaScript"));
 
-    Ok(StructuralReport {
-        effective_version: loaded.effective_version,
-        encryption: loaded.encryption,
+    StructuralReport {
+        effective_version: loaded.effective_version.clone(),
+        encryption: loaded.encryption.clone(),
         is_linearized: loaded.is_linearized,
         is_tagged,
         has_xfa,
         has_javascript,
         ocg_layers: parse_ocg_layers(doc),
-        attachments: collect_attachments(doc, &policy),
-        signatures: collect_signatures(doc, &policy),
-    })
+        attachments: collect_attachments(doc, policy),
+        signatures: collect_signatures(doc, policy),
+    }
+}
+
+/// Inspect structural traits from pre-loaded PDF bytes (avoids redundant disk reads).
+pub fn inspect_structure_bytes(
+    raw: &[u8],
+    label: &str,
+    passwords: &[&str],
+) -> ZunResult<StructuralReport> {
+    let policy = SafetyPolicy::default();
+    let loaded = load_document_tolerant_bytes(raw, label, passwords)?;
+    Ok(inspect_loaded_doc(&loaded, &policy))
+}
+
+/// Inspect structural traits, encryption, OCG layers, recursive attachments, and signature classes.
+pub fn inspect_structure(path: &Path, passwords: &[&str]) -> ZunResult<StructuralReport> {
+    let policy = SafetyPolicy::default();
+    let loaded = load_document_tolerant(path, passwords)?;
+    Ok(inspect_loaded_doc(&loaded, &policy))
 }

@@ -149,13 +149,14 @@ pub fn run_text(file: &Path, password: Option<String>, page: u32) -> ZunResult<(
 /// Search Unicode text across the entire PDF.
 pub fn run_search(
     file: &Path,
+    password: Option<String>,
     query: &str,
     match_case: bool,
     limit: usize,
     json: bool,
 ) -> ZunResult<()> {
     let actor = spawn_actor()?;
-    let opened = actor.open_path(file.to_path_buf(), None)?;
+    let opened = actor.open_path(file.to_path_buf(), password)?;
     let matches = actor.search_document(opened.doc_id, query.to_string(), match_case, limit)?;
     let _ = actor.close_doc(opened.doc_id);
     if json {
@@ -169,9 +170,9 @@ pub fn run_search(
 }
 
 /// Extract document table of contents (cycle-guarded).
-pub fn run_toc(file: &Path, json: bool) -> ZunResult<()> {
+pub fn run_toc(file: &Path, password: Option<String>, json: bool) -> ZunResult<()> {
     let actor = spawn_actor()?;
-    let opened = actor.open_path(file.to_path_buf(), None)?;
+    let opened = actor.open_path(file.to_path_buf(), password)?;
     let toc = actor.extract_toc(opened.doc_id)?;
     let _ = actor.close_doc(opened.doc_id);
     if json {
@@ -188,8 +189,11 @@ pub fn run_toc(file: &Path, json: bool) -> ZunResult<()> {
 }
 
 /// Inspect CAD/map Optional Content Group layers.
-pub fn run_layers(file: &Path, json: bool) -> ZunResult<()> {
-    let report = inspect_structure(file, &[])?;
+pub fn run_layers(file: &Path, password: Option<&str>, json: bool) -> ZunResult<()> {
+    let report = match password {
+        Some(p) => inspect_structure(file, &[p])?,
+        None => inspect_structure(file, &[])?,
+    };
     if json {
         return print_json(&report.ocg_layers);
     }
@@ -206,9 +210,9 @@ pub fn run_layers(file: &Path, json: bool) -> ZunResult<()> {
 }
 
 /// Extract spatial table text as TSV ready to paste into Excel/Sheets.
-pub fn run_table_tsv(file: &Path, page: u32) -> ZunResult<()> {
+pub fn run_table_tsv(file: &Path, password: Option<String>, page: u32) -> ZunResult<()> {
     let actor = spawn_actor()?;
-    let opened = actor.open_path(file.to_path_buf(), None)?;
+    let opened = actor.open_path(file.to_path_buf(), password)?;
     if page == 0 || page > opened.page_count {
         return Err(ZunError::InvalidArgument(format!(
             "Page {page} out of bounds (1..={})",
@@ -221,10 +225,45 @@ pub fn run_table_tsv(file: &Path, page: u32) -> ZunResult<()> {
     Ok(())
 }
 
+struct TempFilesGuard(Vec<PathBuf>);
+
+impl Drop for TempFilesGuard {
+    fn drop(&mut self) {
+        for path in self.0.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Merge multiple PDFs losslessly via `PDFium` `FPDF_ImportPages`.
-pub fn run_merge(inputs: Vec<PathBuf>, output: &Path) -> ZunResult<()> {
+pub fn run_merge(inputs: Vec<PathBuf>, password: Option<&str>, output: &Path) -> ZunResult<()> {
+    let mut unlocked_temps = TempFilesGuard(Vec::new());
+    let merge_paths: Vec<PathBuf> = if let Some(pw) = password.filter(|s| !s.is_empty()) {
+        let mut resolved = Vec::with_capacity(inputs.len());
+        for (idx, p) in inputs.iter().enumerate() {
+            let enc = inspect_structure(p, &[pw]).is_ok_and(|r| r.encryption.is_encrypted);
+            if enc {
+                let tmp = std::env::temp_dir().join(format!(
+                    "zunpdf_merge_{}_{}_{}.pdf",
+                    std::process::id(),
+                    zunpdf_core::next_temp_seq(),
+                    idx
+                ));
+                unlocked_temps.0.push(tmp.clone());
+                zunpdf_struct::decrypt_pdf_file(p, pw, &tmp)?;
+                resolved.push(tmp);
+            } else {
+                resolved.push(p.clone());
+            }
+        }
+        resolved
+    } else {
+        inputs
+    };
+
     let actor = spawn_actor()?;
-    actor.merge_files(inputs, output.to_path_buf())?;
+    actor.merge_files(merge_paths, output.to_path_buf())?;
+    drop(unlocked_temps);
     println!("Merged into {}", output.display());
     Ok(())
 }
@@ -245,6 +284,7 @@ pub fn run_split(
 /// List OS printers or print/dry-run sheets using Windows GDI.
 pub fn run_print(
     file: Option<PathBuf>,
+    password: Option<String>,
     list_printers_only: bool,
     opts: PrintOptions,
     dry_run: bool,
@@ -258,8 +298,8 @@ pub fn run_print(
     })?;
     let copies = opts.copies;
     let actor = spawn_actor()?;
-    let opened = actor.open_path(target, None)?;
-    let sheets = actor.print_document(opened.doc_id, opts, 150.0, dry_run)?;
+    let opened = actor.open_path(target, password)?;
+    let sheets = actor.print_document(opened.doc_id, opts, 300.0, dry_run)?;
     let _ = actor.close_doc(opened.doc_id);
     println!(
         "{} {sheets} sheet(s) ({copies} copy/copies)",
@@ -273,10 +313,10 @@ pub fn run_print(
 }
 
 /// Quick open + page-1 render micro-benchmark.
-pub fn run_bench(file: &Path, dpi: f32, json: bool) -> ZunResult<()> {
+pub fn run_bench(file: &Path, password: Option<String>, dpi: f32, json: bool) -> ZunResult<()> {
     let t_open = Instant::now();
     let actor = spawn_actor()?;
-    let opened = actor.open_path(file.to_path_buf(), None)?;
+    let opened = actor.open_path(file.to_path_buf(), password)?;
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
 
     let t_render = Instant::now();

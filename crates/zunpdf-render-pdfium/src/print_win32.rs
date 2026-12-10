@@ -93,14 +93,16 @@ pub fn list_printers() -> ZunResult<Vec<PrinterInfo>> {
     if bytes_needed == 0 {
         return Ok(Vec::new());
     }
-    let mut buffer = vec![0u8; bytes_needed as usize];
-    // SAFETY: `buffer` has exact `bytes_needed` capacity returned by `EnumPrintersW`.
+    let word_count = (bytes_needed as usize).div_ceil(8).max(1);
+    let mut buffer = vec![0_u64; word_count];
+    let buf_byte_len = word_count * 8;
+    // SAFETY: `buffer` is 8-byte aligned (`Vec<u64>`) and sized >= `bytes_needed` bytes per `EnumPrintersW`.
     let ok = unsafe {
         EnumPrintersW(
             flags,
             null_mut(),
             2,
-            buffer.as_mut_ptr(),
+            buffer.as_mut_ptr().cast::<u8>(),
             bytes_needed,
             &raw mut bytes_needed,
             &raw mut count,
@@ -112,9 +114,15 @@ pub fn list_printers() -> ZunResult<Vec<PrinterInfo>> {
         ));
     }
 
+    let struct_size = std::mem::size_of::<PRINTER_INFO_2W>();
+    if (count as usize).saturating_mul(struct_size) > buf_byte_len {
+        return Err(ZunError::InvalidArgument(
+            "EnumPrintersW returned printer count exceeding aligned buffer".to_string(),
+        ));
+    }
     let default_name = default_printer_name();
     let ptr = buffer.as_ptr().cast::<PRINTER_INFO_2W>();
-    // SAFETY: `EnumPrintersW` succeeded and wrote `count` aligned `PRINTER_INFO_2W` records into `buffer`.
+    // SAFETY: `buffer` has 8-byte alignment (`PRINTER_INFO_2W`), `EnumPrintersW` succeeded, and bounds were verified above.
     let entries = unsafe { std::slice::from_raw_parts(ptr, count as usize) };
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -196,6 +204,27 @@ fn orient_frame_for_device(
     })
 }
 
+fn validate_packed_print_buffer(frame: &RgbaFrame, bgra_len: usize) -> ZunResult<(i32, i32)> {
+    if frame.width == 0 || frame.height == 0 || frame.stride != frame.width.saturating_mul(4) {
+        return Err(ZunError::InvalidArgument(
+            "Invalid print frame dimensions or non-packed stride".to_string(),
+        ));
+    }
+    let src_w = i32::try_from(frame.width)
+        .map_err(|_| ZunError::InvalidArgument("Print frame width exceeds i32".to_string()))?;
+    let src_h = i32::try_from(frame.height)
+        .map_err(|_| ZunError::InvalidArgument("Print frame height exceeds i32".to_string()))?;
+    let expected = (src_w as usize)
+        .saturating_mul(src_h as usize)
+        .saturating_mul(4);
+    if bgra_len != expected {
+        return Err(ZunError::InvalidArgument(
+            "Print BGRA buffer length does not match packed frame dimensions".to_string(),
+        ));
+    }
+    Ok((src_w, src_h))
+}
+
 fn spool_single_page(
     hdc: *mut core::ffi::c_void,
     frame: &RgbaFrame,
@@ -210,8 +239,16 @@ fn spool_single_page(
     }
     let oriented = orient_frame_for_device(frame, dev_w, dev_h);
     let bgra = rgba_to_top_down_bgra(&oriented);
-    let src_w = i32::try_from(oriented.width).unwrap_or(1);
-    let src_h = i32::try_from(oriented.height).unwrap_or(1);
+    let (src_w, src_h) = match validate_packed_print_buffer(&oriented, bgra.len()) {
+        Ok(dims) => dims,
+        Err(err) => {
+            // SAFETY: Matches `StartPage(hdc)` to close the spooled page cleanly before returning.
+            unsafe {
+                EndPage(hdc);
+            }
+            return Err(err);
+        }
+    };
     let (dx, dy, dw, dh) = fit_dest_rect(src_w, src_h, dev_w, dev_h);
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -262,6 +299,65 @@ fn spool_single_page(
     Ok(())
 }
 
+pub(crate) struct Win32PrintSpooler {
+    guard: PrinterDcGuard,
+    dev_w: i32,
+    dev_h: i32,
+}
+
+impl Win32PrintSpooler {
+    pub(crate) fn start(printer_name: Option<&str>, doc_title: &str) -> ZunResult<Self> {
+        let resolved = match printer_name.filter(|s| !s.trim().is_empty()) {
+            Some(name) => name.to_string(),
+            None => default_printer_name().ok_or_else(|| {
+                ZunError::InvalidArgument("No default Windows printer configured".to_string())
+            })?,
+        };
+
+        let driver = to_wide_null("WINSPOOL");
+        let device = to_wide_null(&resolved);
+        // SAFETY: `driver` and `device` are NUL-terminated UTF-16 slices outliving `CreateDCW`.
+        let hdc = unsafe { CreateDCW(driver.as_ptr(), device.as_ptr(), null(), null()) };
+        if hdc.is_null() {
+            return Err(ZunError::InvalidArgument(format!(
+                "Failed to open printer device context: {resolved}"
+            )));
+        }
+        let mut guard = PrinterDcGuard(hdc, false);
+
+        let doc_name = to_wide_null(doc_title);
+        let doc_info = DOCINFOW {
+            cbSize: i32::try_from(std::mem::size_of::<DOCINFOW>()).unwrap_or(0),
+            lpszDocName: doc_name.as_ptr(),
+            lpszOutput: null(),
+            lpszDatatype: null(),
+            fwType: 0,
+        };
+
+        // SAFETY: `hdc` is non-null and `doc_info` points to alive `doc_name` for the call.
+        if unsafe { StartDocW(hdc, &raw const doc_info) } <= 0 {
+            return Err(ZunError::InvalidArgument(
+                "Windows StartDocW failed".to_string(),
+            ));
+        }
+        guard.1 = true;
+
+        // SAFETY: `hdc` is an open GDI printer DC.
+        let dev_w = unsafe { GetDeviceCaps(hdc, i32::try_from(HORZRES).unwrap_or(8)) }.max(1);
+        // SAFETY: `hdc` is an open GDI printer DC.
+        let dev_h = unsafe { GetDeviceCaps(hdc, i32::try_from(VERTRES).unwrap_or(10)) }.max(1);
+        Ok(Self {
+            guard,
+            dev_w,
+            dev_h,
+        })
+    }
+
+    pub(crate) fn write_sheet(&self, frame: &RgbaFrame) -> ZunResult<()> {
+        spool_single_page(self.guard.0, frame, self.dev_w, self.dev_h)
+    }
+}
+
 /// Spool RGBA sheets directly to a Windows GDI device context (`StretchDIBits`).
 pub fn print_frames_gdi(
     printer_name: Option<&str>,
@@ -274,50 +370,11 @@ pub fn print_frames_gdi(
             "No rendered sheets to print".to_string(),
         ));
     }
-    let resolved = match printer_name.filter(|s| !s.trim().is_empty()) {
-        Some(name) => name.to_string(),
-        None => default_printer_name().ok_or_else(|| {
-            ZunError::InvalidArgument("No default Windows printer configured".to_string())
-        })?,
-    };
-
-    let driver = to_wide_null("WINSPOOL");
-    let device = to_wide_null(&resolved);
-    // SAFETY: `driver` and `device` are NUL-terminated UTF-16 slices outliving `CreateDCW`.
-    let hdc = unsafe { CreateDCW(driver.as_ptr(), device.as_ptr(), null(), null()) };
-    if hdc.is_null() {
-        return Err(ZunError::InvalidArgument(format!(
-            "Failed to open printer device context: {resolved}"
-        )));
-    }
-    let mut guard = PrinterDcGuard(hdc, false);
-
-    let doc_name = to_wide_null(doc_title);
-    let doc_info = DOCINFOW {
-        cbSize: i32::try_from(std::mem::size_of::<DOCINFOW>()).unwrap_or(0),
-        lpszDocName: doc_name.as_ptr(),
-        lpszOutput: null(),
-        lpszDatatype: null(),
-        fwType: 0,
-    };
-
-    // SAFETY: `hdc` is non-null and `doc_info` points to alive `doc_name` for the call.
-    if unsafe { StartDocW(hdc, &raw const doc_info) } <= 0 {
-        return Err(ZunError::InvalidArgument(
-            "Windows StartDocW failed".to_string(),
-        ));
-    }
-    guard.1 = true;
-
-    // SAFETY: `hdc` is an open GDI printer DC.
-    let dev_w = unsafe { GetDeviceCaps(hdc, i32::try_from(HORZRES).unwrap_or(8)) }.max(1);
-    // SAFETY: `hdc` is an open GDI printer DC.
-    let dev_h = unsafe { GetDeviceCaps(hdc, i32::try_from(VERTRES).unwrap_or(10)) }.max(1);
+    let spooler = Win32PrintSpooler::start(printer_name, doc_title)?;
     let copy_count = copies.clamp(1, 999);
-
     for _ in 0..copy_count {
         for frame in frames {
-            spool_single_page(hdc, frame, dev_w, dev_h)?;
+            spooler.write_sheet(frame)?;
         }
     }
     Ok(())
@@ -338,5 +395,43 @@ mod tests {
         let oriented = orient_frame_for_device(&landscape, 4960, 7016);
         assert_eq!(oriented.width, 100);
         assert_eq!(oriented.height, 200);
+    }
+
+    #[test]
+    fn packed_buffer_guard_rejects_zero_unpacked_or_truncated_frames() {
+        let valid = RgbaFrame {
+            width: 10,
+            height: 8,
+            stride: 40,
+            pixels: vec![0; 320],
+        };
+        assert_eq!(validate_packed_print_buffer(&valid, 320).unwrap(), (10, 8));
+
+        let zero_dim = RgbaFrame {
+            width: 0,
+            height: 8,
+            stride: 0,
+            pixels: Vec::new(),
+        };
+        assert!(matches!(
+            validate_packed_print_buffer(&zero_dim, 0),
+            Err(ZunError::InvalidArgument(_))
+        ));
+
+        let padded_stride = RgbaFrame {
+            width: 10,
+            height: 8,
+            stride: 44,
+            pixels: vec![0; 352],
+        };
+        assert!(matches!(
+            validate_packed_print_buffer(&padded_stride, 352),
+            Err(ZunError::InvalidArgument(_))
+        ));
+
+        assert!(matches!(
+            validate_packed_print_buffer(&valid, 316),
+            Err(ZunError::InvalidArgument(_))
+        ));
     }
 }

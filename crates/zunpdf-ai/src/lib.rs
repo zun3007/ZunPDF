@@ -100,6 +100,29 @@ mod tests {
     }
 
     #[test]
+    fn masks_paren_phones_spaced_cccd_nfd_and_case_insensitive_custom_terms() {
+        let decomposed = "Ma\u{0303} bi\u{0301} ma\u{0323}t: HO\u{0323}P \u{0110}O\u{0302}\u{0300}NG ABC, \
+            s\u{1ed1} (024) 3825-1234, (+84) 903 123 456, CCCD 079 123 456 789, email a@b.vn.";
+        let preview = mask_vietnamese_pii(
+            decomposed,
+            &[
+                "hợp đồng abc".to_string(),
+                "email".to_string(),
+                "sdt".to_string(),
+            ],
+        );
+        assert!(!preview.masked_text.contains("3825-1234"));
+        assert!(!preview.masked_text.contains("903 123 456"));
+        assert!(!preview.masked_text.contains("079 123 456 789"));
+        assert!(!preview.masked_text.contains("a@b.vn"));
+        assert!(preview.masked_text.contains("[EMAIL_1]"));
+        assert!(preview.masked_text.contains("[CCCD_1]"));
+        assert!(preview.masked_text.contains("[SDT_1]"));
+        assert!(preview.masked_text.contains("[SDT_2]"));
+        assert!(preview.masked_text.contains("[RIENG_TU_1]"));
+    }
+
+    #[test]
     fn blocks_ipv6_cgnat_trailing_dot_and_spoofed_ssrf_urls() {
         for bad in [
             "https://[::1]/v1",

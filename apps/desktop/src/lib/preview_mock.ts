@@ -27,7 +27,7 @@ function makePageMetrics(
 
 function buildContractPreview(path: string): PreviewDocModel {
   const docId = ++nextPreviewDocId;
-  const spansP0: TextSpan[] = [
+  const rawSpans = [
     {
       text: 'CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM',
       rect: { left: 120, bottom: 760, right: 475, top: 778 },
@@ -49,6 +49,11 @@ function buildContractPreview(path: string): PreviewDocModel {
     { text: '1 gói', rect: { left: 325, bottom: 502, right: 380, top: 517 } },
     { text: '8.200.000', rect: { left: 430, bottom: 502, right: 520, top: 517 } },
   ];
+  const spansP0: TextSpan[] = rawSpans.map((s) => ({
+    ...s,
+    font_size_pt: Number((s.rect.top - s.rect.bottom).toFixed(1)),
+    angle_deg: 0,
+  }));
   return {
     payload: {
       doc_id: docId,

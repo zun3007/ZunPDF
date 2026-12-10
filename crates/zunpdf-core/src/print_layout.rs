@@ -296,26 +296,38 @@ mod tests {
             TextSpan {
                 text: "STT".to_string(),
                 rect: PdfRect::new(40.0, 700.0, 70.0, 712.0),
+                font_size_pt: 12.0,
+                angle_deg: 0.0,
             },
             TextSpan {
                 text: "Nội dung".to_string(),
                 rect: PdfRect::new(120.0, 700.0, 200.0, 712.0),
+                font_size_pt: 12.0,
+                angle_deg: 0.0,
             },
             TextSpan {
                 text: "Thành tiền".to_string(),
                 rect: PdfRect::new(340.0, 700.0, 410.0, 712.0),
+                font_size_pt: 12.0,
+                angle_deg: 0.0,
             },
             TextSpan {
                 text: "1".to_string(),
                 rect: PdfRect::new(40.0, 680.0, 50.0, 692.0),
+                font_size_pt: 12.0,
+                angle_deg: 0.0,
             },
             TextSpan {
                 text: "Giấy A4 Double A".to_string(),
                 rect: PdfRect::new(120.0, 680.0, 220.0, 692.0),
+                font_size_pt: 12.0,
+                angle_deg: 0.0,
             },
             TextSpan {
                 text: "1.250.000 đ".to_string(),
                 rect: PdfRect::new(340.0, 680.0, 415.0, 692.0),
+                font_size_pt: 12.0,
+                angle_deg: 0.0,
             },
         ];
         let tsv = cluster_spans_to_tsv(&spans);

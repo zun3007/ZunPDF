@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+use tauri::Wry;
+use tauri::menu::CheckMenuItem;
 use zunpdf_core::{DocumentId, OcgLayer, SafetyPolicy, ZunResult};
 use zunpdf_render_pdfium::PdfiumActor;
 
@@ -13,6 +15,8 @@ pub struct OpenDocMeta {
     pub password: Option<String>,
     pub ocg_overrides: HashMap<(u32, u16), bool>,
     pub layers: Vec<OcgLayer>,
+    pub ocg_lock: Arc<Mutex<()>>,
+    pub ocg_seq: u64,
 }
 
 pub struct AppState {
@@ -21,6 +25,7 @@ pub struct AppState {
     pub keep_warm_in_tray: AtomicBool,
     pub explicit_quit: AtomicBool,
     pub initial_files: Mutex<Vec<PathBuf>>,
+    pub tray_warm_item: Mutex<Option<CheckMenuItem<Wry>>>,
 }
 
 impl AppState {
@@ -32,6 +37,7 @@ impl AppState {
             keep_warm_in_tray: AtomicBool::new(true),
             explicit_quit: AtomicBool::new(false),
             initial_files: Mutex::new(initial_files),
+            tray_warm_item: Mutex::new(None),
         })
     }
 }

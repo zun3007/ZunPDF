@@ -1,6 +1,9 @@
 <script lang="ts">
   import {
+    ArrowLeftRight,
+    BookOpen,
     Columns2,
+    Maximize2,
     PanelLeft,
     Printer,
     RotateCw,
@@ -11,6 +14,7 @@
     ZoomOut,
   } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
+  import { rovingTabs } from '../lib/a11y';
   import { studio } from '../lib/store.svelte';
   import type { DocumentToolTab, OfficeLens } from '../lib/types';
   import AppearanceMenu from './AppearanceMenu.svelte';
@@ -25,6 +29,7 @@
   let showAppearancePopover = $state(false);
   let showToolsPopover = $state(false);
   let toolsWrapEl = $state<HTMLDivElement | null>(null);
+  let toolsTriggerEl = $state<HTMLButtonElement | null>(null);
 
   $effect(() => {
     if (!showToolsPopover) return;
@@ -35,7 +40,9 @@
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         showToolsPopover = false;
+        queueMicrotask(() => toolsTriggerEl?.focus({ preventScroll: true }));
       }
     };
     window.addEventListener('pointerdown', onPointerDown);
@@ -68,7 +75,7 @@
         <PanelLeft size={16} />
       </button>
 
-      <div class="lens-group" role="tablist" aria-label={i18n.msg.appName}>
+      <div class="lens-group" role="tablist" aria-label={i18n.msg.appName} use:rovingTabs>
         {#each lenses as lens}
           <button
             type="button"
@@ -76,6 +83,7 @@
             class="lens-tab"
             class:selected={studio.activeLens === lens.id}
             aria-selected={studio.activeLens === lens.id}
+            tabindex={studio.activeLens === lens.id ? 0 : -1}
             onclick={() => studio.setLens(lens.id)}
           >
             {i18n.msg[lens.labelKey]}
@@ -133,6 +141,42 @@
         </button>
       </div>
 
+      <div class="view-mode-cluster" role="group" aria-label={i18n.msg.viewFitWidth}>
+        <button
+          type="button"
+          class="icon-btn"
+          class:pressed={studio.activeDoc.viewMode === 'fit-width'}
+          onclick={() => studio.setViewMode('fit-width')}
+          title={i18n.msg.viewFitWidth}
+          aria-label={i18n.msg.viewFitWidth}
+          aria-pressed={studio.activeDoc.viewMode === 'fit-width'}
+        >
+          <ArrowLeftRight size={14} />
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          class:pressed={studio.activeDoc.viewMode === 'fit-page'}
+          onclick={() => studio.setViewMode('fit-page')}
+          title={i18n.msg.viewFitPage}
+          aria-label={i18n.msg.viewFitPage}
+          aria-pressed={studio.activeDoc.viewMode === 'fit-page'}
+        >
+          <Maximize2 size={14} />
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          class:pressed={studio.activeDoc.viewMode === 'two-page'}
+          onclick={() => studio.setViewMode('two-page')}
+          title={i18n.msg.viewTwoPage}
+          aria-label={i18n.msg.viewTwoPage}
+          aria-pressed={studio.activeDoc.viewMode === 'two-page'}
+        >
+          <BookOpen size={14} />
+        </button>
+      </div>
+
       <button
         type="button"
         class="icon-btn"
@@ -157,6 +201,7 @@
 
       <div class="tools-wrap" bind:this={toolsWrapEl}>
         <button
+          bind:this={toolsTriggerEl}
           type="button"
           class="icon-btn"
           class:pressed={showToolsPopover}
@@ -169,33 +214,33 @@
         </button>
 
         {#if showToolsPopover}
-          <div class="tools-popover" role="menu" aria-label={i18n.msg.toolsMenu}>
-            <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.compressModalOpen = true; }}>
+          <div class="tools-popover">
+            <button type="button" onclick={() => { showToolsPopover = false; studio.compressModalOpen = true; }}>
               {i18n.msg.toolCompress}
             </button>
-            <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.openCompareWorkspace(); }}>
+            <button type="button" onclick={() => { showToolsPopover = false; studio.openCompareWorkspace(); }}>
               {i18n.msg.toolCompare}
             </button>
-            <button type="button" role="menuitem" onclick={() => openToolsTab('watermark')}>
+            <button type="button" onclick={() => openToolsTab('watermark')}>
               {i18n.msg.toolWatermark}
             </button>
-            <button type="button" role="menuitem" onclick={() => openToolsTab('numbers')}>
+            <button type="button" onclick={() => openToolsTab('numbers')}>
               {i18n.msg.toolPageNumbers}
             </button>
-            <button type="button" role="menuitem" onclick={() => openToolsTab('security')}>
+            <button type="button" onclick={() => openToolsTab('security')}>
               {i18n.msg.toolSecurity}
             </button>
-            <button type="button" role="menuitem" onclick={() => openToolsTab('images')}>
+            <button type="button" onclick={() => openToolsTab('images')}>
               {i18n.msg.toolImagesToPdf}
             </button>
-            <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.ocrModalOpen = true; }}>
+            <button type="button" onclick={() => { showToolsPopover = false; studio.ocrModalOpen = true; }}>
               {i18n.msg.ocrTitle}
             </button>
-            <button type="button" role="menuitem" onclick={() => openToolsTab('export')}>
+            <button type="button" onclick={() => openToolsTab('export')}>
               {i18n.msg.toolExportOffice}
             </button>
             {#if studio.aiEnabled}
-              <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.toggleAiDrawer(); }}>
+              <button type="button" onclick={() => { showToolsPopover = false; studio.toggleAiDrawer(); }}>
                 {i18n.msg.aiTitle}
               </button>
             {/if}
@@ -229,8 +274,8 @@
 
 <style>
   .toolbar {
-    height: 44px;
-    min-height: 44px;
+    height: 48px;
+    min-height: 48px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -277,9 +322,13 @@
     gap: 8px;
   }
 
-  @media (max-width: 880px) {
+  @media (max-width: 1120px) {
+    .toolbar-center { max-width: 190px; }
     .primary-cta span { display: none; }
-    .lens-tab { padding: 0 8px; font-size: 12px; }
+    .lens-tab { padding: 0 9px; font-size: 12px; }
+  }
+  @media (max-width: 880px) {
+    .view-mode-cluster { display: none; }
   }
   @media (max-width: 760px) {
     .toolbar { padding: 0 8px; gap: 8px; }
@@ -292,7 +341,7 @@
   .lens-tab {
     height: 28px;
     padding: 0 12px;
-    border: none;
+    border: 1px solid transparent;
     border-radius: 6px;
     background: transparent;
     color: var(--ink-muted);
@@ -306,6 +355,7 @@
   .lens-tab.selected {
     background-color: var(--tab-active-bg, var(--bg-paper));
     color: var(--ink);
+    border-color: var(--border-strong);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
   }
 
@@ -326,111 +376,37 @@
     white-space: nowrap;
     text-overflow: ellipsis;
   }
-
-  .palette-trigger:hover {
-    border-color: var(--border-strong);
-    color: var(--ink);
-  }
-
+  .palette-trigger:hover { border-color: var(--border-strong); color: var(--ink); }
   .icon-btn {
-    width: 32px;
-    height: 32px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border: 1px solid transparent;
-    border-radius: 8px;
-    background: transparent;
-    color: var(--ink-muted);
-    cursor: pointer;
+    width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center;
+    border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--ink-muted); cursor: pointer;
   }
-
-  .icon-btn:hover {
-    background-color: var(--bg-desk);
-    color: var(--ink);
+  .icon-btn:hover { background-color: var(--bg-desk); color: var(--ink); }
+  .icon-btn.pressed { background-color: var(--accent-soft); color: var(--accent); }
+  .zoom-cluster, .view-mode-cluster {
+    display: inline-flex; align-items: center; gap: 8px;
+    border: 1px solid var(--border); border-radius: 8px; background-color: var(--bg-desk); padding: 2px;
   }
-
-  .icon-btn.pressed {
-    background-color: var(--accent-soft);
-    color: var(--accent);
-  }
-
-  .zoom-cluster {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background-color: var(--bg-desk);
-    padding: 2px;
-  }
-
   .zoom-readout {
-    min-width: 48px;
-    height: 28px;
-    border: none;
-    background: transparent;
-    color: var(--ink);
-    font-size: 12px;
-    font-weight: 500;
-    cursor: pointer;
+    min-width: 48px; height: 28px; border: none; background: transparent;
+    color: var(--ink); font-size: 12px; font-weight: 500; cursor: pointer;
   }
-
   .primary-cta {
-    height: 32px;
-    padding: 0 12px;
-    border: none;
-    border-radius: 8px;
-    background-color: var(--accent);
-    color: var(--accent-ink);
-    font-size: 12.5px;
-    font-weight: 600;
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    cursor: pointer;
-    white-space: nowrap;
+    height: 32px; padding: 0 12px; border: none; border-radius: 8px;
+    background-color: var(--accent); color: var(--accent-ink); font-size: 12.5px; font-weight: 600;
+    display: inline-flex; align-items: center; gap: 8px; cursor: pointer; white-space: nowrap;
     transition: background-color 140ms ease;
   }
-
-  .primary-cta:hover {
-    background-color: var(--accent-hover);
-  }
-
-  .tools-wrap {
-    position: relative;
-  }
-
+  .primary-cta:hover { background-color: var(--accent-hover); }
+  .tools-wrap { position: relative; }
   .tools-popover {
-    position: absolute;
-    top: calc(100% + 6px);
-    right: 0;
-    width: 204px;
-    padding: 6px;
-    border-radius: 10px;
-    border: 1px solid var(--border);
-    background-color: var(--bg-chrome);
-    box-shadow: var(--shadow-float);
-    z-index: 40;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
+    position: absolute; top: calc(100% + 6px); right: 0; width: 204px; padding: 6px;
+    border-radius: 10px; border: 1px solid var(--border); background-color: var(--bg-chrome);
+    box-shadow: var(--shadow-float); z-index: 40; display: flex; flex-direction: column; gap: 2px;
   }
-
   .tools-popover button {
-    height: 32px;
-    padding: 0 10px;
-    border: none;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--ink);
-    font-size: 12.5px;
-    text-align: left;
-    cursor: pointer;
+    height: 32px; padding: 0 10px; border: none; border-radius: 6px; background: transparent;
+    color: var(--ink); font-size: 12.5px; text-align: left; cursor: pointer;
   }
-
-  .tools-popover button:hover {
-    background-color: var(--accent-soft);
-    color: var(--accent);
-  }
+  .tools-popover button:hover { background-color: var(--accent-soft); color: var(--accent); }
 </style>

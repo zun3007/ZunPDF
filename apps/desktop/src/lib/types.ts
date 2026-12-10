@@ -1,4 +1,5 @@
 export type ThemeMode = 'light' | 'sepia' | 'dark';
+export type ViewMode = 'fit-width' | 'fit-page' | 'two-page';
 export type OfficeLens = 'read' | 'annotate' | 'organize' | 'sign';
 export type SideRailTab = 'thumbs' | 'toc' | 'search' | 'layers';
 export type PrintScaleMode = 'Actual' | 'FitToPage' | 'ShrinkToA4' | 'PosterA3To2A4';
@@ -66,6 +67,8 @@ export interface OpenDocumentPayload {
 export interface TextSpan {
   text: string;
   rect: PdfRect;
+  font_size_pt: number;
+  angle_deg: number;
 }
 
 export interface SearchMatch {
@@ -99,6 +102,12 @@ export interface RecentFileEntry {
   opened_at: number;
 }
 
+export interface ScrollTarget {
+  pageIndex: number;
+  rect?: PdfRect;
+  seq: number;
+}
+
 export interface DocumentTabState {
   tabId: string;
   docId: number;
@@ -113,10 +122,14 @@ export interface DocumentTabState {
   fileSizeMb: number;
   currentPage: number;
   zoom: number;
+  viewMode: ViewMode;
   viewRotation: 0 | 90 | 180 | 270;
   splitPageIndex: number | null;
   searchQuery: string;
+  searchMatchCase: boolean;
   searchResults: SearchMatch[];
+  activeSearchMatchIndex: number;
+  scrollTarget: ScrollTarget | null;
   versionBump: number;
   password: string | null;
   pendingRedactions: QueuedRedaction[];
@@ -381,4 +394,61 @@ export interface AiChatResponse {
   model_used: string;
   pii_redactions_applied: number;
   latency_ms: number;
+}
+
+export type AnnotationKind = 'Highlight' | 'Underline' | 'StickyNote' | 'FreeText';
+
+export interface AnnotationSpec {
+  page_index: number;
+  kind: AnnotationKind;
+  rect: [number, number, number, number];
+  color_rgb: [number, number, number];
+  opacity: number;
+  contents: string;
+  author: string;
+}
+
+export interface AnnotationReceipt {
+  output_path: string;
+  annotations_added: number;
+  pages_annotated: number;
+}
+
+export type FormFieldKind = 'Text' | 'Checkbox' | 'Radio' | 'Dropdown' | 'ListBox';
+
+export interface FormFieldInfo {
+  name: string;
+  kind: FormFieldKind;
+  page_index: number;
+  rect: [number, number, number, number];
+  value: string;
+  options: string[];
+  checked: boolean;
+  read_only: boolean;
+}
+
+export interface FormFieldUpdate {
+  name: string;
+  value: string;
+  checked: boolean;
+}
+
+export interface FormFillReport {
+  output_path: string;
+  fields_updated: number;
+  flattened: boolean;
+}
+
+export interface RecoveryTabSnapshot {
+  path: string;
+  title: string;
+  page_index: number;
+  zoom: number;
+  rotation: number;
+}
+
+export interface RecoveryDraft {
+  tabs: RecoveryTabSnapshot[];
+  active_path: string | null;
+  theme: string;
 }

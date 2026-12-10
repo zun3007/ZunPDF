@@ -7,7 +7,7 @@ use std::sync::Arc;
 use lopdf::encryption::crypt_filters::{Aes256CryptFilter, CryptFilter};
 use lopdf::encryption::{EncryptionState, EncryptionVersion, Permissions};
 use lopdf::{Document, LoadOptions, Object};
-use zunpdf_core::{ProtectOptions, ZunError, ZunResult};
+use zunpdf_core::{ProtectOptions, ZunError, ZunResult, atomic_replace_file, next_temp_seq};
 
 use crate::repair::preprocess_pdf_bytes;
 
@@ -92,14 +92,15 @@ fn write_doc_atomic(doc: &mut Document, output: &Path, err_label: &str) -> ZunRe
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
+    let seq = next_temp_seq();
     let name = output
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("output.pdf");
-    let tmp = output.with_file_name(format!(".{name}.{pid}.{nanos}.zunpdf.tmp"));
+    let tmp = output.with_file_name(format!(".{name}.{pid}.{nanos}.{seq}.zunpdf.tmp"));
     let mut guard = TempPathGuard::new(tmp.clone());
     std::fs::write(&tmp, &bytes)?;
-    std::fs::rename(&tmp, output)?;
+    atomic_replace_file(&tmp, output)?;
     guard.disarm();
     Ok(())
 }

@@ -5,9 +5,42 @@ use std::time::Duration;
 use reqwest::Url;
 use serde_json::{Value, json};
 use zunpdf_core::{
-    AiChatRequest, AiProviderConfig, ZunError, ZunResult, resolve_verified_socket_addr,
+    AiChatRequest, AiProviderConfig, ZunError, ZunResult, resolve_verified_socket_addrs,
     validate_safe_url_str,
 };
+
+/// Maximum HTTP response body size accepted from AI providers (16 MiB).
+pub(crate) const MAX_AI_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read a `reqwest::Response` body up to `max_bytes`, checking `Content-Length` and streaming chunks.
+pub(crate) async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> ZunResult<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > u64::try_from(max_bytes).unwrap_or(u64::MAX)
+    {
+        return Err(ZunError::InvalidArgument(format!(
+            "Phản hồi AI vượt quá giới hạn ({max_bytes} bytes)"
+        )));
+    }
+    let cap = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .map_or(0, |l| l.min(max_bytes));
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        ZunError::InvalidArgument(format!("Đọc phản hồi AI thất bại: {}", e.without_url()))
+    })? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ZunError::InvalidArgument(format!(
+                "Phản hồi AI vượt quá giới hạn ({max_bytes} bytes)"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
 
 /// Parsed endpoint specification extracted from an `OpenAPI` 3.x JSON document.
 #[derive(Debug, Clone)]
@@ -25,7 +58,7 @@ pub fn validate_endpoint_url(raw_url: &str) -> ZunResult<Url> {
 }
 
 /// Build an outbound HTTP client pinned to verified DNS IPs with redirects disabled and explicit timeouts.
-pub(crate) fn build_safe_http_client(
+pub(crate) async fn build_safe_http_client(
     raw_url: &str,
     user_agent: &str,
     timeout_secs: u64,
@@ -38,8 +71,14 @@ pub(crate) fn build_safe_http_client(
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(timeout_secs));
-    if let Some(addr) = resolve_verified_socket_addr(&host, port, is_loopback)? {
-        builder = builder.resolve(&host, addr);
+    let host_owned = host.clone();
+    let addrs = tokio::task::spawn_blocking(move || {
+        resolve_verified_socket_addrs(&host_owned, port, is_loopback)
+    })
+    .await
+    .map_err(|e| ZunError::InvalidArgument(format!("DNS verification task failed: {e}")))??;
+    if !addrs.is_empty() {
+        builder = builder.resolve_to_addrs(&host, &addrs);
     }
     let client = builder
         .build()
@@ -173,7 +212,8 @@ pub async fn execute_custom_openapi_chat(
         "stream": false
     });
 
-    let (_verified_url, client) = build_safe_http_client(&endpoint_url, "ZunPDF-AI/0.3", 90)?;
+    let (_verified_url, client) =
+        build_safe_http_client(&endpoint_url, "ZunPDF-AI/0.3", 90).await?;
     let mut builder = client.post(&endpoint_url).json(&payload);
     if !config.api_key.trim().is_empty() {
         builder = builder.bearer_auth(config.api_key.trim());
@@ -189,8 +229,9 @@ pub async fn execute_custom_openapi_chat(
             ZunError::InvalidArgument(format!("Máy chủ AI trả lỗi: {}", e.without_url()))
         })?;
 
-    let raw_text = resp.text().await.map_err(|e| {
-        ZunError::InvalidArgument(format!("Đọc phản hồi AI thất bại: {}", e.without_url()))
+    let raw_bytes = read_bounded_response_bytes(resp, MAX_AI_RESPONSE_BYTES).await?;
+    let raw_text = String::from_utf8(raw_bytes).map_err(|e| {
+        ZunError::InvalidArgument(format!("Phản hồi AI không phải UTF-8 hợp lệ: {e}"))
     })?;
 
     if raw_text.contains("\ndata:") || raw_text.starts_with("data:") {
@@ -210,4 +251,75 @@ pub async fn execute_custom_openapi_chat(
     extract_json_reply(&json_val).ok_or_else(|| {
         ZunError::InvalidArgument("Không tìm thấy văn bản phản hồi từ OpenAPI".into())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    use super::*;
+
+    fn serve_single_http_response(status_and_headers: &str, body: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let head = status_and_headers.to_string();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    #[test]
+    fn bounded_response_reader_accepts_small_and_rejects_oversized_bodies() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let client = reqwest::Client::new();
+
+            let ok_url = serve_single_http_response(
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+                b"hello".to_vec(),
+            );
+            let ok_resp = client.get(ok_url).send().await.expect("send ok");
+            let bytes = read_bounded_response_bytes(ok_resp, 16)
+                .await
+                .expect("within limit");
+            assert_eq!(bytes, b"hello");
+
+            let big_header_url = serve_single_http_response(
+                "HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n",
+                vec![b'x'; 64],
+            );
+            let big_hdr_resp = client
+                .get(big_header_url)
+                .send()
+                .await
+                .expect("send big hdr");
+            assert!(read_bounded_response_bytes(big_hdr_resp, 16).await.is_err());
+
+            let big_stream_url = serve_single_http_response(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",
+                vec![b'y'; 32],
+            );
+            let big_stream_resp = client
+                .get(big_stream_url)
+                .send()
+                .await
+                .expect("send big stream");
+            assert!(
+                read_bounded_response_bytes(big_stream_resp, 16)
+                    .await
+                    .is_err()
+            );
+        });
+    }
 }

@@ -1,9 +1,14 @@
 import { invoke } from '@tauri-apps/api/core';
 import { IS_TAURI_BRIDGE, decodeRgbaIpcPacket, type DecodedRgbaBitmap } from './ipc';
 import type {
+  AnnotationReceipt,
+  AnnotationSpec,
   CompareReport,
   CompressOptions,
   CompressReport,
+  FormFieldInfo,
+  FormFieldUpdate,
+  FormFillReport,
   PageNumberOptions,
   PageOpSpec,
   ProtectOptions,
@@ -346,4 +351,75 @@ function loadHtmlImage(src: string): Promise<HTMLImageElement> {
     img.onerror = () => reject(new Error('Failed to load stamp image'));
     img.src = src;
   });
+}
+
+export async function applyAnnotations(
+  input: string,
+  specs: AnnotationSpec[],
+  output: string,
+  password: string | null = null,
+): Promise<AnnotationReceipt> {
+  if (IS_TAURI_BRIDGE && !input.startsWith('preview://')) {
+    return invoke<AnnotationReceipt>('apply_annotations_cmd', {
+      input,
+      password,
+      specs,
+      output,
+    });
+  }
+  return {
+    output_path: output,
+    annotations_added: specs.length,
+    pages_annotated: new Set(specs.map((s) => s.page_index)).size,
+  };
+}
+
+export async function listFormFields(
+  input: string,
+  password: string | null = null,
+): Promise<FormFieldInfo[]> {
+  if (IS_TAURI_BRIDGE && !input.startsWith('preview://')) {
+    return invoke<FormFieldInfo[]>('list_form_fields_cmd', { input, password });
+  }
+  return [
+    {
+      name: 'DaiDienBenA',
+      kind: 'Text',
+      page_index: 0,
+      rect: [120, 420, 380, 442],
+      value: 'Nguyễn Văn An',
+      options: [],
+      checked: false,
+      read_only: false,
+    },
+    {
+      name: 'DaNghiemThu',
+      kind: 'Checkbox',
+      page_index: 0,
+      rect: [120, 380, 136, 396],
+      value: 'Yes',
+      options: [],
+      checked: true,
+      read_only: false,
+    },
+  ];
+}
+
+export async function fillFormFields(
+  input: string,
+  updates: FormFieldUpdate[],
+  flatten: boolean,
+  output: string,
+  password: string | null = null,
+): Promise<FormFillReport> {
+  if (IS_TAURI_BRIDGE && !input.startsWith('preview://')) {
+    return invoke<FormFillReport>('fill_form_fields_cmd', {
+      input,
+      password,
+      updates,
+      flatten,
+      output,
+    });
+  }
+  return { output_path: output, fields_updated: updates.length, flattened: flatten };
 }

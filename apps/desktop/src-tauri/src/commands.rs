@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Response;
@@ -12,10 +13,12 @@ use tauri_plugin_opener::OpenerExt;
 use zunpdf_core::{
     AttachmentInfo, DocumentId, EncryptionInfo, OcgLayer, PageMetrics, PdfRect, PrintOptions,
     PrinterInfo, RenderPriority, SearchMatch, SignatureClass, TextSpan, TocEntry,
+    atomic_replace_file, next_temp_seq,
 };
-use zunpdf_render_pdfium::list_system_printers;
+use zunpdf_render_pdfium::{PdfiumActor, list_system_printers};
 use zunpdf_struct::{inspect_structure, load_document_tolerant, patch_ocg_visibility};
 
+use crate::commands_phase3::validate_ipc_file_path;
 use crate::state::{AppState, OpenDocMeta};
 
 #[derive(Serialize)]
@@ -61,31 +64,61 @@ fn map_priority(priority: Option<u8>) -> RenderPriority {
     }
 }
 
+struct CloseDocGuard<'a> {
+    actor: &'a PdfiumActor,
+    doc_id: Option<DocumentId>,
+}
+
+impl Drop for CloseDocGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.doc_id.take() {
+            let _ = self.actor.close_doc(id);
+        }
+    }
+}
+
 #[tauri::command(async)]
 pub fn open_document(
     state: State<'_, AppState>,
     path: String,
     password: Option<String>,
 ) -> Result<OpenDocumentPayload, String> {
-    let path_buf = PathBuf::from(&path);
-    let opened = state
+    let path_buf = validate_ipc_file_path(&path, &["pdf"])?;
+    let full = state
         .actor
-        .open_path(path_buf.clone(), password.clone())
+        .open_with_summary(path_buf.clone(), password.clone())
         .map_err(|e| e.to_string())?;
-    let metrics = state
-        .actor
-        .all_page_metrics(opened.doc_id)
-        .map_err(|e| e.to_string())?;
-    let toc = state
-        .actor
-        .extract_toc(opened.doc_id)
-        .map_err(|e| e.to_string())?;
+    let mut guard = CloseDocGuard {
+        actor: &state.actor,
+        doc_id: Some(full.summary.doc_id),
+    };
 
     let struct_info = match password.as_deref() {
         Some(p) => inspect_structure(&path_buf, &[p]),
         None => inspect_structure(&path_buf, &[]),
     }
-    .map_err(|e| e.to_string())?;
+    .ok();
+
+    let (layers, encryption, signatures, attachments) = match struct_info {
+        Some(info) => (
+            info.ocg_layers,
+            info.encryption,
+            info.signatures,
+            info.attachments,
+        ),
+        None => (
+            Vec::new(),
+            EncryptionInfo {
+                is_encrypted: password.as_ref().is_some_and(|s| !s.is_empty()),
+                version: None,
+                revision: None,
+                has_eff_filter: false,
+                unlocked_with_empty_password: false,
+            },
+            Vec::new(),
+            Vec::new(),
+        ),
+    };
 
     let file_size_mb =
         std::fs::metadata(&path_buf).map_or(0.0, |m| m.len() as f64 / (1024.0 * 1024.0));
@@ -98,25 +131,28 @@ pub fn open_document(
         path: path_buf,
         password,
         ocg_overrides: HashMap::new(),
-        layers: struct_info.ocg_layers.clone(),
+        layers: layers.clone(),
+        ocg_lock: Arc::new(Mutex::new(())),
+        ocg_seq: 0,
     };
     state
         .docs
         .lock()
         .map_err(|e| format!("Doc state poisoned: {e}"))?
-        .insert(opened.doc_id, meta);
+        .insert(full.summary.doc_id, meta);
+    guard.doc_id = None;
 
     Ok(OpenDocumentPayload {
-        doc_id: opened.doc_id.0,
+        doc_id: full.summary.doc_id.0,
         title,
         path,
-        page_count: opened.page_count,
-        metrics,
-        toc,
-        layers: struct_info.ocg_layers,
-        encryption: struct_info.encryption,
-        signatures: struct_info.signatures,
-        attachments: struct_info.attachments,
+        page_count: full.summary.page_count,
+        metrics: full.metrics,
+        toc: full.toc,
+        layers,
+        encryption,
+        signatures,
+        attachments,
         file_size_mb,
     })
 }
@@ -139,17 +175,30 @@ pub fn render_page_rgba(
     dpi: f32,
     priority: Option<u8>,
 ) -> Result<Response, String> {
-    let frame = state
+    let packet = state
         .actor
-        .render_page(
+        .render_page_ipc_packet(
             DocumentId(doc_id),
             page_index,
-            dpi.clamp(36.0, 300.0),
+            dpi.clamp(36.0, 360.0),
             map_priority(priority),
             None,
         )
         .map_err(|e| e.to_string())?;
-    Ok(Response::new(frame.encode_ipc_packet()))
+    Ok(Response::new(Arc::unwrap_or_clone(packet)))
+}
+
+#[tauri::command(async)]
+pub fn cancel_stale_renders_cmd(
+    state: State<'_, AppState>,
+    doc_id: u64,
+    min_page: u32,
+    max_page: u32,
+) -> Result<(), String> {
+    state
+        .actor
+        .cancel_stale_renders(DocumentId(doc_id), min_page, max_page)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -199,6 +248,20 @@ pub fn toggle_ocg_layer(
     visible: bool,
 ) -> Result<Vec<OcgLayer>, String> {
     let id = DocumentId(doc_id);
+    let ocg_lock = {
+        let guard = state
+            .docs
+            .lock()
+            .map_err(|e| format!("Doc state poisoned: {e}"))?;
+        let meta = guard
+            .get(&id)
+            .ok_or_else(|| format!("Unknown DocumentId({doc_id})"))?;
+        Arc::clone(&meta.ocg_lock)
+    };
+    let _serial_guard = ocg_lock
+        .lock()
+        .map_err(|e| format!("OCG lock poisoned: {e}"))?;
+
     let (path, password, overrides, updated_layers) = {
         let mut guard = state
             .docs
@@ -207,6 +270,7 @@ pub fn toggle_ocg_layer(
         let meta = guard
             .get_mut(&id)
             .ok_or_else(|| format!("Unknown DocumentId({doc_id})"))?;
+        meta.ocg_seq = meta.ocg_seq.saturating_add(1);
         meta.ocg_overrides.insert((obj_num, obj_gen), visible);
         for layer in &mut meta.layers {
             if layer.object_id == (obj_num, obj_gen) {
@@ -241,10 +305,14 @@ pub fn merge_documents(
     inputs: Vec<String>,
     output: String,
 ) -> Result<(), String> {
-    let paths: Vec<PathBuf> = inputs.into_iter().map(PathBuf::from).collect();
+    let paths: Vec<PathBuf> = inputs
+        .iter()
+        .map(|p| validate_ipc_file_path(p, &["pdf"]))
+        .collect::<Result<Vec<_>, _>>()?;
+    let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
     state
         .actor
-        .merge_files(paths, PathBuf::from(output))
+        .merge_files(paths, out_pb)
         .map_err(|e| e.to_string())
 }
 
@@ -256,14 +324,11 @@ pub fn split_document(
     page_ranges: String,
     output: String,
 ) -> Result<u32, String> {
+    let in_pb = validate_ipc_file_path(&input, &["pdf"])?;
+    let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
     state
         .actor
-        .split_file(
-            PathBuf::from(input),
-            password,
-            page_ranges,
-            PathBuf::from(output),
-        )
+        .split_file(in_pb, password, page_ranges, out_pb)
         .map_err(|e| e.to_string())
 }
 
@@ -280,11 +345,11 @@ pub fn print_document(
 ) -> Result<u32, String> {
     state
         .actor
-        .print_document(DocumentId(doc_id), options, 150.0, false)
+        .print_document(DocumentId(doc_id), options, 300.0, false)
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn open_default_apps_settings(app: AppHandle) -> Result<(), String> {
     let _ = crate::win_default_app::register_current_exe();
     app.opener()
@@ -320,6 +385,11 @@ pub fn get_tray_preference(state: State<'_, AppState>) -> bool {
 #[tauri::command]
 pub fn set_tray_preference(state: State<'_, AppState>, enabled: bool) {
     state.keep_warm_in_tray.store(enabled, Ordering::Relaxed);
+    if let Ok(guard) = state.tray_warm_item.lock()
+        && let Some(item) = guard.as_ref()
+    {
+        let _ = item.set_checked(enabled);
+    }
 }
 
 #[tauri::command(async)]
@@ -327,8 +397,20 @@ pub fn save_recovery_draft(app: AppHandle, draft: RecoveryDraft) -> Result<(), S
     let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let target = dir.join("session-recovery.json");
+    let seq = next_temp_seq();
+    let tmp = dir.join(format!(
+        ".session-recovery.{}.{seq}.tmp",
+        std::process::id()
+    ));
     let json = serde_json::to_string(&draft).or_else(|e| lock_err("Serialize draft", e))?;
-    std::fs::write(target, json).map_err(|e| e.to_string())
+    std::fs::write(&tmp, json).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    atomic_replace_file(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
 }
 
 #[tauri::command(async)]
@@ -338,7 +420,13 @@ pub fn load_recovery_draft(app: AppHandle) -> Result<Option<RecoveryDraft>, Stri
     if !target.is_file() {
         return Ok(None);
     }
-    let raw = std::fs::read_to_string(target).map_err(|e| e.to_string())?;
-    let parsed: RecoveryDraft = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    Ok(Some(parsed))
+    let Ok(raw) = std::fs::read_to_string(&target) else {
+        return Ok(None);
+    };
+    if let Ok(parsed) = serde_json::from_str::<RecoveryDraft>(&raw) {
+        Ok(Some(parsed))
+    } else {
+        let _ = std::fs::remove_file(&target);
+        Ok(None)
+    }
 }

@@ -11,11 +11,12 @@ mod imp {
     use windows::Win32::Security::Cryptography::{
         BCRYPT_PKCS1_PADDING_INFO, BCRYPT_SHA256_ALGORITHM, BCRYPT_SHA384_ALGORITHM,
         BCRYPT_SHA512_ALGORITHM, CALG_SHA_256, CALG_SHA_384, CALG_SHA_512, CERT_CONTEXT,
-        CERT_KEY_SPEC, CERT_NCRYPT_KEY_SPEC, CRYPT_ACQUIRE_PREFER_NCRYPT_KEY_FLAG,
-        CRYPT_ACQUIRE_SILENT_FLAG, CertCloseStore, CertEnumCertificatesInStore,
-        CertFreeCertificateContext, CertOpenSystemStoreW, CryptAcquireCertificatePrivateKey,
-        CryptCreateHash, CryptDestroyHash, CryptReleaseContext, CryptSetHashParam, CryptSignHashW,
-        HCERTSTORE, HCRYPTPROV_OR_NCRYPT_KEY_HANDLE, HP_HASHVAL, NCRYPT_FLAGS, NCRYPT_HANDLE,
+        CERT_KEY_PROV_INFO_PROP_ID, CERT_KEY_SPEC, CERT_NCRYPT_KEY_HANDLE_PROP_ID,
+        CERT_NCRYPT_KEY_SPEC, CRYPT_ACQUIRE_PREFER_NCRYPT_KEY_FLAG, CertCloseStore,
+        CertEnumCertificatesInStore, CertFreeCertificateContext, CertGetCertificateContextProperty,
+        CertOpenSystemStoreW, CryptAcquireCertificatePrivateKey, CryptCreateHash, CryptDestroyHash,
+        CryptReleaseContext, CryptSetHashParam, CryptSignHashW, HCERTSTORE,
+        HCRYPTPROV_OR_NCRYPT_KEY_HANDLE, HP_HASHVAL, NCRYPT_FLAGS, NCRYPT_HANDLE,
         NCRYPT_KEY_HANDLE, NCRYPT_PAD_PKCS1_FLAG, NCryptFreeObject, NCryptSignHash,
     };
     use windows::core::{BOOL, PCWSTR, w};
@@ -102,6 +103,36 @@ mod imp {
         Some(bytes.to_vec())
     }
 
+    fn cert_has_private_key_metadata(ctx: *const CERT_CONTEXT) -> bool {
+        let mut prov_len: u32 = 0;
+        // SAFETY: Query key-provider metadata size without triggering PIN prompt on USB Tokens.
+        let has_prov_info = unsafe {
+            CertGetCertificateContextProperty(
+                ctx,
+                CERT_KEY_PROV_INFO_PROP_ID,
+                None,
+                &raw mut prov_len,
+            )
+        }
+        .is_ok()
+            && prov_len > 0;
+        if has_prov_info {
+            return true;
+        }
+        let mut key_len: u32 = 0;
+        // SAFETY: Query ephemeral/KSP key-handle property size when provider info isn't present.
+        unsafe {
+            CertGetCertificateContextProperty(
+                ctx,
+                CERT_NCRYPT_KEY_HANDLE_PROP_ID,
+                None,
+                &raw mut key_len,
+            )
+        }
+        .is_ok()
+            && key_len > 0
+    }
+
     /// List signing certificates in the current user's Windows `"MY"` store that have a private key.
     pub fn list_windows_store_certs() -> ZunResult<Vec<AvailableCertificate>> {
         // SAFETY: Opening `"MY"` current user store read-only is standard Win32 API usage.
@@ -120,31 +151,8 @@ mod imp {
             }
             prev = Some(ctx);
 
-            let mut handle = HCRYPTPROV_OR_NCRYPT_KEY_HANDLE::default();
-            let mut key_spec = CERT_KEY_SPEC::default();
-            let mut caller_free = BOOL::default();
-            // SAFETY: Probing whether certificate has an associated private key silently.
-            let has_key = unsafe {
-                CryptAcquireCertificatePrivateKey(
-                    ctx,
-                    CRYPT_ACQUIRE_PREFER_NCRYPT_KEY_FLAG | CRYPT_ACQUIRE_SILENT_FLAG,
-                    None,
-                    &raw mut handle,
-                    Some(&raw mut key_spec),
-                    Some(&raw mut caller_free),
-                )
-            }
-            .is_ok();
-
-            if !has_key {
+            if !cert_has_private_key_metadata(ctx) {
                 continue;
-            }
-            if caller_free.as_bool() {
-                if key_spec == CERT_NCRYPT_KEY_SPEC {
-                    let _ = NCryptGuard(NCRYPT_KEY_HANDLE(handle.0), true);
-                } else {
-                    let _ = CspGuard(handle.0, true);
-                }
             }
 
             if let Some(der) = cert_der_slice(ctx) {
@@ -328,11 +336,17 @@ mod imp {
         digest_alg: DigestAlgorithm,
         hash: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
-        let alg_id = match digest_alg {
-            DigestAlgorithm::Sha384 => CALG_SHA_384,
-            DigestAlgorithm::Sha512 => CALG_SHA_512,
-            _ => CALG_SHA_256,
+        let (alg_id, expected_len) = match digest_alg {
+            DigestAlgorithm::Sha384 => (CALG_SHA_384, 48),
+            DigestAlgorithm::Sha512 => (CALG_SHA_512, 64),
+            _ => (CALG_SHA_256, 32),
         };
+        if hash.len() != expected_len {
+            return Err(CryptoError::SigningFailed(format!(
+                "Độ dài digest không khớp ({} != {expected_len})",
+                hash.len()
+            )));
+        }
         let mut csp_hash: usize = 0;
         // SAFETY: Legacy CryptoAPI hash creation on acquired CSP provider.
         unsafe { CryptCreateHash(hprov, alg_id, 0, 0, &raw mut csp_hash) }

@@ -136,8 +136,16 @@ impl PageTransform {
             media_box,
             crop_box,
             rotation,
-            user_unit: if user_unit > 0.0 { user_unit } else { 1.0 },
-            dpi: if dpi > 0.0 { dpi } else { 72.0 },
+            user_unit: if user_unit.is_finite() && user_unit > 0.0 {
+                user_unit
+            } else {
+                1.0
+            },
+            dpi: if dpi.is_finite() && dpi > 0.0 {
+                dpi
+            } else {
+                72.0
+            },
         }
     }
 
@@ -272,5 +280,20 @@ mod tests {
         let t90 = PageTransform::new(media, media, PageRotation::Deg90, 1.0, 72.0);
         assert_eq!(t0.viewport_size_px(), (100, 200));
         assert_eq!(t90.viewport_size_px(), (200, 100));
+    }
+
+    #[test]
+    fn non_finite_or_non_positive_user_unit_and_dpi_fall_back() {
+        let media = PdfRect::new(0.0, 0.0, 100.0, 200.0);
+        for (bad_unit, bad_dpi) in [
+            (f32::NAN, f32::NAN),
+            (f32::INFINITY, f32::NEG_INFINITY),
+            (0.0, -72.0),
+            (-1.5, 0.0),
+        ] {
+            let tx = PageTransform::new(media, media, PageRotation::Deg0, bad_unit, bad_dpi);
+            assert!((tx.user_unit - 1.0).abs() < f32::EPSILON);
+            assert!((tx.dpi - 72.0).abs() < f32::EPSILON);
+        }
     }
 }

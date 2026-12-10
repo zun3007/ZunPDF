@@ -12,7 +12,7 @@ use x509_cert::der::Decode as _;
 use zunpdf_core::{
     SignatureClass, SignatureVerificationReport, VerifiedSignatureEntry, ZunError, ZunResult,
 };
-use zunpdf_struct::inspect_structure;
+use zunpdf_struct::inspect_structure_bytes;
 
 /// Detect signature and digest algorithm from a DER-encoded X.509 certificate.
 pub(crate) fn detect_alg_from_cert(cert_der: &[u8]) -> (DigestAlgorithm, SignatureAlgorithm) {
@@ -34,10 +34,11 @@ pub(crate) fn detect_alg_from_cert(cert_der: &[u8]) -> (DigestAlgorithm, Signatu
             .as_ref()
             .and_then(|p| p.decode_as::<x509_cert::der::oid::ObjectIdentifier>().ok())
             .map(|o| o.to_string());
-        if curve_oid.as_deref() == Some("1.3.132.0.34") {
-            return (DigestAlgorithm::Sha384, SignatureAlgorithm::EcdsaP384);
-        }
-        return (DigestAlgorithm::Sha256, SignatureAlgorithm::EcdsaP256);
+        return match curve_oid.as_deref() {
+            Some("1.3.132.0.34") => (DigestAlgorithm::Sha384, SignatureAlgorithm::EcdsaP384),
+            Some("1.3.132.0.35") => (DigestAlgorithm::Sha512, SignatureAlgorithm::EcdsaP384),
+            _ => (DigestAlgorithm::Sha256, SignatureAlgorithm::EcdsaP256),
+        };
     }
     (DigestAlgorithm::Sha256, SignatureAlgorithm::RsaPkcs1v15)
 }
@@ -107,6 +108,7 @@ fn friendly_alg_name(oid: Option<&str>, sig_type: &SignatureType) -> (String, bo
         Some("1.2.840.113549.1.1.5") => "RSA SHA-1",
         Some("1.2.840.10045.4.3.2") => "ECDSA P-256",
         Some("1.2.840.10045.4.3.3") => "ECDSA P-384",
+        Some("1.2.840.10045.4.3.4") => "ECDSA P-521",
         Some("1.3.101.112") => "Ed25519",
         Some(other) => other,
         None => "PKCS#7 / CMS",
@@ -161,9 +163,13 @@ fn build_verified_entry(
 }
 
 /// Verify all digital signatures and separate informational `/UR3` usage-rights entries cleanly.
+///
+/// Validates CMS and signature cryptographic integrity in offline mode
+/// (`TrustStoreSet::new()` without an external root trust store or online revocation lookup).
 pub fn verify_pdf_signatures(path: &Path) -> ZunResult<SignatureVerificationReport> {
     let pdf_bytes = std::fs::read(path)?;
-    let structural = inspect_structure(path, &[]).ok();
+    let label = path.display().to_string();
+    let structural = inspect_structure_bytes(&pdf_bytes, &label, &[]).ok();
     let has_ur3 = structural.as_ref().is_some_and(|s| {
         s.signatures
             .iter()
@@ -234,4 +240,68 @@ pub fn verify_pdf_signatures(path: &Path) -> ZunResult<SignatureVerificationRepo
         has_tampered,
         entries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_ecdsa_p521_friendly_name_and_digest_info() {
+        let (label, is_sha1) =
+            friendly_alg_name(Some("1.2.840.10045.4.3.4"), &SignatureType::Pades);
+        assert_eq!(label, "ECDSA P-521");
+        assert!(!is_sha1);
+    }
+
+    #[test]
+    fn detects_ecdsa_p521_curve_oid_from_der_spki() {
+        use std::str::FromStr as _;
+        use x509_cert::der::Encode as _;
+        use x509_cert::der::asn1::BitString;
+        use x509_cert::name::Name;
+        use x509_cert::serial_number::SerialNumber;
+        use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
+        use x509_cert::time::Validity;
+        use x509_cert::{Certificate, TbsCertificate, Version};
+
+        let ec_oid = x509_cert::der::oid::ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+        let p521_oid = x509_cert::der::oid::ObjectIdentifier::new_unwrap("1.3.132.0.35");
+        let params = x509_cert::der::Any::encode_from(&p521_oid).expect("p521 oid any");
+        let spki = SubjectPublicKeyInfoOwned {
+            algorithm: AlgorithmIdentifierOwned {
+                oid: ec_oid,
+                parameters: Some(params),
+            },
+            subject_public_key: BitString::from_bytes(&[0x04, 0x01, 0x02]).expect("bitstring"),
+        };
+        let name = Name::from_str("CN=P521 Test").expect("name");
+        let tbs = TbsCertificate {
+            version: Version::V3,
+            serial_number: SerialNumber::from(1u32),
+            signature: AlgorithmIdentifierOwned {
+                oid: x509_cert::der::oid::ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.4"),
+                parameters: None,
+            },
+            issuer: name.clone(),
+            validity: Validity::from_now(std::time::Duration::from_secs(3600)).expect("validity"),
+            subject: name,
+            subject_public_key_info: spki,
+            issuer_unique_id: None,
+            subject_unique_id: None,
+            extensions: None,
+        };
+        let cert = Certificate {
+            tbs_certificate: tbs,
+            signature_algorithm: AlgorithmIdentifierOwned {
+                oid: x509_cert::der::oid::ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.4"),
+                parameters: None,
+            },
+            signature: BitString::from_bytes(&[0x30, 0x00]).expect("sig"),
+        };
+        let der = cert.to_der().expect("cert der");
+        let (digest, sig) = detect_alg_from_cert(&der);
+        assert_eq!(digest, DigestAlgorithm::Sha512);
+        assert_eq!(sig, SignatureAlgorithm::EcdsaP384);
+    }
 }

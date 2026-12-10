@@ -120,15 +120,30 @@ fn find_default_oc_dict_mut(doc: &mut Document) -> Option<&mut Dictionary> {
         .get(b"Root")
         .ok()
         .and_then(|o| o.as_reference().ok())?;
-    let oc_ref_or_dict_id = {
+    let oc_ref_id = {
         let cat = doc.get_dictionary(cat_id).ok()?;
         match cat.get(b"OCProperties").ok()? {
             Object::Reference(id) => Some(*id),
             _ => None,
         }
     };
+    let d_ref_id = {
+        let oc_dict = match oc_ref_id {
+            Some(id) => doc.get_dictionary(id).ok()?,
+            None => doc
+                .get_dictionary(cat_id)
+                .ok()?
+                .get(b"OCProperties")
+                .ok()
+                .and_then(|o| o.as_dict().ok())?,
+        };
+        oc_dict.get(b"D").ok().and_then(|o| o.as_reference().ok())
+    };
+    if let Some(d_id) = d_ref_id {
+        return doc.get_dictionary_mut(d_id).ok();
+    }
 
-    let oc_dict = if let Some(id) = oc_ref_or_dict_id {
+    let oc_dict = if let Some(id) = oc_ref_id {
         doc.get_dictionary_mut(id).ok()?
     } else {
         let cat = doc.get_dictionary_mut(cat_id).ok()?;

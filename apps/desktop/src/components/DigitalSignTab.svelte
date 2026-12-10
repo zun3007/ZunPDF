@@ -1,6 +1,7 @@
 <script lang="ts">
   import { AlertTriangle, CheckCircle2, FileKey2, Info, RefreshCw, ShieldAlert, Usb } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
+  import { rovingTabs } from '../lib/a11y';
   import { pickSavePdfDialog } from '../lib/ipc_office';
   import {
     listSigningCerts,
@@ -133,6 +134,7 @@
     try {
       const existingSigs = verifyReport?.entries.filter((e) => !e.is_usage_rights_only).length ?? 0;
       const yOffset = (existingSigs % 5) * 70;
+      const picked = studio.pickedSignatureSpot;
       const res = await signPdfDigital(doc.path, out, {
         source,
         cert_path_or_id: certKey,
@@ -142,10 +144,12 @@
         reason,
         location: locationText,
         tsa_url: null,
-        visible_page_index: doc.currentPage,
-        visible_rect: [40, 40 + yOffset, 230, 102 + yOffset],
+        visible_page_index: picked ? picked.pageIndex : doc.currentPage,
+        visible_rect: picked ? picked.rect : [40, 40 + yOffset, 230, 102 + yOffset],
       });
       pinOrPass = '';
+      studio.pickedSignatureSpot = null;
+      studio.pickSignatureSpotActive = false;
       studio.showToast(i18n.msg.dsigSuccess.replace('{name}', res.signer_name));
       if (!out.startsWith('preview://')) {
         await studio.openOrReloadPath(out, doc.password);
@@ -218,10 +222,11 @@
 
   <div class="section-box">
     <strong class="block-title">{i18n.msg.dsigSignHeading}</strong>
-    <div class="src-tabs" role="tablist">
+    <div class="src-tabs" role="tablist" use:rovingTabs>
       <button
         type="button"
         role="tab"
+        tabindex={source !== 'Pkcs12File' ? 0 : -1}
         aria-selected={source !== 'Pkcs12File'}
         class="src-btn"
         class:selected={source !== 'Pkcs12File'}
@@ -233,6 +238,7 @@
       <button
         type="button"
         role="tab"
+        tabindex={source === 'Pkcs12File' ? 0 : -1}
         aria-selected={source === 'Pkcs12File'}
         class="src-btn"
         class:selected={source === 'Pkcs12File'}
@@ -258,7 +264,13 @@
       {#if certs.length > 0}
         <div class="cert-list">
           {#each certs as c (c.id)}
-            <button type="button" class="cert-item" class:picked={selectedCertId === c.id} onclick={() => pickCert(c)}>
+            <button
+              type="button"
+              class="cert-item"
+              class:picked={selectedCertId === c.id}
+              aria-pressed={selectedCertId === c.id}
+              onclick={() => pickCert(c)}
+            >
               <strong>{c.common_name}</strong>
               <span>{c.provider_hint.includes('CNG') ? i18n.msg.dsigProviderFallback : c.provider_hint}</span>
             </button>
@@ -275,6 +287,23 @@
 
     <input type="text" class="field-in" bind:value={reason} placeholder={i18n.msg.dsigReasonPlaceholder} aria-label={i18n.msg.dsigReasonPlaceholder} />
     <input type="text" class="field-in" bind:value={locationText} placeholder={i18n.msg.dsigLocationPlaceholder} aria-label={i18n.msg.dsigLocationPlaceholder} />
+
+    <button
+      type="button"
+      class="pick-btn"
+      aria-pressed={studio.pickSignatureSpotActive}
+      onclick={() => {
+        studio.activeStampToPlace = null;
+        studio.pickSignatureSpotActive = !studio.pickSignatureSpotActive;
+      }}
+    >
+      {studio.pickSignatureSpotActive ? i18n.msg.signPickSpotCancel : i18n.msg.signPickSpotBtn}
+    </button>
+    {#if studio.pickedSignatureSpot}
+      <p class="empty-msg">
+        {i18n.msg.signSpotSummary.replace('{page}', String(studio.pickedSignatureSpot.pageIndex + 1))}
+      </p>
+    {/if}
 
     <button type="button" class="btn-sign" disabled={signing} onclick={() => runDigitalSign()}>
       {signing ? i18n.msg.dsigSigning : i18n.msg.dsigSignApply}
@@ -300,14 +329,14 @@
   .src-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
   .src-btn { height: 28px; padding: 0 6px; white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: 5px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-chrome); color: var(--ink-muted); font-size: 11px; font-weight: 600; cursor: pointer; }
   .src-btn.selected { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
-  .mini-btn { height: 26px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); font-size: 11.5px; display: inline-flex; align-items: center; justify-content: center; gap: 5px; cursor: pointer; }
+  .mini-btn { height: 26px; padding: 0 8px; border: 1px solid var(--border-control); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); font-size: 11.5px; display: inline-flex; align-items: center; justify-content: center; gap: 5px; cursor: pointer; }
   .mini-btn.wide, .pick-btn { width: 100%; height: 30px; }
-  .pick-btn { border: 1px dashed var(--border-strong); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); font-size: 12px; cursor: pointer; }
+  .pick-btn { border: 1px dashed var(--border-control); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); font-size: 12px; cursor: pointer; }
   .cert-list { display: flex; flex-direction: column; gap: 6px; max-height: 120px; overflow-y: auto; }
-  .cert-item { padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); text-align: left; display: flex; flex-direction: column; gap: 2px; font-size: 11.5px; cursor: pointer; }
+  .cert-item { padding: 6px 8px; border: 1px solid var(--border-control); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); text-align: left; display: flex; flex-direction: column; gap: 2px; font-size: 11.5px; cursor: pointer; }
   .cert-item.picked { border-color: var(--accent); background: var(--accent-soft); }
   .cert-item span { font-size: 10.5px; color: var(--ink-muted); }
-  .field-in { width: 100%; height: 30px; padding: 0 9px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); font-size: 12px; }
+  .field-in { width: 100%; height: 30px; padding: 0 9px; border: 1px solid var(--border-control); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); font-size: 12px; }
   .btn-sign { height: 32px; border: none; border-radius: 7px; background: var(--accent); color: var(--accent-ink); font-size: 12.5px; font-weight: 600; cursor: pointer; }
   .btn-sign:disabled { opacity: 0.5; cursor: not-allowed; }
 </style>

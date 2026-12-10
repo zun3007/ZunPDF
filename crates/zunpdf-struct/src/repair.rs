@@ -106,15 +106,18 @@ fn read_encryption_info(doc: &Document, empty_pw_unlocked: bool) -> EncryptionIn
     }
 }
 
-/// Load a PDF from disk with offset pre-stripping, trailer `/Encrypt` detection, and password probing.
-pub fn load_document_tolerant(path: &Path, passwords: &[&str]) -> ZunResult<LoadedStructDoc> {
-    let raw = std::fs::read(path)?;
-    let sliced = preprocess_pdf_bytes(&raw);
+/// Load PDF bytes from memory with offset pre-stripping, trailer `/Encrypt` detection, and password probing.
+pub fn load_document_tolerant_bytes(
+    raw: &[u8],
+    label: &str,
+    passwords: &[&str],
+) -> ZunResult<LoadedStructDoc> {
+    let sliced = preprocess_pdf_bytes(raw);
     let head = &sliced[..sliced.len().min(2048)];
     let is_linearized = head.windows(10).any(|w| w == b"Linearized");
 
     let mut doc = Document::load_mem(sliced)
-        .map_err(|err| ZunError::Structural(format!("{}: {err}", path.display())))?;
+        .map_err(|err| ZunError::Structural(format!("{label}: {err}")))?;
 
     let was_encrypted = doc.trailer.has(b"Encrypt") || doc.is_encrypted() || doc.was_encrypted();
     let unlocked_empty = was_encrypted && doc.encryption_state.is_some();
@@ -146,4 +149,10 @@ pub fn load_document_tolerant(path: &Path, passwords: &[&str]) -> ZunResult<Load
         encryption: enc_info,
         is_linearized,
     })
+}
+
+/// Load a PDF from disk with offset pre-stripping, trailer `/Encrypt` detection, and password probing.
+pub fn load_document_tolerant(path: &Path, passwords: &[&str]) -> ZunResult<LoadedStructDoc> {
+    let raw = std::fs::read(path)?;
+    load_document_tolerant_bytes(&raw, &path.display().to_string(), passwords)
 }

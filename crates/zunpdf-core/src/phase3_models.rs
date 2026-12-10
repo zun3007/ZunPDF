@@ -95,7 +95,7 @@ impl Default for OcrOptions {
             auto_rotate: true,
             deskew: true,
             page_ranges: String::new(),
-            render_dpi: 240.0,
+            render_dpi: 300.0,
         }
     }
 }
@@ -224,4 +224,72 @@ pub struct OfficeExportReport {
     pub output_path: String,
     pub page_or_sheet_count: usize,
     pub output_size_mb: f64,
+}
+
+/// Supported non-destructive ISO 32000-1 PDF annotation kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnnotationKind {
+    Highlight,
+    Underline,
+    StickyNote,
+    FreeText,
+}
+
+/// Non-destructive annotation specification anchored in bottom-left PDF points.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnnotationSpec {
+    pub page_index: u32,
+    pub kind: AnnotationKind,
+    pub rect: [f32; 4],
+    pub color_rgb: [u8; 3],
+    pub opacity: f32,
+    pub contents: String,
+    pub author: String,
+}
+
+/// Summary returned after persisting non-destructive annotations into a PDF.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnotationReceipt {
+    pub output_path: String,
+    pub annotations_added: usize,
+    pub pages_annotated: usize,
+}
+
+/// Supported interactive `AcroForm` widget field types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FormFieldKind {
+    Text,
+    Checkbox,
+    Radio,
+    Dropdown,
+    ListBox,
+}
+
+/// Inspected `AcroForm` field metadata & current value for UI / CLI editing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormFieldInfo {
+    pub name: String,
+    pub kind: FormFieldKind,
+    pub page_index: u32,
+    pub rect: [f32; 4],
+    pub value: String,
+    pub options: Vec<String>,
+    pub checked: bool,
+    pub read_only: bool,
+}
+
+/// Single `AcroForm` field value assignment requested by the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormFieldUpdate {
+    pub name: String,
+    pub value: String,
+    pub checked: bool,
+}
+
+/// Result returned after saving filled `AcroForm` values (and optional flattening).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormFillReport {
+    pub output_path: String,
+    pub fields_updated: usize,
+    pub flattened: bool,
 }

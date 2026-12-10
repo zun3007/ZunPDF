@@ -9,11 +9,11 @@ use pdfium_render::prelude::*;
 use zunpdf_core::{
     CompareReport, PageDiffSummary, PageNumberOptions, PageNumberPosition, PageOpSpec,
     PageTransform, PdfRect, Point2D, PrintPageSubset, RgbaFrame, SafetyPolicy, StampPlacement,
-    WatermarkOptions, ZunError, ZunResult, parse_page_ranges,
+    WatermarkOptions, ZunError, ZunResult, atomic_replace_file, parse_page_ranges,
 };
 
 use crate::render::{
-    TempFileGuard, extract_page_text, inspect_page_metrics, maybe_reencrypt_bytes,
+    TempFileGuard, extract_page_text, inspect_page_metrics, maybe_reencrypt_source,
     open_document_path, render_page_rgba, temp_output_path,
 };
 
@@ -48,7 +48,7 @@ pub(crate) fn write_bytes_atomic(bytes: &[u8], output: &Path) -> ZunResult<()> {
     let tmp = temp_output_path(output);
     let mut guard = TempFileGuard::new(tmp.clone());
     std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, output)?;
+    atomic_replace_file(&tmp, output)?;
     guard.disarm();
     Ok(())
 }
@@ -155,7 +155,7 @@ pub fn organize_pages(
     drop(dest);
     drop(ext_docs);
     drop(base_doc);
-    let final_bytes = maybe_reencrypt_bytes(bytes, password)?;
+    let final_bytes = maybe_reencrypt_source(bytes, base_input, password)?;
     write_bytes_atomic(&final_bytes, output)?;
     Ok(count)
 }
@@ -179,8 +179,16 @@ pub fn images_to_pdf(pdfium: &Pdfium, image_paths: &[PathBuf], output: &Path) ->
         if pixel_w == 0 || pixel_h == 0 {
             continue;
         }
-        let page_w = 595.0_f32;
-        let page_h = (page_w * (pixel_h as f32 / pixel_w as f32)).clamp(144.0, 1191.0);
+        let max_page_w = 595.0_f32;
+        let raw_h = max_page_w * (pixel_h as f32 / pixel_w as f32);
+        let (page_w, page_h) = if raw_h > 1191.0 {
+            let scale = 1191.0 / raw_h;
+            ((max_page_w * scale).max(144.0), 1191.0)
+        } else if raw_h < 144.0 {
+            (max_page_w, 144.0)
+        } else {
+            (max_page_w, raw_h)
+        };
         let mut page = dest
             .pages_mut()
             .create_page_at_end(PdfPagePaperSize::Custom(
@@ -256,13 +264,13 @@ pub fn apply_stamp_image(
     let loaded = image::load_from_memory(stamp_bytes)
         .map_err(|err| ZunError::InvalidArgument(format!("Stamp image decode failed: {err}")))?;
     let mut rgba = loaded.to_rgba8();
-    if placement.remove_white_bg || (placement.opacity - 1.0).abs() > 0.01 {
-        let thr = if placement.remove_white_bg {
-            placement.white_threshold
-        } else {
-            254
-        };
-        rgba = remove_white_background(&rgba, thr, placement.opacity);
+    if placement.remove_white_bg {
+        rgba = remove_white_background(&rgba, placement.white_threshold, placement.opacity);
+    } else if (placement.opacity - 1.0).abs() > 0.01 {
+        let alpha_scale = placement.opacity.clamp(0.05, 1.0);
+        for px in rgba.pixels_mut() {
+            px.0[3] = (f32::from(px.0[3]) * alpha_scale).round().clamp(0.0, 255.0) as u8;
+        }
     }
     let clean_dyn = DynamicImage::ImageRgba8(rgba);
 
@@ -306,7 +314,7 @@ pub fn apply_stamp_image(
         .save_to_bytes()
         .map_err(|err| ZunError::PdfOpen(format!("save_to_bytes failed: {err}")))?;
     drop(doc);
-    let final_bytes = maybe_reencrypt_bytes(bytes, password)?;
+    let final_bytes = maybe_reencrypt_source(bytes, input, password)?;
     write_bytes_atomic(&final_bytes, output)
 }
 
@@ -321,6 +329,20 @@ pub(crate) fn load_vietnamese_or_default_font(doc: &mut PdfDocument<'_>) -> PdfF
                     return token;
                 }
             }
+        }
+    }
+    for unix_path in [
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    ] {
+        let candidate = Path::new(unix_path);
+        if candidate.is_file()
+            && let Ok(token) = doc.fonts_mut().load_true_type_from_file(candidate, true)
+        {
+            return token;
         }
     }
     doc.fonts_mut().helvetica_bold()
@@ -389,7 +411,7 @@ pub fn apply_watermark(
         .save_to_bytes()
         .map_err(|err| ZunError::PdfOpen(format!("save_to_bytes failed: {err}")))?;
     drop(doc);
-    let final_bytes = maybe_reencrypt_bytes(bytes, password)?;
+    let final_bytes = maybe_reencrypt_source(bytes, input, password)?;
     write_bytes_atomic(&final_bytes, output)?;
     Ok(applied)
 }
@@ -467,7 +489,7 @@ pub fn apply_page_numbers(
         .save_to_bytes()
         .map_err(|err| ZunError::PdfOpen(format!("save_to_bytes failed: {err}")))?;
     drop(doc);
-    let final_bytes = maybe_reencrypt_bytes(bytes, password)?;
+    let final_bytes = maybe_reencrypt_source(bytes, input, password)?;
     write_bytes_atomic(&final_bytes, output)?;
     Ok(applied)
 }

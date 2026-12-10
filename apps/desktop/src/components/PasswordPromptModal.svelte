@@ -1,6 +1,7 @@
 <script lang="ts">
   import { KeyRound, X } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
+  import { modalDialog } from '../lib/a11y';
   import { studio } from '../lib/store.svelte';
 
   let dialogEl = $state<HTMLDialogElement | null>(null);
@@ -50,6 +51,7 @@
 
 <dialog
   bind:this={dialogEl}
+  use:modalDialog={{ open: Boolean(prompt), onClose: close }}
   class="pw-dialog"
   aria-label={i18n.msg.passwordDialogTitle}
   oncancel={(e) => {
@@ -113,11 +115,11 @@
   .close-btn { width: 30px; height: 30px; border: none; border-radius: 6px; background: transparent; color: var(--ink-muted); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
   .modal-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
   .pw-field { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--ink); }
-  .pw-field input { height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--bg-desk); color: var(--ink); font-size: 13px; }
+  .pw-field input { height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--border-control); background: var(--bg-desk); color: var(--ink); font-size: 13px; }
   .error-banner { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--danger-soft); color: var(--danger); font-size: 12px; }
   .modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px 16px; border-top: 1px solid var(--border); }
   .btn-outline, .btn-primary { height: 32px; padding: 0 14px; border-radius: 8px; font-size: 12.5px; font-weight: 600; cursor: pointer; }
-  .btn-outline { border: 1px solid var(--border-strong); background: transparent; color: var(--ink); }
+  .btn-outline { border: 1px solid var(--border-control); background: transparent; color: var(--ink); }
   .btn-primary { border: none; background: var(--accent); color: var(--accent-ink); }
   .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
 </style>

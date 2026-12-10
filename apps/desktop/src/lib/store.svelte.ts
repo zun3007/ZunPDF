@@ -1,23 +1,36 @@
 import { i18n } from '../i18n/index.svelte';
 import {
   closeDocument,
+  loadRecoveryDraft,
   openDocument,
   pickPdfFilesDialog,
+  saveRecoveryDraft,
   searchDocument,
   setTrayWarmPreference,
   toggleOcgLayer,
 } from './ipc';
 import type {
+  AnnotationKind,
+  AnnotationSpec,
   DocumentTabState,
   DocumentToolTab,
   OfficeLens,
+  PageOpSpec,
+  PdfRect,
   QueuedRedaction,
   RecentFileEntry,
+  RecoveryDraft,
   RedactionRegion,
   SavedStamp,
   SideRailTab,
   ThemeMode,
+  ViewMode,
 } from './types';
+
+export type AnnotateMode = 'redact' | AnnotationKind;
+export interface QueuedAnnotation extends AnnotationSpec {
+  uid: string;
+}
 
 function readStored<T extends string>(key: string, fallback: T): T {
   if (typeof window === 'undefined') return fallback;
@@ -74,6 +87,16 @@ class StudioStore {
   toastText = $state<string | null>(null);
   passwordPrompt = $state<{ path: string; error: string | null } | null>(null);
   recentFiles = $state<RecentFileEntry[]>(this.loadRecentFiles());
+  annotateMode = $state<AnnotateMode>('Highlight');
+  annotateColorRgb = $state<[number, number, number]>([250, 204, 21]);
+  pendingAnnotationsByTab = $state<Record<string, QueuedAnnotation[]>>({});
+  organizeDraftsByTab = $state<Record<string, PageOpSpec[]>>({});
+  pickSignatureSpotActive = $state<boolean>(false);
+  pickedSignatureSpot = $state<{ pageIndex: number; rect: [number, number, number, number] } | null>(
+    null,
+  );
+  focusSearchSeq = $state<number>(0);
+  private scrollSeq = 0;
   private toastTimer: number | null = null;
 
   get activeDoc(): DocumentTabState | null {
@@ -241,16 +264,21 @@ class StudioStore {
         fileSizeMb: payload.file_size_mb,
         currentPage: 0,
         zoom: 1,
+        viewMode: 'fit-width',
         viewRotation: 0,
         splitPageIndex: null,
         searchQuery: '',
+        searchMatchCase: false,
         searchResults: [],
+        activeSearchMatchIndex: 0,
+        scrollTarget: null,
         versionBump: 0,
         password: password ?? null,
         pendingRedactions: [],
       };
       this.tabs = [...this.tabs, tab];
       this.activeTabId = tabId;
+      void this.persistRecoveryDraft();
       if (tab.layers.length > 0 && this.sideRailTab === 'layers') {
         this.sideRailOpen = true;
       }
@@ -339,15 +367,85 @@ class StudioStore {
     await closeDocument(target.docId).catch(() => undefined);
     const remaining = this.tabs.filter((t) => t.tabId !== tabId);
     this.tabs = remaining;
+    if (tabId in this.pendingAnnotationsByTab) {
+      const nextAnn = { ...this.pendingAnnotationsByTab };
+      delete nextAnn[tabId];
+      this.pendingAnnotationsByTab = nextAnn;
+    }
+    if (tabId in this.organizeDraftsByTab) {
+      const nextOrg = { ...this.organizeDraftsByTab };
+      delete nextOrg[tabId];
+      this.organizeDraftsByTab = nextOrg;
+    }
     if (this.activeTabId === tabId) {
       this.activeTabId = remaining.at(-1)?.tabId ?? 'home';
     }
+    void this.persistRecoveryDraft();
+  }
+
+  get pendingAnnotations(): QueuedAnnotation[] {
+    const doc = this.activeDoc;
+    return doc ? (this.pendingAnnotationsByTab[doc.tabId] ?? []) : [];
+  }
+
+  queueAnnotation(spec: AnnotationSpec): void {
+    const doc = this.activeDoc;
+    if (!doc) return;
+    const uid = `ann-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const prev = this.pendingAnnotationsByTab[doc.tabId] ?? [];
+    this.pendingAnnotationsByTab = {
+      ...this.pendingAnnotationsByTab,
+      [doc.tabId]: [...prev, { ...spec, uid }],
+    };
+  }
+
+  removePendingAnnotation(uid: string): void {
+    const doc = this.activeDoc;
+    if (!doc) return;
+    const prev = this.pendingAnnotationsByTab[doc.tabId] ?? [];
+    this.pendingAnnotationsByTab = {
+      ...this.pendingAnnotationsByTab,
+      [doc.tabId]: prev.filter((a) => a.uid !== uid),
+    };
+  }
+
+  clearPendingAnnotations(): void {
+    const doc = this.activeDoc;
+    if (!doc) return;
+    this.pendingAnnotationsByTab = {
+      ...this.pendingAnnotationsByTab,
+      [doc.tabId]: [],
+    };
   }
 
   setCurrentPage(pageIndex: number): void {
     const doc = this.activeDoc;
     if (!doc) return;
     doc.currentPage = Math.max(0, Math.min(pageIndex, doc.pageCount - 1));
+  }
+
+  jumpToPage(pageIndex: number, rect?: PdfRect): void {
+    const doc = this.activeDoc;
+    if (!doc) return;
+    const clamped = Math.max(0, Math.min(pageIndex, doc.pageCount - 1));
+    doc.currentPage = clamped;
+    this.scrollSeq += 1;
+    doc.scrollTarget = { pageIndex: clamped, rect, seq: this.scrollSeq };
+  }
+
+  triggerSearchFocus(): void {
+    this.sideRailOpen = true;
+    this.sideRailTab = 'search';
+    this.focusSearchSeq += 1;
+  }
+
+  setViewMode(mode: ViewMode): void {
+    const doc = this.activeDoc;
+    if (!doc) return;
+    doc.viewMode = mode;
+    if (mode !== 'two-page') {
+      doc.zoom = 1;
+    }
   }
 
   setZoom(nextZoom: number): void {
@@ -387,17 +485,97 @@ class StudioStore {
     }
   }
 
-  async runSearch(query: string): Promise<void> {
+  async resetAllLayers(): Promise<void> {
+    const doc = this.activeDoc;
+    if (!doc || doc.layers.length === 0) return;
+    try {
+      for (const layer of doc.layers) {
+        if (!layer.visible) {
+          doc.layers = await toggleOcgLayer(doc.docId, layer.object_id[0], layer.object_id[1], true);
+        }
+      }
+      doc.versionBump += 1;
+    } catch (err) {
+      this.showToast(String(err));
+    }
+  }
+
+  async runSearch(query: string, matchCase?: boolean): Promise<void> {
     const doc = this.activeDoc;
     if (!doc) return;
+    const mc = matchCase ?? doc.searchMatchCase;
+    doc.searchQuery = query;
+    doc.searchMatchCase = mc;
+    if (!query.trim()) {
+      doc.searchResults = [];
+      doc.activeSearchMatchIndex = 0;
+      return;
+    }
     try {
-      doc.searchQuery = query;
-      doc.searchResults = await searchDocument(doc.docId, query, false);
+      doc.searchResults = await searchDocument(doc.docId, query, mc);
+      doc.activeSearchMatchIndex = 0;
       if (doc.searchResults.length > 0) {
-        doc.currentPage = doc.searchResults[0].page_index;
+        const first = doc.searchResults[0];
+        this.jumpToPage(first.page_index, first.rects[0]);
       }
     } catch (err) {
       this.showToast(String(err));
+    }
+  }
+
+  stepSearchMatch(delta: number): void {
+    const doc = this.activeDoc;
+    if (!doc || doc.searchResults.length === 0) return;
+    const total = doc.searchResults.length;
+    const nextIdx = ((doc.activeSearchMatchIndex + delta) % total + total) % total;
+    doc.activeSearchMatchIndex = nextIdx;
+    const hit = doc.searchResults[nextIdx];
+    this.jumpToPage(hit.page_index, hit.rects[0]);
+  }
+
+  async persistRecoveryDraft(): Promise<void> {
+    const draft: RecoveryDraft = {
+      tabs: this.tabs
+        .filter((t) => !t.path.startsWith('preview://'))
+        .map((t) => ({
+          path: t.path,
+          title: t.title,
+          page_index: t.currentPage,
+          zoom: t.zoom,
+          rotation: t.viewRotation,
+        })),
+      active_path: this.activeDoc?.path ?? null,
+      theme: this.theme,
+    };
+    await saveRecoveryDraft(draft);
+  }
+
+  async restoreRecoveryDraft(): Promise<void> {
+    const draft = await loadRecoveryDraft();
+    if (!draft || draft.tabs.length === 0) return;
+    if (draft.theme === 'light' || draft.theme === 'sepia' || draft.theme === 'dark') {
+      this.setTheme(draft.theme);
+    }
+    for (const entry of draft.tabs) {
+      await this.openPath(entry.path);
+      const tab = this.tabs.find((t) => t.path === entry.path);
+      if (tab) {
+        tab.zoom = Math.max(0.25, Math.min(4.0, entry.zoom || 1));
+        tab.viewRotation = ([0, 90, 180, 270].includes(entry.rotation) ? entry.rotation : 0) as
+          | 0
+          | 90
+          | 180
+          | 270;
+        if (entry.page_index > 0) {
+          this.jumpToPage(entry.page_index);
+        }
+      }
+    }
+    if (draft.active_path) {
+      const target = this.tabs.find((t) => t.path === draft.active_path);
+      if (target) {
+        this.activeTabId = target.tabId;
+      }
     }
   }
 

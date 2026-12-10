@@ -14,6 +14,7 @@ import type {
   PdfRect,
   PrintOptions,
   PrinterInfo,
+  RecoveryDraft,
   SearchMatch,
   TextSpan,
 } from './types';
@@ -109,6 +110,40 @@ export async function renderPageBitmap(
     return decodeRgbaIpcPacket(raw);
   }
   return previewRenderPageBitmap(docId, pageIndex, dpi);
+}
+
+export async function cancelStaleRenders(
+  docId: number,
+  minPage: number,
+  maxPage: number,
+): Promise<void> {
+  if (IS_TAURI_BRIDGE && !previewDocIds.has(docId)) {
+    await invoke('cancel_stale_renders_cmd', { docId, minPage, maxPage }).catch(() => undefined);
+  }
+}
+
+export async function saveRecoveryDraft(draft: RecoveryDraft): Promise<void> {
+  if (IS_TAURI_BRIDGE) {
+    await invoke('save_recovery_draft', { draft }).catch(() => undefined);
+    return;
+  }
+  try {
+    localStorage.setItem('zunpdf-recovery-draft', JSON.stringify(draft));
+  } catch {
+    // Ignore browser quota limits.
+  }
+}
+
+export async function loadRecoveryDraft(): Promise<RecoveryDraft | null> {
+  if (IS_TAURI_BRIDGE) {
+    return invoke<RecoveryDraft | null>('load_recovery_draft').catch(() => null);
+  }
+  try {
+    const raw = localStorage.getItem('zunpdf-recovery-draft');
+    return raw ? (JSON.parse(raw) as RecoveryDraft) : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function extractTextSpans(docId: number, pageIndex: number): Promise<TextSpan[]> {

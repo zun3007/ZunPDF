@@ -2,8 +2,11 @@
 
 pub mod actor;
 pub(crate) mod actor_ops;
+pub mod actor_state;
+pub mod annotations;
 pub mod cache;
 pub mod compress;
+pub mod forms;
 pub mod loader;
 pub mod ocr_embed;
 pub mod office_ops;
@@ -14,18 +17,23 @@ pub mod redact;
 pub mod render;
 pub mod text;
 
-pub use actor::{OpenedSummary, PdfiumActor};
+pub use actor::PdfiumActor;
+pub use actor_state::{OpenedFullSummary, OpenedSummary};
+pub use annotations::apply_annotations_native;
 pub use cache::{BoundedTileCache, DEFAULT_TILE_CACHE_BYTES, TileCacheStats};
 pub use compress::{
     classify_is_cad_or_lineart, compress_pdf_safe, compute_worst_patch_ssim, quantize_cad_indexed,
 };
+pub use forms::{fill_form_fields, list_form_fields};
 pub use loader::{bind_pdfium, resolve_pdfium_library_path};
 pub use ocr_embed::embed_invisible_text_layer;
 pub use office_ops::{
     apply_page_numbers, apply_stamp_image, apply_watermark, compare_documents, images_to_pdf,
     organize_pages, remove_white_background,
 };
-pub use print::{dispatch_print_job, list_system_printers, prepare_print_frames};
+pub use print::{
+    dispatch_print_job, list_system_printers, prepare_print_frames, print_document_streaming,
+};
 pub use redact::apply_redactions;
 pub use text::{
     extract_page_text_spans, extract_table_tsv, save_frame_png, search_page_matches,

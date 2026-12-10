@@ -11,7 +11,7 @@
   import PasswordPromptModal from './components/PasswordPromptModal.svelte';
   import PdfViewport from './components/PdfViewport.svelte';
   import PrintDialog from './components/PrintDialog.svelte';
-  import RedactionPanel from './components/RedactionPanel.svelte';
+  import AnnotatePanel from './components/AnnotatePanel.svelte';
   import SettingsAddonsModal from './components/SettingsAddonsModal.svelte';
   import SideRail from './components/SideRail.svelte';
   import SignSealDrawer from './components/SignSealDrawer.svelte';
@@ -22,6 +22,8 @@
   import { getInitialFiles, getTrayWarmPreference } from './lib/ipc';
   import { checkForAppUpdate } from './lib/ipc_phase3';
   import { studio } from './lib/store.svelte';
+
+  let isDragOver = $state(false);
 
   function isEditableTarget(target: EventTarget | null): boolean {
     if (!(target instanceof HTMLElement)) return false;
@@ -58,8 +60,22 @@
     }
     if (ctrl && event.key.toLowerCase() === 'f' && studio.activeDoc && noOverlayOpen) {
       event.preventDefault();
-      studio.sideRailOpen = true;
-      studio.sideRailTab = 'search';
+      studio.triggerSearchFocus();
+      return;
+    }
+    if (ctrl && event.key === '0' && studio.activeDoc && noOverlayOpen) {
+      event.preventDefault();
+      studio.setViewMode('fit-width');
+      return;
+    }
+    if (ctrl && (event.key === '=' || event.key === '+') && studio.activeDoc && noOverlayOpen) {
+      event.preventDefault();
+      studio.setZoom(studio.activeDoc.zoom + 0.15);
+      return;
+    }
+    if (ctrl && event.key === '-' && studio.activeDoc && noOverlayOpen) {
+      event.preventDefault();
+      studio.setZoom(studio.activeDoc.zoom - 0.15);
       return;
     }
     if (ctrl && event.key.toLowerCase() === 'w' && studio.activeDoc && noOverlayOpen) {
@@ -77,6 +93,7 @@
 
   function handleDrop(event: DragEvent): void {
     event.preventDefault();
+    isDragOver = false;
     const files = event.dataTransfer?.files;
     if (!files) return;
     for (const file of Array.from(files)) {
@@ -105,6 +122,8 @@
         window.location.search.includes('demo=1')
       ) {
         void studio.openPath('preview://contract-2026.pdf');
+      } else if (paths.length === 0) {
+        void studio.restoreRecoveryDraft();
       }
     });
 
@@ -139,7 +158,12 @@
         .then(async ({ getCurrentWebview }) => {
           unlistenFns.push(
             await getCurrentWebview().onDragDropEvent((ev) => {
-              if (ev.payload.type === 'drop') {
+              if (ev.payload.type === 'enter' || ev.payload.type === 'over') {
+                isDragOver = true;
+              } else if (ev.payload.type === 'leave') {
+                isDragOver = false;
+              } else if (ev.payload.type === 'drop') {
+                isDragOver = false;
                 for (const p of ev.payload.paths) {
                   if (p.toLowerCase().endsWith('.pdf')) {
                     void studio.openPath(p);
@@ -161,7 +185,13 @@
 
 <svelte:window
   onkeydown={handleGlobalKeydown}
-  ondragover={(e) => e.preventDefault()}
+  ondragover={(e) => {
+    e.preventDefault();
+    if (e.dataTransfer?.types?.includes('Files')) isDragOver = true;
+  }}
+  ondragleave={(e) => {
+    if (e.clientX <= 0 || e.clientY <= 0) isDragOver = false;
+  }}
   ondrop={handleDrop}
 />
 
@@ -177,7 +207,7 @@
       {#if studio.activeLens !== 'organize'}
         <SideRail />
         <PdfViewport />
-        <RedactionPanel />
+        <AnnotatePanel />
         <SignSealDrawer />
         <AiAssistantDrawer />
       {/if}
@@ -196,6 +226,12 @@
   <PasswordPromptModal />
   <CompareView />
 
+  {#if isDragOver}
+    <div class="drop-overlay" aria-live="polite">
+      <div class="drop-overlay-card">{i18n.msg.dropPdfOverlay}</div>
+    </div>
+  {/if}
+
   {#if studio.toastText}
     <div class="studio-toast" role="status" aria-live="polite">
       {studio.toastText}
@@ -205,8 +241,8 @@
 
 <style>
   .studio-shell {
-    height: 100vh;
-    width: 100vw;
+    height: 100dvh;
+    width: 100%;
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -253,5 +289,27 @@
     box-shadow: var(--shadow-float);
     z-index: 60;
     pointer-events: none;
+  }
+
+  .drop-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 70;
+    background: rgba(15, 23, 42, 0.36);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
+
+  .drop-overlay-card {
+    padding: 20px 28px;
+    border-radius: 14px;
+    border: 2px dashed var(--accent);
+    background: var(--bg-chrome);
+    color: var(--ink);
+    font-size: 15px;
+    font-weight: 600;
+    box-shadow: var(--shadow-float);
   }
 </style>

@@ -7,12 +7,13 @@ use std::path::PathBuf;
 use tauri::State;
 use tauri::ipc::Response;
 use zunpdf_core::{
-    CompareReport, CompressOptions, CompressReport, PageNumberOptions, PageOpSpec, ProtectOptions,
-    RedactionReceipt, RedactionRegion, RgbaFrame, StampPlacement, WatermarkOptions,
+    AnnotationReceipt, AnnotationSpec, CompareReport, CompressOptions, CompressReport,
+    FormFieldInfo, FormFieldUpdate, FormFillReport, PageNumberOptions, PageOpSpec, ProtectOptions,
+    RedactionReceipt, RedactionRegion, StampPlacement, WatermarkOptions, next_temp_seq,
 };
-use zunpdf_render_pdfium::remove_white_background;
 use zunpdf_struct::{decrypt_pdf_file, encrypt_pdf_aes256};
 
+use crate::commands_phase3::{validate_ipc_file_path, validate_ipc_image_path};
 use crate::state::AppState;
 
 #[tauri::command(async)]
@@ -23,14 +24,11 @@ pub fn compress_document(
     options: CompressOptions,
     output: String,
 ) -> Result<CompressReport, String> {
+    let in_pb = validate_ipc_file_path(&input, &["pdf"])?;
+    let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
     state
         .actor
-        .compress_file(
-            PathBuf::from(input),
-            password,
-            options,
-            PathBuf::from(output),
-        )
+        .compress_file(in_pb, password, options, out_pb)
         .map_err(|e| e.to_string())
 }
 
@@ -42,14 +40,11 @@ pub fn redact_document(
     regions: Vec<RedactionRegion>,
     output: String,
 ) -> Result<RedactionReceipt, String> {
+    let in_pb = validate_ipc_file_path(&input, &["pdf"])?;
+    let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
     state
         .actor
-        .redact_file(
-            PathBuf::from(input),
-            password,
-            regions,
-            PathBuf::from(output),
-        )
+        .redact_file(in_pb, password, regions, out_pb)
         .map_err(|e| e.to_string())
 }
 
@@ -61,9 +56,11 @@ pub fn organize_document(
     ops: Vec<PageOpSpec>,
     output: String,
 ) -> Result<u32, String> {
+    let in_pb = validate_ipc_file_path(&input, &["pdf"])?;
+    let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
     state
         .actor
-        .organize_file(PathBuf::from(input), password, ops, PathBuf::from(output))
+        .organize_file(in_pb, password, ops, out_pb)
         .map_err(|e| e.to_string())
 }
 
@@ -73,10 +70,14 @@ pub fn images_to_pdf_cmd(
     images: Vec<String>,
     output: String,
 ) -> Result<u32, String> {
-    let paths = images.into_iter().map(PathBuf::from).collect();
+    let paths: Vec<PathBuf> = images
+        .iter()
+        .map(|p| validate_ipc_image_path(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
     state
         .actor
-        .images_to_pdf(paths, PathBuf::from(output))
+        .images_to_pdf(paths, out_pb)
         .map_err(|e| e.to_string())
 }
 
@@ -85,12 +86,13 @@ pub fn images_to_temp_pdf_cmd(
     state: State<'_, AppState>,
     images: Vec<String>,
 ) -> Result<String, String> {
+    let paths: Vec<PathBuf> = images
+        .iter()
+        .map(|p| validate_ipc_image_path(p))
+        .collect::<Result<Vec<_>, _>>()?;
     let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let temp_path = std::env::temp_dir().join(format!("zunpdf_img_{pid}_{nanos}.pdf"));
-    let paths = images.into_iter().map(PathBuf::from).collect();
+    let seq = next_temp_seq();
+    let temp_path = std::env::temp_dir().join(format!("zunpdf_img_{pid}_{seq}.pdf"));
     state
         .actor
         .images_to_pdf(paths, temp_path.clone())
@@ -129,14 +131,11 @@ pub fn apply_watermark_cmd(
     options: WatermarkOptions,
     output: String,
 ) -> Result<u32, String> {
+    let in_pb = validate_ipc_file_path(&input, &["pdf"])?;
+    let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
     state
         .actor
-        .apply_watermark_file(
-            PathBuf::from(input),
-            password,
-            options,
-            PathBuf::from(output),
-        )
+        .apply_watermark_file(in_pb, password, options, out_pb)
         .map_err(|e| e.to_string())
 }
 
@@ -148,36 +147,11 @@ pub fn apply_page_numbers_cmd(
     options: PageNumberOptions,
     output: String,
 ) -> Result<u32, String> {
+    let in_pb = validate_ipc_file_path(&input, &["pdf"])?;
+    let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
     state
         .actor
-        .apply_page_numbers_file(
-            PathBuf::from(input),
-            password,
-            options,
-            PathBuf::from(output),
-        )
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command(async)]
-pub fn apply_stamp_cmd(
-    state: State<'_, AppState>,
-    input: String,
-    password: Option<String>,
-    stamp_path: String,
-    placement: StampPlacement,
-    output: String,
-) -> Result<(), String> {
-    let bytes = std::fs::read(&stamp_path).map_err(|e| e.to_string())?;
-    state
-        .actor
-        .apply_stamp_file(
-            PathBuf::from(input),
-            password,
-            bytes,
-            placement,
-            PathBuf::from(output),
-        )
+        .apply_page_numbers_file(in_pb, password, options, out_pb)
         .map_err(|e| e.to_string())
 }
 
@@ -190,38 +164,58 @@ pub fn apply_stamp_bytes_cmd(
     placement: StampPlacement,
     output: String,
 ) -> Result<(), String> {
+    let in_pb = validate_ipc_file_path(&input, &["pdf"])?;
+    let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
     state
         .actor
-        .apply_stamp_file(
-            PathBuf::from(input),
-            password,
-            stamp_png_bytes,
-            placement,
-            PathBuf::from(output),
-        )
+        .apply_stamp_file(in_pb, password, stamp_png_bytes, placement, out_pb)
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
-pub fn preview_stamp_cleaned(
-    stamp_path: String,
-    remove_white_bg: bool,
-    threshold: u8,
-) -> Result<Response, String> {
-    let loaded = image::open(&stamp_path).map_err(|e| format!("Không mở được ảnh dấu: {e}"))?;
-    let mut rgba = loaded.to_rgba8();
-    if remove_white_bg {
-        rgba = remove_white_background(&rgba, threshold, 1.0);
-    }
-    let width = rgba.width();
-    let height = rgba.height();
-    let frame = RgbaFrame {
-        width,
-        height,
-        stride: width * 4,
-        pixels: rgba.into_raw(),
-    };
-    Ok(Response::new(frame.encode_ipc_packet()))
+pub fn apply_annotations_cmd(
+    state: State<'_, AppState>,
+    input: String,
+    password: Option<String>,
+    specs: Vec<AnnotationSpec>,
+    output: String,
+) -> Result<AnnotationReceipt, String> {
+    let in_pb = validate_ipc_file_path(&input, &["pdf"])?;
+    let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
+    state
+        .actor
+        .apply_annotations(in_pb, password, specs, out_pb)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+pub fn list_form_fields_cmd(
+    state: State<'_, AppState>,
+    input: String,
+    password: Option<String>,
+) -> Result<Vec<FormFieldInfo>, String> {
+    let in_pb = validate_ipc_file_path(&input, &["pdf"])?;
+    state
+        .actor
+        .list_form_fields(in_pb, password)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+pub fn fill_form_fields_cmd(
+    state: State<'_, AppState>,
+    input: String,
+    password: Option<String>,
+    updates: Vec<FormFieldUpdate>,
+    flatten: bool,
+    output: String,
+) -> Result<FormFillReport, String> {
+    let in_pb = validate_ipc_file_path(&input, &["pdf"])?;
+    let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
+    state
+        .actor
+        .fill_form_fields(in_pb, password, updates, flatten, out_pb)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -231,19 +225,17 @@ pub fn protect_document(
     options: ProtectOptions,
     output: String,
 ) -> Result<(), String> {
-    encrypt_pdf_aes256(
-        &PathBuf::from(input),
-        existing_password.as_deref(),
-        &options,
-        &PathBuf::from(output),
-    )
-    .map_err(|e| e.to_string())
+    let in_pb = validate_ipc_file_path(&input, &["pdf"])?;
+    let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
+    encrypt_pdf_aes256(&in_pb, existing_password.as_deref(), &options, &out_pb)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
 pub fn unlock_document(input: String, password: String, output: String) -> Result<(), String> {
-    decrypt_pdf_file(&PathBuf::from(input), &password, &PathBuf::from(output))
-        .map_err(|e| e.to_string())
+    let in_pb = validate_ipc_file_path(&input, &["pdf"])?;
+    let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
+    decrypt_pdf_file(&in_pb, &password, &out_pb).map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -254,15 +246,11 @@ pub fn compare_documents_cmd(
     right_path: String,
     right_password: Option<String>,
 ) -> Result<CompareReport, String> {
+    let left_pb = validate_ipc_file_path(&left_path, &["pdf"])?;
+    let right_pb = validate_ipc_file_path(&right_path, &["pdf"])?;
     state
         .actor
-        .compare_summary(
-            PathBuf::from(left_path),
-            left_password,
-            PathBuf::from(right_path),
-            right_password,
-            72.0,
-        )
+        .compare_summary(left_pb, left_password, right_pb, right_password, 72.0)
         .map_err(|e| e.to_string())
 }
 
@@ -275,12 +263,14 @@ pub fn render_compare_diff_rgba(
     right_password: Option<String>,
     page_index: u32,
 ) -> Result<Response, String> {
+    let left_pb = validate_ipc_file_path(&left_path, &["pdf"])?;
+    let right_pb = validate_ipc_file_path(&right_path, &["pdf"])?;
     let frame = state
         .actor
         .compare_page_diff(
-            PathBuf::from(left_path),
+            left_pb,
             left_password,
-            PathBuf::from(right_path),
+            right_pb,
             right_password,
             page_index,
             110.0,

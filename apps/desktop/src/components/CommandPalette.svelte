@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Search, X } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
+  import { modalDialog } from '../lib/a11y';
   import { studio } from '../lib/store.svelte';
 
   interface PaletteAction {
@@ -13,6 +14,7 @@
 
   let dialogEl = $state<HTMLDialogElement | null>(null);
   let inputEl = $state<HTMLInputElement | null>(null);
+  let listEl = $state<HTMLDivElement | null>(null);
   let query = $state('');
   let activeIdx = $state(0);
   let pressedOutside = false;
@@ -189,8 +191,16 @@
     }
   });
 
+  $effect(() => {
+    const active = filtered[activeIdx];
+    if (!studio.commandPaletteOpen || !listEl || !active) return;
+    const row = listEl.querySelector<HTMLElement>(`#palette-opt-${CSS.escape(active.id)}`);
+    row?.scrollIntoView({ block: 'nearest' });
+  });
+
   function closeModal(): void {
     studio.commandPaletteOpen = false;
+    if (dialogEl) dialogEl.returnValue = '';
   }
 
   function execute(action: PaletteAction | undefined): void {
@@ -222,13 +232,11 @@
 
 <dialog
   bind:this={dialogEl}
+  use:modalDialog={{ open: studio.commandPaletteOpen, onClose: closeModal }}
   closedby="any"
   aria-labelledby="cmd-palette-title"
   class="palette-dialog"
-  onclose={() => {
-    studio.commandPaletteOpen = false;
-    if (dialogEl) dialogEl.returnValue = '';
-  }}
+  onclose={closeModal}
   onpointerdown={(e) => (pressedOutside = isOutside(e))}
   onpointerup={(e) => {
     const outside = pressedOutside && isOutside(e);
@@ -243,6 +251,10 @@
     <input
       bind:this={inputEl}
       type="text"
+      role="combobox"
+      aria-expanded="true"
+      aria-controls="palette-listbox"
+      aria-activedescendant={filtered[activeIdx] ? `palette-opt-${filtered[activeIdx].id}` : undefined}
       class="palette-input"
       bind:value={query}
       placeholder={i18n.msg.commandPalettePlaceholder}
@@ -254,13 +266,22 @@
     </button>
   </div>
 
-  <div class="palette-list">
+  <div
+    bind:this={listEl}
+    id="palette-listbox"
+    role="listbox"
+    aria-label={i18n.msg.commandPaletteTitle}
+    class="palette-list"
+  >
     {#if filtered.length === 0}
       <p class="palette-empty">{i18n.msg.paletteEmpty}</p>
     {:else}
       {#each filtered as action, idx (action.id)}
         <button
+          id={`palette-opt-${action.id}`}
           type="button"
+          role="option"
+          aria-selected={idx === activeIdx}
           class="palette-row"
           class:highlighted={idx === activeIdx}
           onclick={() => execute(action)}

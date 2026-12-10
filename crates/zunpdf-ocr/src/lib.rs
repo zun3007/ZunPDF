@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use image::DynamicImage;
 use zunpdf_core::{
-    OcrDocumentReport, OcrOptions, OcrPageReport, OcrTextBlock, PrintPageSubset, ZunError,
-    ZunResult, parse_page_ranges,
+    OcrDocumentReport, OcrOptions, OcrPageReport, OcrTextBlock, PageMetrics, PageRotation, PdfRect,
+    PrintPageSubset, ZunError, ZunResult, parse_page_ranges,
 };
 use zunpdf_render_pdfium::{PdfiumActor, embed_invisible_text_layer};
 
@@ -25,7 +25,11 @@ pub use preprocess::{
     generate_sliding_tiles, map_oriented_px_to_media_pt, merge_tile_boxes_nms, page_needs_ocr,
     rotate_dynamic_cw, rotate_gray_cw,
 };
-pub use runtime::{OcrRuntimeSession, ctc_greedy_decode, ensure_ort_initialized, infer_tile_onnx};
+pub use runtime::{
+    OcrModelMeta, OcrRuntimeSession, compute_det_target_size, ctc_greedy_decode,
+    ctc_greedy_decode_with_options, ensure_ort_initialized, extract_boxes_from_prob_map,
+    image_to_det_nchw_tensor_array, infer_tile_onnx,
+};
 
 /// Detect which 0-based pages inside a PDF require OCR (`scan` or `garbled CMap`).
 pub fn detect_scanned_pages(
@@ -49,6 +53,16 @@ pub fn detect_scanned_pages(
     Ok(needing)
 }
 
+fn ocr_target_box(meta: &PageMetrics) -> PdfRect {
+    meta.media_box
+        .intersect(meta.crop_box)
+        .unwrap_or(meta.media_box)
+}
+
+fn effective_ocr_rot(rot_deg: u16, native_rot: PageRotation) -> u16 {
+    ((i32::from(rot_deg) + native_rot.as_degrees()).rem_euclid(360)) as u16
+}
+
 fn run_ocr_page(
     actor: &PdfiumActor,
     doc_id: zunpdf_core::DocumentId,
@@ -62,14 +76,9 @@ fn run_ocr_page(
     if options.page_ranges.trim().is_empty() && !needs {
         return Ok(None);
     }
-    let dpi = options.render_dpi.clamp(120.0, 300.0);
-    let frame = actor.render_page(
-        doc_id,
-        page_idx,
-        dpi,
-        zunpdf_core::RenderPriority::VisibleViewport,
-        None,
-    )?;
+    let dpi = options.render_dpi.clamp(120.0, 400.0);
+    // Allow up to 64 MiB per page bitmap for 300 DPI A4 OCR while clamping only extreme A1 sheets.
+    let frame = actor.render_page_for_ocr(doc_id, page_idx, dpi)?;
     let rgba = image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels.clone())
         .ok_or_else(|| ZunError::InvalidArgument("Rendered OCR buffer mismatch".into()))?;
     let dyn_img = DynamicImage::ImageRgba8(rgba);
@@ -97,9 +106,9 @@ fn run_ocr_page(
         oriented_img
     };
 
-    let large_sheet = meta.media_box.width().max(meta.media_box.height()) > 900.0;
-    let tiles = if large_sheet {
-        generate_sliding_tiles(ready_img.width(), ready_img.height(), 1536, 128)
+    let needs_tiling = ready_img.width() > 1280 || ready_img.height() > 1280;
+    let tiles = if needs_tiling {
+        generate_sliding_tiles(ready_img.width(), ready_img.height(), 1280, 256)
     } else {
         vec![TileWindow {
             x: 0,
@@ -112,16 +121,12 @@ fn run_ocr_page(
     if ocr_session.is_none() {
         *ocr_session = Some(OcrRuntimeSession::load()?);
     }
+    let target_box = ocr_target_box(&meta);
+    let total_rot = effective_ocr_rot(rot_deg, meta.rotation);
     let mut raw_blocks = Vec::new();
     if let Some(sess) = ocr_session.as_mut() {
         for tile in &tiles {
-            raw_blocks.extend(sess.infer_tile(
-                &ready_img,
-                *tile,
-                rot_deg,
-                skew_deg,
-                meta.media_box,
-            )?);
+            raw_blocks.extend(sess.infer_tile(&ready_img, *tile, total_rot, skew_deg, target_box)?);
         }
     }
     let merged = merge_tile_boxes_nms(raw_blocks, 0.45);
@@ -143,7 +148,7 @@ fn run_ocr_page(
         block_count: merged.len(),
         text_preview: preview,
     };
-    Ok(Some((report, merged, large_sheet)))
+    Ok(Some((report, merged, needs_tiling)))
 }
 
 /// Run local Vietnamese/English OCR on selected or scanned pages and embed invisible `Tr 3` text.
@@ -193,7 +198,7 @@ pub fn run_ocr_document(
         total_blocks,
         total_chars,
         elapsed_ms: started.elapsed().as_millis() as u64,
-        engine_mode: "PP-OCRv5 ONNX Runtime (Dynamic)".to_string(),
+        engine_mode: "ZunPDF SOTA OCR (PP-OCRv5 + AsterNet ONNX)".to_string(),
         pages: page_reports,
     })
 }

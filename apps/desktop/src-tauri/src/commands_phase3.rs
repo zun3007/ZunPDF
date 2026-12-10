@@ -19,7 +19,10 @@ use zunpdf_struct::{export_pages_to_docx, export_tables_to_xlsx};
 
 use crate::state::AppState;
 
-fn validate_ipc_file_path(raw: &str, allowed_exts: &[&str]) -> Result<PathBuf, String> {
+const ALLOWED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"];
+const OFFICIAL_ADDON_MANIFEST_PREFIX: &str = "https://github.com/zun3007/ZunPDF/releases/download/";
+
+pub(crate) fn validate_ipc_file_path(raw: &str, allowed_exts: &[&str]) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.starts_with("\\\\")
@@ -40,6 +43,10 @@ fn validate_ipc_file_path(raw: &str, allowed_exts: &[&str]) -> Result<PathBuf, S
         ));
     }
     Ok(pb)
+}
+
+pub(crate) fn validate_ipc_image_path(raw: &str) -> Result<PathBuf, String> {
+    validate_ipc_file_path(raw, ALLOWED_IMAGE_EXTS)
 }
 
 #[tauri::command(async)]
@@ -93,14 +100,20 @@ pub fn ocr_document_cmd(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_addons_cmd() -> Vec<AddonStatus> {
     list_addon_statuses()
 }
 
 #[tauri::command(async)]
 pub fn install_addon_cmd(id: AddonId, manifest_url: String) -> Result<AddonStatus, String> {
-    install_addon_from_manifest(id, &manifest_url).map_err(|e| e.to_string())
+    let trimmed = manifest_url.trim();
+    if !trimmed.is_empty() && !trimmed.starts_with(OFFICIAL_ADDON_MANIFEST_PREFIX) {
+        return Err(format!(
+            "Manifest URL không hợp lệ (chỉ chấp nhận {OFFICIAL_ADDON_MANIFEST_PREFIX})"
+        ));
+    }
+    install_addon_from_manifest(id, trimmed).map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -111,7 +124,7 @@ pub fn export_office_cmd(
     output: String,
 ) -> Result<OfficeExportReport, String> {
     let did = DocumentId(doc_id);
-    let page_count = {
+    {
         let docs = state
             .docs
             .lock()
@@ -119,12 +132,12 @@ pub fn export_office_cmd(
         if !docs.contains_key(&did) {
             return Err("Tài liệu chưa được mở".to_string());
         }
-        state
-            .actor
-            .all_page_metrics(did)
-            .map_err(|e| e.to_string())?
-            .len() as u32
-    };
+    }
+    let page_count = state
+        .actor
+        .all_page_metrics(did)
+        .map_err(|e| e.to_string())?
+        .len() as u32;
     let expected_ext = match format {
         OfficeExportFormat::Docx => "docx",
         OfficeExportFormat::Xlsx => "xlsx",
@@ -163,7 +176,7 @@ pub fn export_office_cmd(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_preview_pii_cmd(text: String, custom_terms: Vec<String>) -> AiPrivacyPreview {
     mask_vietnamese_pii(&text, &custom_terms)
 }
@@ -183,4 +196,34 @@ pub async fn ai_run_chat_cmd(
     execute_ai_chat(&config, &request)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_ipc_image_path_enforces_extensions_and_blocks_unc_nul() {
+        for ext in ["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "PNG"] {
+            assert!(
+                validate_ipc_image_path(&format!("C:\\scans\\page.{ext}")).is_ok(),
+                "expected {ext} to pass"
+            );
+        }
+        assert!(validate_ipc_image_path("\\\\server\\share\\img.png").is_err());
+        assert!(validate_ipc_image_path("//server/share/img.png").is_err());
+        assert!(validate_ipc_image_path("C:\\scans\\img\0.png").is_err());
+        assert!(validate_ipc_image_path("C:\\scans\\doc.pdf").is_err());
+        assert!(validate_ipc_image_path("   ").is_err());
+    }
+
+    #[test]
+    fn install_addon_cmd_rejects_untrusted_non_empty_manifest_url() {
+        let err = install_addon_cmd(
+            AddonId::OcrVietnamesePack,
+            "https://evil.example.com/manifest.json".to_string(),
+        )
+        .expect_err("untrusted manifest url must fail");
+        assert!(err.contains(OFFICIAL_ADDON_MANIFEST_PREFIX));
+    }
 }

@@ -2,6 +2,27 @@
   import { ShieldCheck } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
   import { studio } from '../lib/store.svelte';
+
+  let pageDraft = $state('1');
+
+  $effect(() => {
+    if (studio.activeDoc) {
+      pageDraft = String(studio.activeDoc.currentPage + 1);
+    }
+  });
+
+  function commitPageJump(): void {
+    const doc = studio.activeDoc;
+    if (!doc) return;
+    const parsed = Number.parseInt(pageDraft, 10);
+    if (Number.isFinite(parsed)) {
+      const clamped = Math.max(1, Math.min(doc.pageCount, parsed));
+      pageDraft = String(clamped);
+      studio.jumpToPage(clamped - 1);
+    } else {
+      pageDraft = String(doc.currentPage + 1);
+    }
+  }
 </script>
 
 <footer class="status-bar">
@@ -17,14 +38,32 @@
 
   <div class="status-right">
     {#if studio.activeDoc}
-      <span class="meta-text tabular-nums">
-        {i18n.msg.pageLabel} {studio.activeDoc.currentPage + 1} {i18n.msg.ofPages} {studio.activeDoc.pageCount}
-      </span>
-      <span class="dot-sep">·</span>
+      <form
+        class="page-jump-form"
+        onsubmit={(e) => {
+          e.preventDefault();
+          commitPageJump();
+        }}
+      >
+        <label class="meta-text" for="status-page-jump">{i18n.msg.pageLabel}</label>
+        <input
+          id="status-page-jump"
+          type="text"
+          inputmode="numeric"
+          class="page-jump-input tabular-nums"
+          bind:value={pageDraft}
+          onblur={commitPageJump}
+          aria-label={i18n.msg.pageJumpLabel}
+        />
+        <span class="meta-text tabular-nums">
+          {i18n.msg.ofPages} {studio.activeDoc.pageCount}
+        </span>
+      </form>
+      <span class="dot-sep" aria-hidden="true">·</span>
       <span class="meta-text tabular-nums">
         {Math.round(studio.activeDoc.zoom * 100)}%
       </span>
-      <span class="dot-sep">·</span>
+      <span class="dot-sep" aria-hidden="true">·</span>
       <span class="meta-text tabular-nums">
         {studio.activeDoc.fileSizeMb.toFixed(2)} MB
       </span>
@@ -36,8 +75,8 @@
 
 <style>
   .status-bar {
-    height: 28px;
-    min-height: 28px;
+    height: 34px;
+    min-height: 34px;
     padding: 0 12px;
     display: flex;
     align-items: center;
@@ -75,7 +114,7 @@
     border-radius: 999px;
     background-color: var(--warn-soft);
     color: var(--warn-ink);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 500;
   }
 
@@ -83,7 +122,25 @@
     color: var(--ink-muted);
   }
 
+  .page-jump-form {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .page-jump-input {
+    width: 42px;
+    height: 24px;
+    padding: 0 4px;
+    border: 1px solid var(--border-control);
+    border-radius: 5px;
+    background-color: var(--bg-desk);
+    color: var(--ink);
+    font-size: 12px;
+    text-align: center;
+  }
+
   .dot-sep {
-    color: var(--border-strong);
+    color: var(--ink-muted);
   }
 </style>

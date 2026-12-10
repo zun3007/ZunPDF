@@ -23,8 +23,9 @@ mod win32_reg {
 
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-        RegCreateKeyExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW,
     };
     use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
     use windows::core::{HSTRING, PCWSTR};
@@ -88,12 +89,82 @@ mod win32_reg {
         Ok(())
     }
 
+    fn query_hkcu_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
+        let mut hkey = HKEY::default();
+        let subkey_h = HSTRING::from(subkey);
+        // SAFETY: `subkey_h` is valid NUL-terminated UTF-16 and `hkey` receives the read-only handle.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                &subkey_h,
+                None,
+                KEY_QUERY_VALUE,
+                &raw mut hkey,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let _guard = RegKeyGuard(hkey);
+        let name_h = value_name.map(HSTRING::from);
+        let name_pcw = name_h
+            .as_ref()
+            .map_or(PCWSTR::null(), |h| PCWSTR(h.as_ptr()));
+        let mut kind = REG_VALUE_TYPE::default();
+        let mut byte_len: u32 = 0;
+        // SAFETY: Initial size query for UTF-16 registry string value.
+        let q1 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_pcw,
+                None,
+                Some(&raw mut kind),
+                None,
+                Some(&raw mut byte_len),
+            )
+        };
+        if q1 != ERROR_SUCCESS || byte_len == 0 || kind != REG_SZ {
+            return None;
+        }
+        let mut buf = vec![0u8; byte_len as usize];
+        // SAFETY: `buf` is sized to `byte_len` bytes for `RegQueryValueExW`.
+        let q2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_pcw,
+                None,
+                Some(&raw mut kind),
+                Some(buf.as_mut_ptr()),
+                Some(&raw mut byte_len),
+            )
+        };
+        if q2 != ERROR_SUCCESS {
+            return None;
+        }
+        let (chunks, _) = buf.as_chunks::<2>();
+        let u16s: Vec<u16> = chunks
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .take_while(|&w| w != 0)
+            .collect();
+        Some(String::from_utf16_lossy(&u16s))
+    }
+
     pub fn register_exe_path(exe: &Path) -> Result<(), String> {
         let exe_name = exe
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| "Cannot resolve executable file name".to_string())?;
         let open_cmd = build_open_command(exe);
+        if query_hkcu_sz(
+            "Software\\Classes\\ZunPDF.Document\\shell\\open\\command",
+            None,
+        )
+        .as_deref()
+            == Some(open_cmd.as_str())
+        {
+            return Ok(());
+        }
         let icon = build_icon_value(exe);
         let app_key = format!("Software\\Classes\\Applications\\{exe_name}");
         let app_types_key = format!("{app_key}\\SupportedTypes");

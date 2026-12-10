@@ -36,6 +36,19 @@ where
         .collect()
 }
 
+fn handle_window_event(window: &tauri::Window, event: &WindowEvent) {
+    if let WindowEvent::CloseRequested { api, .. } = event {
+        let app = window.app_handle();
+        let state = app.state::<AppState>();
+        if state.keep_warm_in_tray.load(Ordering::Relaxed)
+            && !state.explicit_quit.load(Ordering::Relaxed)
+        {
+            api.prevent_close();
+            let _ = window.hide();
+        }
+    }
+}
+
 /// Boot the Tauri desktop shell with single-instance file routing and tray standby.
 pub fn run() {
     let initial_files = extract_pdf_args(std::env::args());
@@ -61,6 +74,7 @@ pub fn run() {
             commands::open_document,
             commands::close_document,
             commands::render_page_rgba,
+            commands::cancel_stale_renders_cmd,
             commands::extract_text_spans,
             commands::extract_table_tsv,
             commands::search_document,
@@ -83,9 +97,10 @@ pub fn run() {
             commands_office::cleanup_temp_pdf_cmd,
             commands_office::apply_watermark_cmd,
             commands_office::apply_page_numbers_cmd,
-            commands_office::apply_stamp_cmd,
             commands_office::apply_stamp_bytes_cmd,
-            commands_office::preview_stamp_cleaned,
+            commands_office::apply_annotations_cmd,
+            commands_office::list_form_fields_cmd,
+            commands_office::fill_form_fields_cmd,
             commands_office::protect_document,
             commands_office::unlock_document,
             commands_office::compare_documents_cmd,
@@ -103,22 +118,13 @@ pub fn run() {
             commands_phase3::ai_run_chat_cmd,
         ])
         .setup(|app| {
-            let _ = win_default_app::register_current_exe();
+            std::thread::spawn(|| {
+                let _ = win_default_app::register_current_exe();
+            });
             setup_tray(app.handle())?;
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let app = window.app_handle();
-                let state = app.state::<AppState>();
-                if state.keep_warm_in_tray.load(Ordering::Relaxed)
-                    && !state.explicit_quit.load(Ordering::Relaxed)
-                {
-                    api.prevent_close();
-                    let _ = window.hide();
-                }
-            }
-        })
+        .on_window_event(handle_window_event)
         .build(tauri::generate_context!());
 
     match app {

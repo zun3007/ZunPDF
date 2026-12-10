@@ -19,7 +19,8 @@ pub use models::{
     SearchMatch, SignatureClass, TextSpan, TileKey, TocEntry,
 };
 pub use net_fs::{
-    atomic_replace_file, is_blocked_ip, resolve_verified_socket_addr, validate_safe_url_str,
+    atomic_replace_file, is_blocked_ip, next_temp_seq, resolve_verified_socket_addr,
+    resolve_verified_socket_addrs, validate_safe_url_str,
 };
 pub use office_models::{
     CompareReport, CompressOptions, CompressPreset, CompressReport, PageDiffSummary,
@@ -28,8 +29,9 @@ pub use office_models::{
 };
 pub use phase3_models::{
     AddonId, AddonStatus, AiChatRequest, AiChatResponse, AiPrivacyPreview, AiProviderConfig,
-    AiProviderKind, AvailableCertificate, CertificateSourceKind, DigitalSignRequest,
-    DigitalSignResult, OcrDocumentReport, OcrOptions, OcrPageReport, OcrTextBlock,
+    AiProviderKind, AnnotationKind, AnnotationReceipt, AnnotationSpec, AvailableCertificate,
+    CertificateSourceKind, DigitalSignRequest, DigitalSignResult, FormFieldInfo, FormFieldKind,
+    FormFieldUpdate, FormFillReport, OcrDocumentReport, OcrOptions, OcrPageReport, OcrTextBlock,
     OfficeExportFormat, OfficeExportReport, PiiCategoryCount, SignatureVerificationReport,
     VerifiedSignatureEntry,
 };

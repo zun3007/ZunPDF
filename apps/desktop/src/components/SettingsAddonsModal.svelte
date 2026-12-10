@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Download, RefreshCw, Settings, Sparkles, X } from 'lucide-svelte';
+  import pkg from '../../package.json';
   import logoImg from '../assets/zunpdf-logo.png';
   import { i18n } from '../i18n/index.svelte';
   import { modalDialog } from '../lib/a11y';
@@ -16,7 +17,7 @@
   let updateAvailable = $state(false);
   let installingUpdate = $state(false);
   let checkingUpdate = $state(false);
-  let appVersion = $state('0.4.0');
+  let appVersion = $state(pkg.version);
   let pressedOutside = false;
 
   function isOutside(e: PointerEvent): boolean {

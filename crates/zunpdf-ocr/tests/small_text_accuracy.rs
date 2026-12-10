@@ -239,19 +239,15 @@ fn wide_line_chunking_respects_max_width_and_stitches_cleanly() {
     assert_eq!(overlap_joined, "Hợp đồng dịch vụ 2026");
 }
 
-#[allow(unsafe_code)]
 #[test]
 #[ignore = "runs live ONNX det+AsterNet inference on wide >1140px line to prove no pos_encoder crash"]
 fn wide_line_above_256_tokens_does_not_crash_pos_encoder() {
-    let installed = Path::new(r"C:\Users\Admin\AppData\Local\ZunPDF\addons");
-    if installed.join("ocr").join("rec_vi.onnx").is_file() {
-        // SAFETY: ignored live ONNX regression test.
-        unsafe {
-            std::env::set_var("ZUNPDF_ADDONS_DIR", installed);
-        }
-    } else {
-        panic!("Installed OCR addons not found at {}", installed.display());
-    }
+    let installed = zunpdf_ocr::resolve_addons_root();
+    assert!(
+        installed.join("ocr").join("rec_vi.onnx").is_file(),
+        "Installed OCR addons not found at {}",
+        installed.display()
+    );
 
     let mut sess = zunpdf_ocr::OcrRuntimeSession::load().expect("load live OCR addons");
     // Exact boundary regression: 1140px at height 32 -> T=285 previously crashed `/language_head/pos_encoder/Add`.

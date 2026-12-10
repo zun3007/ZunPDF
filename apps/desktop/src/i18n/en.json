@@ -280,7 +280,7 @@
   "addonOcrDesc": "One-click download (~57 MB) — local offline Vietnamese & Latin text recognition.",
   "addonFormsName": "Extended Interactive Forms Module",
   "addonFormsReady": "Installed — restart ZunPDF to activate dynamic forms.",
-  "addonFormsDesc": "One-click download (~31 MB) — adds dynamic interactive form calculation support.",
+  "addonFormsDesc": "One-click download (~12.7 MB) — adds dynamic interactive form calculation support.",
   "addonManifestPlaceholder": "Paste verified add-on link...",
   "addonInstallBtn": "Install",
   "addonInstalledOk": "Add-on installed successfully.",
@@ -328,5 +328,6 @@
   "searchNextMatch": "Next match",
   "pageJumpLabel": "Jump to page number",
   "printInvalidRange": "Invalid page range (e.g. 1-3, 5).",
-  "dropPdfOverlay": "Drop PDF files here to open"
+  "dropPdfOverlay": "Drop PDF files here to open",
+  "renderErrorPage": "Could not render page {page}"
 }

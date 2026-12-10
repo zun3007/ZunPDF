@@ -10,7 +10,28 @@
     draftChecked: boolean;
   }
 
-  let fields = $state<EditableField[]>([]);
+  interface RadioOptionItem {
+    key: string;
+    value: string;
+    label: string;
+    page_index: number;
+    read_only: boolean;
+  }
+
+  type FormEntry =
+    | { kind: 'single'; key: string; field: EditableField }
+    | {
+        kind: 'radio';
+        key: string;
+        groupName: string;
+        name: string;
+        page_index: number;
+        read_only: boolean;
+        selectedKey: string;
+        options: RadioOptionItem[];
+      };
+
+  let entries = $state<FormEntry[]>([]);
   let loading = $state(false);
   let saving = $state(false);
   let flattenOnSave = $state(false);
@@ -18,17 +39,50 @@
 
   const doc = $derived(studio.activeDoc);
 
+  function buildFormEntries(list: FormFieldInfo[]): FormEntry[] {
+    const out: FormEntry[] = [];
+    const radios = new Map<string, Extract<FormEntry, { kind: 'radio' }>>();
+    for (const f of list) {
+      if (f.kind === 'Radio') {
+        let group = radios.get(f.name);
+        if (!group) {
+          group = {
+            kind: 'radio',
+            key: `radio:${f.page_index}:${f.name}:${out.length}`,
+            groupName: `form-radio-${out.length}`,
+            name: f.name,
+            page_index: f.page_index,
+            read_only: f.read_only,
+            selectedKey: '',
+            options: [],
+          };
+          radios.set(f.name, group);
+          out.push(group);
+        }
+        const idx = group.options.length;
+        const optKey = `${idx}:${f.page_index}:${f.rect[0]}:${f.rect[1]}`;
+        const label = f.value.trim() || `#${idx + 1}`;
+        group.options.push({ key: optKey, value: f.value, label, page_index: f.page_index, read_only: f.read_only });
+        group.read_only = group.read_only && f.read_only;
+        if (f.checked && !group.selectedKey) group.selectedKey = optKey;
+      } else {
+        out.push({
+          kind: 'single',
+          key: `single:${f.page_index}:${f.name}:${f.rect[0]}:${out.length}`,
+          field: { ...f, draftValue: f.value, draftChecked: f.checked },
+        });
+      }
+    }
+    return out;
+  }
+
   async function refreshFields(path: string, password: string | null): Promise<void> {
     loading = true;
     try {
       const list = await listFormFields(path, password);
-      fields = list.map((f) => ({
-        ...f,
-        draftValue: f.value,
-        draftChecked: f.checked,
-      }));
+      entries = buildFormEntries(list);
     } catch (err) {
-      fields = [];
+      entries = [];
       studio.showToast(String(err));
     } finally {
       loading = false;
@@ -37,7 +91,7 @@
 
   $effect(() => {
     if (!doc) {
-      fields = [];
+      entries = [];
       loadedKey = '';
       return;
     }
@@ -49,19 +103,30 @@
   });
 
   async function applyFormSave(): Promise<void> {
-    if (!doc || fields.length === 0) return;
+    if (!doc || entries.length === 0) return;
     const base = doc.title.replace(/\.pdf$/i, '');
     const outPath = await pickSavePdfDialog(`${base}_DaDien.pdf`);
     if (!outPath) return;
     saving = true;
     try {
-      const updates: FormFieldUpdate[] = fields
-        .filter((f) => !f.read_only)
-        .map((f) => ({
-          name: f.name,
-          value: f.draftValue,
-          checked: f.draftChecked,
-        }));
+      const updates: FormFieldUpdate[] = [];
+      for (const entry of entries) {
+        if (entry.kind === 'radio') {
+          if (entry.read_only) continue;
+          const picked = entry.options.find((o) => o.key === entry.selectedKey);
+          updates.push(
+            picked
+              ? { name: entry.name, value: picked.value, checked: true }
+              : { name: entry.name, value: 'Off', checked: false },
+          );
+        } else if (!entry.field.read_only) {
+          updates.push({
+            name: entry.field.name,
+            value: entry.field.draftValue,
+            checked: entry.field.draftChecked,
+          });
+        }
+      }
       const rep = await fillFormFields(doc.path, updates, flattenOnSave, outPath, doc.password);
       studio.showToast(i18n.msg.formSavedToast.replace('{count}', String(rep.fields_updated)));
       if (!outPath.startsWith('preview://')) {
@@ -91,57 +156,93 @@
 
   {#if loading}
     <p class="status-msg">{i18n.msg.formLoading}</p>
-  {:else if fields.length === 0}
+  {:else if entries.length === 0}
     <p class="status-msg">{i18n.msg.formEmpty}</p>
   {:else}
     <div class="fields-list">
-      {#each fields as field (`${field.page_index}:${field.name}:${field.rect[0]}`)}
-        <div class="field-card">
-          <div class="field-top">
-            <button
-              type="button"
-              class="field-jump"
-              onclick={() => studio.jumpToPage(field.page_index)}
-            >
-              <span class="name">{field.name}</span>
-              <span class="pg tabular-nums">p.{field.page_index + 1}</span>
-            </button>
-            {#if field.read_only}
-              <span class="ro-tag">{i18n.msg.formReadOnlyTag}</span>
+      {#each entries as entry (entry.key)}
+        {#if entry.kind === 'radio'}
+          <div class="field-card">
+            <div class="field-top">
+              <button
+                type="button"
+                class="field-jump"
+                onclick={() => studio.jumpToPage(entry.page_index)}
+              >
+                <span class="name">{entry.name}</span>
+                <span class="pg tabular-nums">{i18n.msg.pageLabel} {entry.page_index + 1}</span>
+              </button>
+              {#if entry.read_only}
+                <span class="ro-tag">{i18n.msg.formReadOnlyTag}</span>
+              {/if}
+            </div>
+            <div class="radio-group" role="radiogroup" aria-label={entry.name}>
+              {#each entry.options as opt (opt.key)}
+                <label class="radio-row">
+                  <input
+                    type="radio"
+                    name={entry.groupName}
+                    value={opt.key}
+                    checked={entry.selectedKey === opt.key}
+                    disabled={opt.read_only}
+                    onchange={() => {
+                      entry.selectedKey = opt.key;
+                    }}
+                  />
+                  <span>{opt.label}</span>
+                </label>
+              {/each}
+            </div>
+          </div>
+        {:else}
+          {@const field = entry.field}
+          <div class="field-card">
+            <div class="field-top">
+              <button
+                type="button"
+                class="field-jump"
+                onclick={() => studio.jumpToPage(field.page_index)}
+              >
+                <span class="name">{field.name}</span>
+                <span class="pg tabular-nums">{i18n.msg.pageLabel} {field.page_index + 1}</span>
+              </button>
+              {#if field.read_only}
+                <span class="ro-tag">{i18n.msg.formReadOnlyTag}</span>
+              {/if}
+            </div>
+
+            {#if field.kind === 'Checkbox'}
+              <label class="check-row">
+                <input
+                  type="checkbox"
+                  disabled={field.read_only}
+                  bind:checked={field.draftChecked}
+                />
+                <CheckSquare size={13} />
+                <span>{field.draftChecked ? (field.value || i18n.msg.formCheckedLabel) : i18n.msg.formUncheckedLabel}</span>
+              </label>
+            {:else if field.options.length > 0}
+              <select
+                class="field-input"
+                aria-label={field.name}
+                disabled={field.read_only}
+                bind:value={field.draftValue}
+              >
+                {#each field.options as opt (opt)}
+                  <option value={opt}>{opt}</option>
+                {/each}
+              </select>
+            {:else}
+              <input
+                type="text"
+                class="field-input"
+                aria-label={field.name}
+                disabled={field.read_only}
+                bind:value={field.draftValue}
+              />
             {/if}
           </div>
-
-          {#if field.kind === 'Checkbox' || field.kind === 'Radio'}
-            <label class="check-row">
-              <input
-                type="checkbox"
-                disabled={field.read_only}
-                bind:checked={field.draftChecked}
-              />
-              <CheckSquare size={13} />
-              <span>{field.draftChecked ? (field.value || i18n.msg.formCheckedLabel) : i18n.msg.formUncheckedLabel}</span>
-            </label>
-          {:else if field.options.length > 0}
-            <select
-              class="field-input"
-              aria-label={field.name}
-              disabled={field.read_only}
-              bind:value={field.draftValue}
-            >
-              {#each field.options as opt (opt)}
-                <option value={opt}>{opt}</option>
-              {/each}
-            </select>
-          {:else}
-            <input
-              type="text"
-              class="field-input"
-              aria-label={field.name}
-              disabled={field.read_only}
-              bind:value={field.draftValue}
-            />
-          {/if}
-        </div>
+        {/if}
       {/each}
     </div>
 
@@ -172,19 +273,20 @@
   }
   .status-msg { margin: 4px 0; padding: 10px; border: 1px dashed var(--border-strong); border-radius: 8px; color: var(--ink-muted); font-size: 12px; }
   .fields-list { display: flex; flex-direction: column; gap: 8px; max-height: 50vh; overflow-y: auto; padding-right: 2px; }
-  .field-card { padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-desk); display: flex; flex-direction: column; gap: 6px; }
-  .field-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .field-card { padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-desk); display: flex; flex-direction: column; gap: 8px; }
+  .field-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .field-jump {
     flex: 1; min-width: 0; border: none; background: transparent; padding: 2px 0; color: var(--ink);
-    display: flex; align-items: center; justify-content: space-between; gap: 6px; cursor: pointer; text-align: left;
-    font-size: 11.5px; font-weight: 600;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; text-align: left;
+    font-size: 12px; font-weight: 600;
   }
   .field-jump .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .field-jump .pg { color: var(--accent); font-size: 11px; flex-shrink: 0; }
-  .ro-tag { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; background: var(--bg-chrome-subtle); color: var(--ink-muted); }
-  .check-row { display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; }
+  .field-jump .pg { color: var(--accent); font-size: 12px; flex-shrink: 0; }
+  .ro-tag { font-size: 12px; padding: 1px 6px; border-radius: 999px; background: var(--bg-chrome-subtle); color: var(--ink-muted); }
+  .check-row, .radio-row { display: flex; align-items: center; gap: 8px; font-size: 12px; cursor: pointer; }
+  .radio-group { display: flex; flex-direction: column; gap: 8px; }
   .field-input { width: 100%; height: 30px; padding: 0 8px; border: 1px solid var(--border-control); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); font-size: 12px; }
-  .flatten-row { display: flex; align-items: flex-start; gap: 8px; font-size: 11.5px; color: var(--ink-muted); cursor: pointer; }
+  .flatten-row { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; color: var(--ink-muted); cursor: pointer; }
   .btn-save-form {
     min-height: 34px; border: none; border-radius: 8px; background: var(--accent);
     color: var(--accent-ink); font-size: 12.5px; font-weight: 600; display: inline-flex;

@@ -5,7 +5,7 @@
   import { cancelStaleRenders, extractTableTsv, extractTextSpans } from '../lib/ipc';
   import { studio } from '../lib/store.svelte';
   import type { PdfRect, TextSpan } from '../lib/types';
-  import { computePageDisplaySize, computeRenderDpi } from '../lib/viewport_math';
+  import { computePageDisplaySize, computeRenderDpi, upsertBoundedCache } from '../lib/viewport_math';
   import OcrScanBanner from './OcrScanBanner.svelte';
   import PdfTextLayer from './PdfTextLayer.svelte';
   import SplitReferencePane from './SplitReferencePane.svelte';
@@ -34,6 +34,7 @@
   let selectedText = $state<string>('');
   let selectedPdfRect = $state<PdfRect | undefined>(undefined);
   let spansCache = $state<Record<string, TextSpan[]>>({});
+  const pendingSpanKeys = new Set<string>();
 
   const doc = $derived(studio.activeDoc);
   const pageGap = 20;
@@ -42,6 +43,8 @@
     const nextId = doc?.docId ?? null;
     if (nextId !== lastDocId) {
       lastDocId = nextId;
+      spansCache = {};
+      pendingSpanKeys.clear();
       lastScrollSeq = doc?.scrollTarget?.seq ?? 0;
       selectedPage = null;
       selectedText = '';
@@ -148,12 +151,16 @@
 
   $effect(() => {
     if (!doc) return;
+    const activeDocId = doc.docId;
     for (const slot of visibleSlots) {
-      const cacheKey = `${doc.docId}:${doc.versionBump}:${slot.pageIndex}`;
-      if (!(cacheKey in spansCache)) {
-        void extractTextSpans(doc.docId, slot.pageIndex).then((spans) => {
-          spansCache = { ...spansCache, [cacheKey]: spans };
-        });
+      const cacheKey = `${activeDocId}:${doc.versionBump}:${slot.pageIndex}`;
+      if (!(cacheKey in spansCache) && !pendingSpanKeys.has(cacheKey)) {
+        pendingSpanKeys.add(cacheKey);
+        void extractTextSpans(activeDocId, slot.pageIndex)
+          .then((spans) => {
+            if (lastDocId === activeDocId) spansCache = upsertBoundedCache(spansCache, cacheKey, spans, 16);
+          })
+          .finally(() => pendingSpanKeys.delete(cacheKey));
       }
     }
     if (visibleSlots.length > 0) {
@@ -275,7 +282,7 @@
       color_rgb: kind === 'Highlight' ? [250, 204, 21] : [245, 158, 11],
       opacity: kind === 'Highlight' ? 0.42 : 1.0,
       contents: selectedText.slice(0, 220),
-      author: 'ZunPDF',
+      author: studio.annotAuthor,
     });
     studio.setLens('annotate');
     window.getSelection()?.removeAllRanges();
@@ -306,7 +313,7 @@
 />
 
 {#if doc}
-  <div class="viewport-col">
+  <div id="lens-panel-read" class="viewport-col">
     <OcrScanBanner />
     <div class="viewport-shell">
       {#if selectedText}
@@ -415,21 +422,14 @@
 {/if}
 
 <style>
-  .sr-only {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    border: 0;
-  }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); border: 0; }
 
   .viewport-col { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; overflow: hidden; }
   .viewport-shell { flex: 1; min-width: 0; min-height: 0; display: flex; background-color: var(--bg-desk); position: relative; }
   .main-pane { flex: 1; min-width: 0; height: 100%; overflow: auto; position: relative; outline: none; }
   .selection-bar {
     position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 30;
-    display: flex; align-items: center; gap: 4px; padding: 4px; border-radius: 10px;
+    display: flex; align-items: center; gap: 8px; padding: 4px; border-radius: 10px;
     border: 1px solid var(--border); background-color: var(--bg-chrome); box-shadow: var(--shadow-float);
   }
   .sel-btn {

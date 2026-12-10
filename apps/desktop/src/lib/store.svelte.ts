@@ -104,6 +104,15 @@ class StudioStore {
     return this.tabs.find((t) => t.tabId === this.activeTabId) ?? null;
   }
 
+  get annotAuthor(): string {
+    if (typeof window === 'undefined') return 'ZunPDF';
+    try {
+      return localStorage.getItem('zunpdf-annot-author')?.trim() || 'ZunPDF';
+    } catch {
+      return 'ZunPDF';
+    }
+  }
+
   private loadRecentFiles(): RecentFileEntry[] {
     if (typeof window === 'undefined') return [];
     try {

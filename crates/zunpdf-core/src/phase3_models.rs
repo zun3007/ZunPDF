@@ -69,6 +69,13 @@ pub struct DigitalSignRequest {
     pub visible_rect: Option<[f32; 4]>,
 }
 
+impl Drop for DigitalSignRequest {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.pin_or_password.zeroize();
+    }
+}
+
 /// Result returned after signing a PDF document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DigitalSignResult {

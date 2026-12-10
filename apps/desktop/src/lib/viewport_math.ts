@@ -158,3 +158,21 @@ export function validatePageRangeSpec(spec: string, pageCount: number): boolean 
   }
   return true;
 }
+
+/** Insert `key -> value` into a shallow copy of `cache`, evicting oldest keys beyond `limit`. */
+export function upsertBoundedCache<T>(
+  cache: Record<string, T>,
+  key: string,
+  value: T,
+  limit = 16,
+): Record<string, T> {
+  const next: Record<string, T> = { ...cache };
+  delete next[key];
+  const keys = Object.keys(next);
+  while (keys.length >= limit) {
+    const oldest = keys.shift();
+    if (oldest !== undefined) delete next[oldest];
+  }
+  next[key] = value;
+  return next;
+}

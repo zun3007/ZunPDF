@@ -13,6 +13,7 @@ use zunpdf_core::{
 };
 use zunpdf_ocr::{
     detect_scanned_pages, install_addon_from_manifest, list_addon_statuses, run_ocr_document,
+    validate_official_addon_url,
 };
 use zunpdf_sign::{list_available_certificates, sign_pdf_digital, verify_pdf_signatures};
 use zunpdf_struct::{export_pages_to_docx, export_tables_to_xlsx};
@@ -20,7 +21,6 @@ use zunpdf_struct::{export_pages_to_docx, export_tables_to_xlsx};
 use crate::state::AppState;
 
 const ALLOWED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"];
-const OFFICIAL_ADDON_MANIFEST_PREFIX: &str = "https://github.com/zun3007/ZunPDF/releases/download/";
 
 pub(crate) fn validate_ipc_file_path(raw: &str, allowed_exts: &[&str]) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
@@ -73,7 +73,10 @@ pub fn sign_pdf_digital_cmd(
     if request.source == CertificateSourceKind::Pkcs12File {
         validate_ipc_file_path(&request.cert_path_or_id, &["pfx", "p12"])?;
     }
-    sign_pdf_digital(&in_pb, &out_pb, &request).map_err(|e| e.to_string())
+    let res = sign_pdf_digital(&in_pb, &out_pb, &request).map_err(|e| e.to_string());
+    // `DigitalSignRequest::drop` zeroizes `pin_or_password` immediately upon drop.
+    drop(request);
+    res
 }
 
 #[tauri::command(async)]
@@ -108,10 +111,8 @@ pub fn list_addons_cmd() -> Vec<AddonStatus> {
 #[tauri::command(async)]
 pub fn install_addon_cmd(id: AddonId, manifest_url: String) -> Result<AddonStatus, String> {
     let trimmed = manifest_url.trim();
-    if !trimmed.is_empty() && !trimmed.starts_with(OFFICIAL_ADDON_MANIFEST_PREFIX) {
-        return Err(format!(
-            "Manifest URL không hợp lệ (chỉ chấp nhận {OFFICIAL_ADDON_MANIFEST_PREFIX})"
-        ));
+    if !trimmed.is_empty() {
+        let _ = validate_official_addon_url(trimmed).map_err(|e| e.to_string())?;
     }
     install_addon_from_manifest(id, trimmed).map_err(|e| e.to_string())
 }
@@ -219,11 +220,17 @@ mod tests {
 
     #[test]
     fn install_addon_cmd_rejects_untrusted_non_empty_manifest_url() {
-        let err = install_addon_cmd(
-            AddonId::OcrVietnamesePack,
-            "https://evil.example.com/manifest.json".to_string(),
-        )
-        .expect_err("untrusted manifest url must fail");
-        assert!(err.contains(OFFICIAL_ADDON_MANIFEST_PREFIX));
+        for bad_url in [
+            "https://evil.example.com/manifest.json",
+            "https://github.com/zun3007/ZunPDF/releases/download/../../../../attacker/repo/releases/download/v1/x.json",
+            "https://github.com/zun3007/ZunPDF/releases/download/addons-v2/addon.json?q=1",
+        ] {
+            let err = install_addon_cmd(AddonId::OcrVietnamesePack, bad_url.to_string())
+                .expect_err("untrusted manifest url must fail");
+            assert!(
+                err.contains("https://github.com/zun3007/ZunPDF/releases/download/"),
+                "unexpected error for {bad_url}: {err}"
+            );
+        }
     }
 }

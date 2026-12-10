@@ -18,7 +18,7 @@ use zunpdf_render_pdfium::{PdfiumActor, embed_invisible_text_layer};
 
 pub use addon::{
     compute_file_sha256_hex, install_addon_from_manifest, list_addon_statuses, resolve_addons_root,
-    resolve_ort_library_path, verify_sha256_file,
+    resolve_ort_library_path, validate_official_addon_url, verify_sha256_file,
 };
 pub use preprocess::{
     TileWindow, deskew_dynamic_deg, estimate_orientation_4way, estimate_skew_angle_deg,

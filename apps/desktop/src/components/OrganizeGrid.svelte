@@ -38,6 +38,7 @@
   let draggingUid = $state<string | null>(null);
   let pendingDrag: { uid: string; startX: number; startY: number } | null = null;
   let saving = $state(false);
+  let showToolsMenu = $state(false);
   let extOpenedDocIds: number[] = [];
   let extTempPaths: string[] = [];
 
@@ -279,7 +280,7 @@
   }
 </script>
 
-<svelte:window onpointermove={handleWindowPointerMove} onpointerup={endPointerDrag} onpointercancel={endPointerDrag} />
+<svelte:window onpointermove={handleWindowPointerMove} onpointerup={endPointerDrag} onpointercancel={endPointerDrag} onkeydown={(e) => { if (e.key === 'Escape') showToolsMenu = false; }} />
 
 {#if doc}
   <section class="organize-workspace" aria-label={i18n.msg.lensOrganize}>
@@ -303,9 +304,18 @@
         <button type="button" class="btn-outline" onclick={() => resetDraft()}><Undo2 size={14} /><span>{i18n.msg.organizeReset}</span></button>
         <button type="button" class="btn-outline" onclick={() => handleInsertPdf()}><FilePlus2 size={14} /><span>{i18n.msg.organizeInsertPdf}</span></button>
         <button type="button" class="btn-outline" onclick={() => handleAddImages()}><ImagePlus size={14} /><span>{i18n.msg.organizeAddImages}</span></button>
-        <button type="button" class="btn-outline" onclick={() => { studio.toolsModalTab = 'watermark'; studio.toolsModalOpen = true; }}><Sparkles size={14} /><span>{i18n.msg.organizeToolsBtn}</span></button>
-        <button type="button" class="btn-outline" onclick={() => (studio.compressModalOpen = true)}><Minimize2 size={14} /><span>{i18n.msg.organizeCompressBtn}</span></button>
-        <button type="button" class="btn-outline" onclick={() => { studio.toolsModalTab = 'export'; studio.toolsModalOpen = true; }}><FileSpreadsheet size={14} /><span>{i18n.msg.organizeExportBtn}</span></button>
+        <div class="tools-menu-wrap">
+          <button type="button" class="btn-outline" aria-expanded={showToolsMenu} onclick={() => (showToolsMenu = !showToolsMenu)}>
+            <Sparkles size={14} /><span>{i18n.msg.organizeToolsBtn}</span>
+          </button>
+          {#if showToolsMenu}
+            <div class="tools-menu-pop">
+              <button type="button" onclick={() => { showToolsMenu = false; studio.toolsModalTab = 'watermark'; studio.toolsModalOpen = true; }}><Sparkles size={14} /><span>{i18n.msg.organizeToolsBtn}</span></button>
+              <button type="button" onclick={() => { showToolsMenu = false; studio.compressModalOpen = true; }}><Minimize2 size={14} /><span>{i18n.msg.organizeCompressBtn}</span></button>
+              <button type="button" onclick={() => { showToolsMenu = false; studio.toolsModalTab = 'export'; studio.toolsModalOpen = true; }}><FileSpreadsheet size={14} /><span>{i18n.msg.organizeExportBtn}</span></button>
+            </div>
+          {/if}
+        </div>
         <button type="button" class="btn-primary" disabled={saving || activeCount === 0} onclick={() => saveSubset(items.filter((i) => !i.deleted), 'organized')}>
           <Save size={14} /><span>{i18n.msg.organizeSave}</span>
         </button>
@@ -367,19 +377,7 @@
               ></canvas>
             </div>
             <div class="card-footer">
-              <button
-                type="button"
-                class="card-title-btn tabular-nums"
-                disabled={Boolean(card.sourcePath)}
-                onclick={() => {
-                  if (!card.sourcePath && doc) {
-                    studio.jumpToPage(card.sourcePageIndex);
-                    studio.setLens('read');
-                  }
-                }}
-              >
-                #{idx + 1} · {card.label}
-              </button>
+            <button type="button" class="card-title-btn tabular-nums" disabled={Boolean(card.sourcePath)} onclick={() => { if (!card.sourcePath && doc) { studio.jumpToPage(card.sourcePageIndex); studio.setLens('read'); } }}>#{idx + 1} · {card.label}</button>
               <div class="card-controls">
                 <button type="button" class="mini-btn" disabled={idx === 0} onclick={() => moveCard(card.uid, -1)} title={i18n.msg.organizeMoveLeft} aria-label={i18n.msg.organizeMoveLeft}><ArrowLeft size={14} /></button>
                 <button type="button" class="mini-btn" disabled={idx === items.length - 1} onclick={() => moveCard(card.uid, 1)} title={i18n.msg.organizeMoveRight} aria-label={i18n.msg.organizeMoveRight}><ArrowRight size={14} /></button>
@@ -436,10 +434,14 @@
   .mini-btn:disabled { opacity: 0.35; cursor: not-allowed; }
   .mini-btn.danger:hover { color: var(--danger); border-color: var(--danger); }
   .btn-outline, .btn-primary { height: 32px; padding: 0 11px; border-radius: 8px; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap; }
-  .btn-outline { border: 1px solid var(--border-strong); background-color: var(--bg-chrome); color: var(--ink); }
+  .btn-outline { border: 1px solid var(--border-control); background-color: var(--bg-chrome); color: var(--ink); }
   .btn-outline:hover { background-color: var(--bg-desk); }
   .btn-primary { border: none; background-color: var(--accent); color: var(--accent-ink); }
   .btn-primary:hover:not(:disabled) { background-color: var(--accent-hover); }
   .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+  .tools-menu-wrap { position: relative; }
+  .tools-menu-pop { position: absolute; right: 0; top: calc(100% + 6px); z-index: 30; min-width: 176px; padding: 6px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-chrome); box-shadow: var(--shadow-float); display: flex; flex-direction: column; gap: 4px; }
+  .tools-menu-pop button { min-height: 32px; padding: 0 10px; border: none; border-radius: 6px; background: transparent; color: var(--ink); font-size: 12px; font-weight: 500; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; text-align: left; }
+  .tools-menu-pop button:hover { background: var(--accent-soft); color: var(--accent); }
   @media (prefers-reduced-motion: reduce) { .page-card { transition: none; } }
 </style>

@@ -24,6 +24,35 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_blocked_ipv4(mapped);
             }
+            let segs = v6.segments();
+            // IPv4-compatible IPv6 (`::w.x.y.z`, first 96 bits zero).
+            if segs[..6] == [0; 6] {
+                let compat = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                );
+                if is_blocked_ipv4(compat) {
+                    return true;
+                }
+            }
+            // 6to4 (`2002::/16`): inspect embedded IPv4 in segments[1..3].
+            if segs[0] == 0x2002 {
+                let embedded = Ipv4Addr::new(
+                    (segs[1] >> 8) as u8,
+                    segs[1] as u8,
+                    (segs[2] >> 8) as u8,
+                    segs[2] as u8,
+                );
+                if is_blocked_ipv4(embedded) {
+                    return true;
+                }
+            }
+            // Teredo (`2001::/32`): block tunnelled IPv6 addresses unconditionally.
+            if segs[0] == 0x2001 && segs[1] == 0x0000 {
+                return true;
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -138,19 +167,56 @@ pub fn validate_safe_url_str(
     let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
         return Err(ZunError::InvalidArgument("URL thiếu giao thức".into()));
     };
-    let scheme = scheme_raw.to_ascii_lowercase();
-    let default_port = match scheme.as_str() {
-        "https" => 443,
-        "http" => 80,
-        other => {
-            return Err(ZunError::InvalidArgument(format!(
-                "Giao thức URL '{other}' không được hỗ trợ"
-            )));
-        }
-    };
-
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (host, port) = split_authority_host_port(&rest[..authority_end], default_port)?;
+    let raw_authority = &rest[..authority_end];
+    if raw_authority.is_empty() || raw_authority.contains('@') {
+        return Err(ZunError::InvalidArgument(
+            "URL không hợp lệ hoặc chứa thông tin xác thực trong authority".to_string(),
+        ));
+    }
+    if raw_authority.contains('%') {
+        return Err(ZunError::InvalidArgument(
+            "URL chứa ký tự mã hóa phần trăm không hợp lệ trong tên máy chủ".into(),
+        ));
+    }
+    if scheme_raw.eq_ignore_ascii_case("http") || scheme_raw.eq_ignore_ascii_case("https") {
+        // Also validate raw authority port syntax cleanly before WHATWG normalization.
+        let _ = split_authority_host_port(raw_authority, 443)?;
+    }
+
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| ZunError::InvalidArgument(format!("URL không hợp lệ: {e}")))?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "https" | "http") {
+        return Err(ZunError::InvalidArgument(format!(
+            "Giao thức URL '{scheme}' không được hỗ trợ"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ZunError::InvalidArgument(
+            "URL không hợp lệ hoặc chứa thông tin xác thực trong authority".to_string(),
+        ));
+    }
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| ZunError::InvalidArgument("URL thiếu tên máy chủ".into()))?;
+    if raw_host.contains('%') {
+        return Err(ZunError::InvalidArgument(
+            "URL chứa ký tự mã hóa phần trăm không hợp lệ trong tên máy chủ".into(),
+        ));
+    }
+    if raw_host.ends_with('.') {
+        return Err(ZunError::InvalidArgument(
+            "Không chấp nhận dấu chấm ở cuối tên máy chủ".into(),
+        ));
+    }
+    let host = strip_ipv6_brackets(raw_host).to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(ZunError::InvalidArgument("URL thiếu tên máy chủ".into()));
+    }
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| ZunError::InvalidArgument("Cổng URL không hợp lệ".into()))?;
     let is_loopback =
         is_exact_loopback_name(&host) || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
 
@@ -178,7 +244,7 @@ pub fn validate_safe_url_str(
         ));
     }
 
-    Ok((trimmed.to_string(), host, port, is_loopback))
+    Ok((parsed.into(), host, port, is_loopback))
 }
 
 /// Resolve `host:port` via system DNS and verify ALL returned IPs are safe (non-private/metadata).
@@ -278,6 +344,10 @@ mod tests {
         for bad in [
             "http://localhost.evil.com/manifest.json",
             "https://[::ffff:169.254.169.254]/latest",
+            "https://[::127.0.0.1]/latest",
+            "https://[2002:7f00:0001::]/latest",
+            "https://[2001::1]/latest",
+            "https://evil%2elocal/latest",
             "https://[fe80::1]/secret",
             "https://[fd00:ec2::254]/latest",
             "https://100.64.0.1/admin",
@@ -285,6 +355,7 @@ mod tests {
             "https://metadata.google.internal./computeMetadata",
             "https://api.example.com./v1",
             "https://user:pass@api.openai.com/v1",
+            "https://@api.openai.com/v1",
             "file:///C:/Windows/System32/calc.exe",
         ] {
             assert!(

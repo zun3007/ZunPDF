@@ -225,9 +225,26 @@ fn validate_packed_print_buffer(frame: &RgbaFrame, bgra_len: usize) -> ZunResult
     Ok((src_w, src_h))
 }
 
-fn spool_single_page(
-    hdc: *mut core::ffi::c_void,
+pub(crate) struct PreparedPrintSheet {
+    bgra: Vec<u8>,
+    src_w: i32,
+    src_h: i32,
+}
+
+fn prepare_sheet_for_device(
     frame: &RgbaFrame,
+    dev_w: i32,
+    dev_h: i32,
+) -> ZunResult<PreparedPrintSheet> {
+    let oriented = orient_frame_for_device(frame, dev_w, dev_h);
+    let bgra = rgba_to_top_down_bgra(&oriented);
+    let (src_w, src_h) = validate_packed_print_buffer(&oriented, bgra.len())?;
+    Ok(PreparedPrintSheet { bgra, src_w, src_h })
+}
+
+fn spool_prepared_page(
+    hdc: *mut core::ffi::c_void,
+    sheet: &PreparedPrintSheet,
     dev_w: i32,
     dev_h: i32,
 ) -> ZunResult<()> {
@@ -237,24 +254,12 @@ fn spool_single_page(
             "Windows StartPage failed".to_string(),
         ));
     }
-    let oriented = orient_frame_for_device(frame, dev_w, dev_h);
-    let bgra = rgba_to_top_down_bgra(&oriented);
-    let (src_w, src_h) = match validate_packed_print_buffer(&oriented, bgra.len()) {
-        Ok(dims) => dims,
-        Err(err) => {
-            // SAFETY: Matches `StartPage(hdc)` to close the spooled page cleanly before returning.
-            unsafe {
-                EndPage(hdc);
-            }
-            return Err(err);
-        }
-    };
-    let (dx, dy, dw, dh) = fit_dest_rect(src_w, src_h, dev_w, dev_h);
+    let (dx, dy, dw, dh) = fit_dest_rect(sheet.src_w, sheet.src_h, dev_w, dev_h);
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>()).unwrap_or(40),
-            biWidth: src_w,
-            biHeight: -src_h,
+            biWidth: sheet.src_w,
+            biHeight: -sheet.src_h,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB,
@@ -266,7 +271,7 @@ fn spool_single_page(
         },
         bmiColors: [RGBQUAD::default()],
     };
-    // SAFETY: `bgra` has `src_w * src_h * 4` bytes matching `bmi`, and `hdc` has an open page.
+    // SAFETY: `sheet.bgra` has `src_w * src_h * 4` bytes matching `bmi`, and `hdc` has an open page.
     let drawn = unsafe {
         StretchDIBits(
             hdc,
@@ -276,9 +281,9 @@ fn spool_single_page(
             dh,
             0,
             0,
-            src_w,
-            src_h,
-            bgra.as_ptr().cast(),
+            sheet.src_w,
+            sheet.src_h,
+            sheet.bgra.as_ptr().cast(),
             &raw const bmi,
             DIB_RGB_COLORS,
             SRCCOPY,
@@ -353,8 +358,17 @@ impl Win32PrintSpooler {
         })
     }
 
+    pub(crate) fn prepare_sheet(&self, frame: &RgbaFrame) -> ZunResult<PreparedPrintSheet> {
+        prepare_sheet_for_device(frame, self.dev_w, self.dev_h)
+    }
+
+    pub(crate) fn write_prepared_sheet(&self, sheet: &PreparedPrintSheet) -> ZunResult<()> {
+        spool_prepared_page(self.guard.0, sheet, self.dev_w, self.dev_h)
+    }
+
     pub(crate) fn write_sheet(&self, frame: &RgbaFrame) -> ZunResult<()> {
-        spool_single_page(self.guard.0, frame, self.dev_w, self.dev_h)
+        let prepared = self.prepare_sheet(frame)?;
+        self.write_prepared_sheet(&prepared)
     }
 }
 
@@ -372,9 +386,21 @@ pub fn print_frames_gdi(
     }
     let spooler = Win32PrintSpooler::start(printer_name, doc_title)?;
     let copy_count = copies.clamp(1, 999);
-    for _ in 0..copy_count {
+    if copy_count == 1 {
         for frame in frames {
             spooler.write_sheet(frame)?;
+        }
+        return Ok(());
+    }
+    let mut prepared_sheets = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let prepared = spooler.prepare_sheet(frame)?;
+        spooler.write_prepared_sheet(&prepared)?;
+        prepared_sheets.push(prepared);
+    }
+    for _ in 1..copy_count {
+        for sheet in &prepared_sheets {
+            spooler.write_prepared_sheet(sheet)?;
         }
     }
     Ok(())

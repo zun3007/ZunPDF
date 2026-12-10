@@ -1,6 +1,6 @@
 //! Native ISO 32000-1 non-destructive PDF annotations (`Highlight`, `Underline`, `StickyNote`, `FreeText`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
@@ -213,7 +213,6 @@ fn build_freetext_ap_xobject(
     pdfium: &Pdfium,
     dst: &mut Document,
     spec: &AnnotationSpec,
-    id_map: &mut HashMap<ObjectId, ObjectId>,
 ) -> ZunResult<ObjectId> {
     let (left, bottom, right, top) = normalize_rect(spec.rect, 24.0)?;
     let width = (right - left).max(24.0);
@@ -292,6 +291,8 @@ fn build_freetext_ap_xobject(
         .get_page_resources(page_id)
         .map_err(|err| ZunError::Structural(format!("FreeText AP resources failed: {err}")))?;
 
+    // Use a fresh ObjectId remapping per `tmp` Document so font subsets never collide across items.
+    let mut id_map: HashMap<ObjectId, ObjectId> = HashMap::new();
     let mut form_dict = Dictionary::new();
     form_dict.set("Type", Object::Name(b"XObject".to_vec()));
     form_dict.set("Subtype", Object::Name(b"Form".to_vec()));
@@ -302,7 +303,12 @@ fn build_freetext_ap_xobject(
     if let Some(res_dict) = res_opt {
         form_dict.set(
             "Resources",
-            clone_object_graph(&src, dst, &Object::Dictionary(res_dict.clone()), id_map),
+            clone_object_graph(
+                &src,
+                dst,
+                &Object::Dictionary(res_dict.clone()),
+                &mut id_map,
+            ),
         );
     }
     let mut stream = Stream::new(form_dict, raw_content);
@@ -310,11 +316,29 @@ fn build_freetext_ap_xobject(
     Ok(dst.add_object(Object::Stream(stream)))
 }
 
+fn resolve_annots_array(doc: &Document, page_dict: &Dictionary) -> Vec<ObjectId> {
+    let Ok(annots_obj) = page_dict.get(b"Annots") else {
+        return Vec::new();
+    };
+    let resolved = match annots_obj {
+        Object::Array(arr) => Some(arr),
+        Object::Reference(arr_id) => match doc.get_object(*arr_id) {
+            Ok(Object::Array(arr)) => Some(arr),
+            _ => None,
+        },
+        _ => None,
+    };
+    resolved
+        .map(|arr| arr.iter().filter_map(|o| o.as_reference().ok()).collect())
+        .unwrap_or_default()
+}
+
 fn inject_freetext_cos_fallbacks(
     pdfium: &Pdfium,
     raw_bytes: &[u8],
     password: Option<&str>,
     specs: &[AnnotationSpec],
+    pre_existing_counts: &BTreeMap<u32, usize>,
 ) -> ZunResult<Vec<u8>> {
     let freetext_specs: Vec<&AnnotationSpec> = specs
         .iter()
@@ -327,7 +351,7 @@ fn inject_freetext_cos_fallbacks(
     let passwords: Vec<&str> = password.into_iter().collect();
     let mut doc = load_document_tolerant_bytes(raw_bytes, "annotations.pdf", &passwords)?.doc;
     let pages = doc.get_pages();
-    let mut ap_cache_map: HashMap<ObjectId, ObjectId> = HashMap::new();
+    let mut injected_ids: HashSet<ObjectId> = HashSet::new();
 
     for spec in freetext_specs {
         let Some(&page_id) = pages.get(&(spec.page_index + 1)) else {
@@ -336,15 +360,17 @@ fn inject_freetext_cos_fallbacks(
         let Ok(page_dict) = doc.get_dictionary(page_id).cloned() else {
             continue;
         };
-        let Ok(Object::Array(annots)) = page_dict.get(b"Annots").cloned() else {
-            continue;
-        };
-        // Locate earliest matching FreeText annotation lacking an explicit `/AP` in forward order.
+        let skip_count = pre_existing_counts
+            .get(&spec.page_index)
+            .copied()
+            .unwrap_or(0);
+        let annots = resolve_annots_array(&doc, &page_dict);
+        // Locate earliest newly-added FreeText annotation lacking an explicit `/AP` in forward order.
         let mut target_id = None;
-        for item in &annots {
-            let Ok(aid) = item.as_reference() else {
+        for aid in annots.into_iter().skip(skip_count) {
+            if injected_ids.contains(&aid) {
                 continue;
-            };
+            }
             let Ok(dict) = doc.get_dictionary(aid) else {
                 continue;
             };
@@ -357,7 +383,8 @@ fn inject_freetext_cos_fallbacks(
             }
         }
         if let Some(aid) = target_id {
-            let ap_id = build_freetext_ap_xobject(pdfium, &mut doc, spec, &mut ap_cache_map)?;
+            injected_ids.insert(aid);
+            let ap_id = build_freetext_ap_xobject(pdfium, &mut doc, spec)?;
             if let Ok(Object::Dictionary(dict)) = doc.get_object_mut(aid) {
                 let mut ap_dict = Dictionary::new();
                 ap_dict.set("N", Object::Reference(ap_id));
@@ -409,12 +436,14 @@ pub fn apply_annotations_native(
         touched_pages.insert(spec.page_index);
     }
 
+    let mut pre_existing_counts: BTreeMap<u32, usize> = BTreeMap::new();
     for (page_idx, items) in by_page {
         let idx_i32 = i32::try_from(page_idx).unwrap_or(0);
         let mut page = doc
             .pages()
             .get(idx_i32)
             .map_err(|err| ZunError::PdfOpen(format!("Page load failed: {err}")))?;
+        pre_existing_counts.insert(page_idx, page.annotations().len());
         for spec in items {
             add_single_annotation(&mut page, spec)?;
         }
@@ -425,7 +454,8 @@ pub fn apply_annotations_native(
         .map_err(|err| ZunError::PdfOpen(format!("save_to_bytes failed: {err}")))?;
     drop(doc);
 
-    let with_ap = inject_freetext_cos_fallbacks(pdfium, &raw_bytes, password, specs)?;
+    let with_ap =
+        inject_freetext_cos_fallbacks(pdfium, &raw_bytes, password, specs, &pre_existing_counts)?;
     let final_bytes = maybe_reencrypt_source(with_ap, input, password)?;
     write_bytes_atomic(&final_bytes, output)?;
 
@@ -442,18 +472,21 @@ mod tests {
     use crate::loader::bind_pdfium;
     use zunpdf_core::SafetyPolicy;
 
-    fn collect_freetext_ap_streams(
-        cos: &Document,
-        annots: &[Object],
-    ) -> Vec<(ObjectId, Vec<f32>, Vec<u8>)> {
+    struct FreeTextApInfo {
+        ap_id: ObjectId,
+        bbox: Vec<f32>,
+        content: Vec<u8>,
+        font_ids: Vec<ObjectId>,
+    }
+
+    fn collect_freetext_ap_streams(cos: &Document, annots: &[ObjectId]) -> Vec<FreeTextApInfo> {
         let mut out = Vec::new();
-        for item in annots {
-            let aid = item.as_reference().expect("annot ref");
+        for &aid in annots {
             let dict = cos.get_dictionary(aid).expect("annot dict");
             let is_ft = dict
                 .get(b"Subtype")
                 .is_ok_and(|s| matches!(s, Object::Name(n) if n == b"FreeText"));
-            if !is_ft {
+            if !is_ft || !dict.has(b"AP") {
                 continue;
             }
             let ap_dict = dict
@@ -480,36 +513,71 @@ mod tests {
                     other => panic!("unexpected BBox item: {other:?}"),
                 })
                 .collect();
+            let mut font_ids = Vec::new();
+            if let Ok(res_obj) = ap_stream.dict.get(b"Resources") {
+                let res_dict = match res_obj {
+                    Object::Dictionary(d) => Some(d),
+                    Object::Reference(id) => cos.get_dictionary(*id).ok(),
+                    _ => None,
+                };
+                if let Some(res) = res_dict
+                    && let Ok(font_obj) = res.get(b"Font")
+                {
+                    let font_dict = match font_obj {
+                        Object::Dictionary(d) => Some(d),
+                        Object::Reference(id) => cos.get_dictionary(*id).ok(),
+                        _ => None,
+                    };
+                    if let Some(fd) = font_dict {
+                        for (_, v) in fd {
+                            if let Ok(fid) = v.as_reference() {
+                                assert!(
+                                    cos.get_dictionary(fid).is_ok(),
+                                    "embedded AP Font {fid:?} must exist"
+                                );
+                                font_ids.push(fid);
+                            }
+                        }
+                    }
+                }
+            }
             let decompressed = ap_stream
                 .decompressed_content()
                 .unwrap_or_else(|_| ap_stream.content.clone());
             assert_ne!(decompressed, [] as [u8; 0]);
-            out.push((ap_id, bbox, decompressed));
+            out.push(FreeTextApInfo {
+                ap_id,
+                bbox,
+                content: decompressed,
+                font_ids,
+            });
         }
         out
     }
 
-    #[test]
-    fn native_annotations_round_trip_highlight_underline_note_and_vietnamese_freetext() {
-        let Ok(pdfium) = bind_pdfium() else {
-            return;
-        };
-        let dir = std::env::temp_dir().join(format!("zunpdf_annot_rt_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let src = dir.join("src.pdf");
-        let dst = dir.join("annotated.pdf");
-
-        let mut doc = pdfium.create_new_pdf().expect("create pdf");
-        {
-            let _ = doc
-                .pages_mut()
-                .create_page_at_start(PdfPagePaperSize::a4())
-                .expect("a4 page");
+    fn seed_preexisting_apless_freetext(src: &Path) {
+        let mut seed_cos = lopdf::Document::load(src).expect("load seed");
+        let seed_page_id = *seed_cos.get_pages().get(&1).expect("seed page 1");
+        let mut pre_ft = Dictionary::new();
+        pre_ft.set("Type", Object::Name(b"Annot".to_vec()));
+        pre_ft.set("Subtype", Object::Name(b"FreeText".to_vec()));
+        pre_ft.set(
+            "Rect",
+            Object::Array(vec![72.into(), 380.into(), 220.into(), 410.into()]),
+        );
+        pre_ft.set("Contents", Object::string_literal("Existing AP-less note"));
+        let pre_ft_id = seed_cos.add_object(Object::Dictionary(pre_ft));
+        let annots_arr_id = seed_cos.add_object(Object::Array(vec![Object::Reference(pre_ft_id)]));
+        if let Ok(Object::Dictionary(pdict)) = seed_cos.get_object_mut(seed_page_id) {
+            pdict.set("Annots", Object::Reference(annots_arr_id));
         }
-        doc.save_to_file(&src).expect("save src");
-        drop(doc);
+        seed_cos
+            .save(src)
+            .expect("save seed with pre-existing FreeText");
+    }
 
-        let specs = vec![
+    fn sample_annotation_specs() -> Vec<AnnotationSpec> {
+        vec![
             AnnotationSpec {
                 page_index: 0,
                 kind: AnnotationKind::Highlight,
@@ -552,10 +620,34 @@ mod tests {
                 rect: [72.0, 470.0, 380.0, 520.0],
                 color_rgb: [37, 99, 235],
                 opacity: 1.0,
-                contents: "Điều khoản thanh toán đợt 2 — Đã đối chiếu".to_string(),
+                contents: "Điều khoản ư ơ ă â đ — Xác nhận quý IV".to_string(),
                 author: "Tài chính".to_string(),
             },
-        ];
+        ]
+    }
+
+    #[test]
+    fn native_annotations_round_trip_highlight_underline_note_and_vietnamese_freetext() {
+        let Ok(pdfium) = bind_pdfium() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("zunpdf_annot_rt_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("src.pdf");
+        let dst = dir.join("annotated.pdf");
+
+        let mut doc = pdfium.create_new_pdf().expect("create pdf");
+        {
+            let _ = doc
+                .pages_mut()
+                .create_page_at_start(PdfPagePaperSize::a4())
+                .expect("a4 page");
+        }
+        doc.save_to_file(&src).expect("save src");
+        drop(doc);
+        seed_preexisting_apless_freetext(&src);
+
+        let specs = sample_annotation_specs();
 
         let receipt =
             apply_annotations_native(&pdfium, &src, None, &specs, &dst).expect("apply annotations");
@@ -564,7 +656,7 @@ mod tests {
 
         let loaded = pdfium.load_pdf_from_file(&dst, None).expect("reopen");
         let page = loaded.pages().get(0).expect("page 0");
-        assert_eq!(page.annotations().len(), 5);
+        assert_eq!(page.annotations().len(), 6);
         let frame = crate::render::render_page_rgba(&page, 144.0, &SafetyPolicy::default())
             .expect("render annotated page");
         assert!(
@@ -577,19 +669,31 @@ mod tests {
         let cos = lopdf::Document::load(&dst).expect("lopdf load");
         let page_id = *cos.get_pages().get(&1).expect("cos page 1");
         let page_dict = cos.get_dictionary(page_id).expect("page dict");
-        let Ok(Object::Array(annots)) = page_dict.get(b"Annots") else {
-            panic!("missing Annots array");
-        };
-        assert_eq!(annots.len(), 5);
-        let freetext_ap_streams = collect_freetext_ap_streams(&cos, annots);
+        let annots = resolve_annots_array(&cos, page_dict);
+        assert_eq!(annots.len(), 6);
+        let pre_dict = cos.get_dictionary(annots[0]).expect("pre-existing annot");
+        assert!(
+            !pre_dict.has(b"AP"),
+            "pre-existing AP-less FreeText must never be overwritten"
+        );
+        let freetext_ap_streams = collect_freetext_ap_streams(&cos, &annots[1..]);
         assert_eq!(freetext_ap_streams.len(), 2);
-        assert_ne!(freetext_ap_streams[0].0, freetext_ap_streams[1].0);
-        assert_ne!(freetext_ap_streams[0].2, freetext_ap_streams[1].2);
+        assert_ne!(freetext_ap_streams[0].ap_id, freetext_ap_streams[1].ap_id);
+        assert_ne!(
+            freetext_ap_streams[0].content,
+            freetext_ap_streams[1].content
+        );
+        assert_ne!(freetext_ap_streams[0].font_ids, [] as [ObjectId; 0]);
+        assert_ne!(freetext_ap_streams[1].font_ids, [] as [ObjectId; 0]);
+        assert_ne!(
+            freetext_ap_streams[0].font_ids, freetext_ap_streams[1].font_ids,
+            "distinct FreeText items must not share embedded Font ObjectIds"
+        );
         // Verify forward-order pairing: first FreeText (268x60) then second FreeText (308x50).
-        assert!((freetext_ap_streams[0].1[2] - 268.0).abs() < 0.5);
-        assert!((freetext_ap_streams[0].1[3] - 60.0).abs() < 0.5);
-        assert!((freetext_ap_streams[1].1[2] - 308.0).abs() < 0.5);
-        assert!((freetext_ap_streams[1].1[3] - 50.0).abs() < 0.5);
+        assert!((freetext_ap_streams[0].bbox[2] - 268.0).abs() < 0.5);
+        assert!((freetext_ap_streams[0].bbox[3] - 60.0).abs() < 0.5);
+        assert!((freetext_ap_streams[1].bbox[2] - 308.0).abs() < 0.5);
+        assert!((freetext_ap_streams[1].bbox[3] - 50.0).abs() < 0.5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

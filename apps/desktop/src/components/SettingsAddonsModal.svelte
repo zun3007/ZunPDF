@@ -241,7 +241,7 @@
   .about-strip { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 9px; border: 1px solid var(--border); background: var(--bg-desk); }
   .about-logo { border-radius: 8px; object-fit: contain; }
   .about-copy { flex: 1; display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; }
-  .about-copy span { font-size: 11.5px; color: var(--accent); }
+  .about-copy span { font-size: 12px; color: var(--accent); }
   .pref-group { display: flex; flex-direction: column; gap: 8px; }
   .toggle-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer; }
   .toggle-row span { display: inline-flex; align-items: center; gap: 5px; }
@@ -251,12 +251,12 @@
   .addon-card { padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-desk); display: flex; flex-direction: column; gap: 6px; }
   .addon-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px; }
   .addon-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
-  .addon-badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--bg-chrome); color: var(--ink-muted); }
+  .addon-badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--bg-chrome); color: var(--ink-muted); }
   .addon-badge.ok { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-  .addon-note { margin: 0; font-size: 11.5px; color: var(--ink-muted); }
+  .addon-note { margin: 0; font-size: 12px; color: var(--ink-muted); }
   .adv-details { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; background: var(--bg-desk); }
-  .adv-details summary { font-size: 11.5px; font-weight: 600; color: var(--ink-muted); cursor: pointer; }
-  .adv-body { margin-top: 8px; display: flex; flex-direction: column; gap: 7px; }
+  .adv-details summary { font-size: 12px; font-weight: 600; color: var(--ink-muted); cursor: pointer; }
+  .adv-body { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
   .addon-install-row { display: flex; gap: 8px; }
   .field-in { flex: 1; height: 30px; padding: 0 9px; border: 1px solid var(--border-control); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); font-size: 12px; }
   .btn-outline, .btn-soft { height: 30px; padding: 0 11px; border-radius: 7px; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap; }

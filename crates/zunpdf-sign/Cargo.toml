@@ -17,6 +17,7 @@ sha2 = "0.10"
 tokio = { workspace = true }
 underskrift = { version = "0.1.4", default-features = false, features = ["verify", "visual", "inspect", "tsp", "ltv"] }
 x509-cert = "0.2"
+zeroize = "1"
 zunpdf-core = { path = "../zunpdf-core" }
 zunpdf-struct = { path = "../zunpdf-struct" }
 

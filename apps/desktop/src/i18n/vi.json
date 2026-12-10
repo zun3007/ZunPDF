@@ -280,7 +280,7 @@
   "addonOcrDesc": "Gói tải tự động (~57 MB) — nhận dạng chữ tiếng Việt trên bản scan ngay trên máy.",
   "addonFormsName": "Mô-đun biểu mẫu tương tác nâng cao",
   "addonFormsReady": "Đã cài đặt — khởi động lại ZunPDF để kích hoạt biểu mẫu động.",
-  "addonFormsDesc": "Gói tải tự động (~31 MB) — hỗ trợ biểu mẫu điền và tính toán tự động.",
+  "addonFormsDesc": "Gói tải tự động (~12.7 MB) — hỗ trợ biểu mẫu điền và tính toán tự động.",
   "addonManifestPlaceholder": "Dán địa chỉ gói mở rộng đã xác thực...",
   "addonInstallBtn": "Cài đặt",
   "addonInstalledOk": "Đã cài đặt gói mở rộng thành công.",
@@ -328,5 +328,6 @@
   "searchNextMatch": "Kết quả tiếp theo",
   "pageJumpLabel": "Nhập số trang để chuyển tới",
   "printInvalidRange": "Vùng trang chưa hợp lệ (ví dụ: 1-3, 5).",
-  "dropPdfOverlay": "Thả tệp PDF vào đây để mở ngay"
+  "dropPdfOverlay": "Thả tệp PDF vào đây để mở ngay",
+  "renderErrorPage": "Không hiển thị được trang {page}"
 }

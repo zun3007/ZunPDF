@@ -56,7 +56,7 @@
       color_rgb: studio.annotateColorRgb,
       opacity: kind === 'Highlight' ? 0.42 : 1.0,
       contents: kind === 'StickyNote' || kind === 'FreeText' ? i18n.msg.annotateDefaultNoteText : '',
-      author: 'ZunPDF',
+      author: studio.annotAuthor,
     });
   }
 
@@ -94,7 +94,7 @@
 </script>
 
 {#if doc && studio.activeLens === 'annotate'}
-  <aside class="annot-drawer" aria-label={i18n.msg.lensAnnotate}>
+  <aside id="lens-panel-annotate" class="annot-drawer" aria-label={i18n.msg.lensAnnotate}>
     <div class="drawer-head">
       <div class="top-tabs" role="tablist" use:rovingTabs>
         <button

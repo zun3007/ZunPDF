@@ -6,13 +6,7 @@
   import { listPrinters, printDocument } from '../lib/ipc';
   import { studio } from '../lib/store.svelte';
   import { validatePageRangeSpec } from '../lib/viewport_math';
-  import type {
-    PrintNUp,
-    PrintOptions,
-    PrintPageSubset,
-    PrintScaleMode,
-    PrinterInfo,
-  } from '../lib/types';
+  import type { PrintNUp, PrintOptions, PrintPageSubset, PrintScaleMode, PrinterInfo } from '../lib/types';
 
   let dialogEl = $state<HTMLDialogElement | null>(null);
   let selectEl = $state<HTMLSelectElement | null>(null);
@@ -309,6 +303,14 @@
     grid-template-columns: 220px 1fr;
     gap: 16px;
     padding: 16px;
+    max-height: 85vh;
+    overflow-y: auto;
+  }
+
+  @media (max-width: 640px) {
+    .dialog-body {
+      grid-template-columns: 1fr;
+    }
   }
 
   .preview-col {
@@ -433,15 +435,6 @@
     cursor: pointer;
   }
 
-  .btn-accent {
-    border: none;
-    background-color: var(--accent);
-    color: var(--accent-ink);
-  }
-
-  .btn-outline {
-    border: 1px solid var(--border-control);
-    background: transparent;
-    color: var(--ink);
-  }
+  .btn-accent { border: none; background-color: var(--accent); color: var(--accent-ink); }
+  .btn-outline { border: 1px solid var(--border-control); background: transparent; color: var(--ink); }
 </style>

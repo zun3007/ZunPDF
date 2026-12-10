@@ -119,7 +119,7 @@
         color_rgb: studio.annotateColorRgb,
         opacity: 1.0,
         contents: i18n.msg.annotateDefaultNoteText,
-        author: 'ZunPDF',
+        author: studio.annotAuthor,
       });
       return;
     }
@@ -140,7 +140,7 @@
         color_rgb: studio.annotateColorRgb,
         opacity: studio.annotateMode === 'Highlight' ? 0.42 : 1.0,
         contents: studio.annotateMode === 'FreeText' ? i18n.msg.annotateDefaultNoteText : '',
-        author: 'ZunPDF',
+        author: studio.annotAuthor,
       });
     }
   }

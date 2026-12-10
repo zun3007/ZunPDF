@@ -317,25 +317,25 @@
   .section-head { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; }
   .block-title { font-size: 12.5px; }
   .sig-list { display: flex; flex-direction: column; gap: 6px; }
-  .sig-card { padding: 8px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg-chrome); font-size: 11.5px; }
+  .sig-card { padding: 8px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg-chrome); font-size: 12px; }
   .sig-card.ok { border-color: var(--accent); background: var(--accent-soft); }
   .sig-card.warn { border-color: var(--warn-ink); background: var(--warn-soft); }
   .sig-card.bad { border-color: var(--danger); background: var(--danger-soft); }
   .sig-top { display: flex; align-items: center; gap: 6px; font-weight: 600; }
   .sig-signer { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .sig-meta { color: var(--ink-muted); font-size: 11px; margin-top: 2px; }
-  .sig-note { margin-top: 3px; font-size: 11px; }
-  .empty-msg { margin: 0; font-size: 11.5px; color: var(--ink-muted); }
-  .src-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-  .src-btn { height: 28px; padding: 0 6px; white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: 5px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-chrome); color: var(--ink-muted); font-size: 11px; font-weight: 600; cursor: pointer; }
+  .sig-meta { color: var(--ink-muted); font-size: 12px; margin-top: 2px; }
+  .sig-note { margin-top: 3px; font-size: 12px; }
+  .empty-msg { margin: 0; font-size: 12px; color: var(--ink-muted); }
+  .src-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .src-btn { height: 28px; padding: 0 6px; white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: 5px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-chrome); color: var(--ink-muted); font-size: 12px; font-weight: 600; cursor: pointer; }
   .src-btn.selected { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
-  .mini-btn { height: 26px; padding: 0 8px; border: 1px solid var(--border-control); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); font-size: 11.5px; display: inline-flex; align-items: center; justify-content: center; gap: 5px; cursor: pointer; }
+  .mini-btn { height: 26px; padding: 0 8px; border: 1px solid var(--border-control); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); font-size: 12px; display: inline-flex; align-items: center; justify-content: center; gap: 5px; cursor: pointer; }
   .mini-btn.wide, .pick-btn { width: 100%; height: 30px; }
   .pick-btn { border: 1px dashed var(--border-control); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); font-size: 12px; cursor: pointer; }
-  .cert-list { display: flex; flex-direction: column; gap: 6px; max-height: 120px; overflow-y: auto; }
-  .cert-item { padding: 6px 8px; border: 1px solid var(--border-control); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); text-align: left; display: flex; flex-direction: column; gap: 2px; font-size: 11.5px; cursor: pointer; }
+  .cert-list { display: flex; flex-direction: column; gap: 8px; max-height: 120px; overflow-y: auto; }
+  .cert-item { padding: 6px 8px; border: 1px solid var(--border-control); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); text-align: left; display: flex; flex-direction: column; gap: 2px; font-size: 12px; cursor: pointer; }
   .cert-item.picked { border-color: var(--accent); background: var(--accent-soft); }
-  .cert-item span { font-size: 10.5px; color: var(--ink-muted); }
+  .cert-item span { font-size: 12px; color: var(--ink-muted); }
   .field-in { width: 100%; height: 30px; padding: 0 9px; border: 1px solid var(--border-control); border-radius: 6px; background: var(--bg-chrome); color: var(--ink); font-size: 12px; }
   .btn-sign { height: 32px; border: none; border-radius: 7px; background: var(--accent); color: var(--accent-ink); font-size: 12.5px; font-weight: 600; cursor: pointer; }
   .btn-sign:disabled { opacity: 0.5; cursor: not-allowed; }

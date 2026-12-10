@@ -12,13 +12,17 @@
   aria-label={i18n.msg.appName}
 >
   <div class="tabs-scroll" data-tauri-drag-region>
-    <div class="tabs-list" role="tablist" aria-label={i18n.msg.homeTitle} use:rovingTabs>
+    <div
+      class="tabs-list"
+      role="group"
+      aria-label={i18n.msg.homeTitle}
+      use:rovingTabs={{ itemSelector: '.tab-home, .doc-tab-select' }}
+    >
       <button
         type="button"
-        role="tab"
         class="tab-home"
         class:active={studio.activeTabId === 'home'}
-        aria-selected={studio.activeTabId === 'home'}
+        aria-current={studio.activeTabId === 'home' ? 'page' : undefined}
         tabindex={studio.activeTabId === 'home' ? 0 : -1}
         onclick={() => (studio.activeTabId = 'home')}
         title={i18n.msg.homeTitle}
@@ -41,9 +45,8 @@
         >
           <button
             type="button"
-            role="tab"
             class="doc-tab-select"
-            aria-selected={studio.activeTabId === tab.tabId}
+            aria-current={studio.activeTabId === tab.tabId ? 'page' : undefined}
             tabindex={studio.activeTabId === tab.tabId ? 0 : -1}
             onclick={() => (studio.activeTabId = tab.tabId)}
             title={tab.title}

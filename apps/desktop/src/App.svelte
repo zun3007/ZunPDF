@@ -201,7 +201,7 @@
 
   <main class="studio-workspace">
     {#if studio.activeDoc}
-      <div class="organize-host" hidden={studio.activeLens !== 'organize'}>
+      <div id="lens-panel-organize" class="organize-host" hidden={studio.activeLens !== 'organize'}>
         <OrganizeGrid />
       </div>
       {#if studio.activeLens !== 'organize'}

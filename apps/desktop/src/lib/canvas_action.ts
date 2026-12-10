@@ -1,3 +1,4 @@
+import { i18n } from '../i18n/index.svelte';
 import { renderPageBitmap } from './ipc';
 
 export interface PageCanvasParams {
@@ -69,7 +70,11 @@ export function pageCanvasAction(canvas: HTMLCanvasElement, params: PageCanvasPa
         ctx.fillStyle = '#991b1b';
         ctx.font = '600 13px sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText(`Render error (page ${p.pageIndex + 1})`, canvas.width / 2, canvas.height / 2);
+        ctx.fillText(
+          i18n.format(i18n.msg.renderErrorPage, { page: p.pageIndex + 1 }),
+          canvas.width / 2,
+          canvas.height / 2,
+        );
       }
     }
   }

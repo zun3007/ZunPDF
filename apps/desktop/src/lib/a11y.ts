@@ -107,20 +107,24 @@ export function modalDialog(node: HTMLElement, options: ModalDialogOptions = { o
 
 export interface RovingTabsOptions {
   orientation?: 'horizontal' | 'vertical';
+  itemSelector?: string;
 }
 
-/** WAI-ARIA roving tabindex/arrow navigation across `[role="tab"]` or toolbar action items. */
+/** WAI-ARIA roving tabindex/arrow navigation across `[role="tab"]`, explicit items, or toolbar buttons. */
 export function rovingTabs(node: HTMLElement, options: RovingTabsOptions = {}) {
   let orientation = options.orientation ?? 'horizontal';
+  let itemSelector = options.itemSelector;
 
   function handleKeydown(event: KeyboardEvent): void {
     const prevKey = orientation === 'vertical' ? 'ArrowUp' : 'ArrowLeft';
     const nextKey = orientation === 'vertical' ? 'ArrowDown' : 'ArrowRight';
     if (![prevKey, nextKey, 'Home', 'End'].includes(event.key)) return;
 
-    const selector = node.querySelector('[role="tab"]')
-      ? '[role="tab"]:not([disabled])'
-      : 'button:not([disabled])';
+    const selector =
+      itemSelector ??
+      (node.querySelector('[role="tab"]')
+        ? '[role="tab"]:not([disabled])'
+        : 'button:not([disabled])');
     const tabs = Array.from(node.querySelectorAll<HTMLElement>(selector)).filter(
       (el) => el.offsetParent !== null,
     );
@@ -148,6 +152,7 @@ export function rovingTabs(node: HTMLElement, options: RovingTabsOptions = {}) {
   return {
     update(next: RovingTabsOptions = {}) {
       orientation = next.orientation ?? 'horizontal';
+      itemSelector = next.itemSelector;
     },
     destroy() {
       node.removeEventListener('keydown', handleKeydown);

@@ -90,12 +90,14 @@
   <aside class="side-rail">
     <div class="rail-tabs" role="tablist" use:rovingTabs>
       <button
+        id="rail-tab-thumbs"
         type="button"
         role="tab"
         tabindex={studio.sideRailTab === 'thumbs' ? 0 : -1}
         class="rail-tab"
         class:selected={studio.sideRailTab === 'thumbs'}
         aria-selected={studio.sideRailTab === 'thumbs'}
+        aria-controls={studio.sideRailTab === 'thumbs' ? 'rail-panel-thumbs' : undefined}
         onclick={() => setRailTab('thumbs')}
         title={i18n.msg.railThumbs}
       >
@@ -103,12 +105,14 @@
         <span>{i18n.msg.railThumbs}</span>
       </button>
       <button
+        id="rail-tab-toc"
         type="button"
         role="tab"
         tabindex={studio.sideRailTab === 'toc' ? 0 : -1}
         class="rail-tab"
         class:selected={studio.sideRailTab === 'toc'}
         aria-selected={studio.sideRailTab === 'toc'}
+        aria-controls={studio.sideRailTab === 'toc' ? 'rail-panel-toc' : undefined}
         onclick={() => setRailTab('toc')}
         title={i18n.msg.railToc}
       >
@@ -116,12 +120,14 @@
         <span>{i18n.msg.railToc}</span>
       </button>
       <button
+        id="rail-tab-search"
         type="button"
         role="tab"
         tabindex={studio.sideRailTab === 'search' ? 0 : -1}
         class="rail-tab"
         class:selected={studio.sideRailTab === 'search'}
         aria-selected={studio.sideRailTab === 'search'}
+        aria-controls={studio.sideRailTab === 'search' ? 'rail-panel-search' : undefined}
         onclick={() => setRailTab('search')}
         title={i18n.msg.railSearch}
       >
@@ -130,12 +136,14 @@
       </button>
       {#if hasLayers}
         <button
+          id="rail-tab-layers"
           type="button"
           role="tab"
           tabindex={studio.sideRailTab === 'layers' ? 0 : -1}
           class="rail-tab"
           class:selected={studio.sideRailTab === 'layers'}
           aria-selected={studio.sideRailTab === 'layers'}
+          aria-controls={studio.sideRailTab === 'layers' ? 'rail-panel-layers' : undefined}
           onclick={() => setRailTab('layers')}
           title={i18n.msg.railLayers}
         >
@@ -146,6 +154,9 @@
     </div>
 
     <div
+      id={`rail-panel-${studio.sideRailTab}`}
+      role="tabpanel"
+      aria-labelledby={`rail-tab-${studio.sideRailTab}`}
       class="rail-body"
       bind:this={railBodyEl}
       bind:clientHeight={railClientH}
@@ -364,7 +375,7 @@
     background-color: var(--bg-paper); box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12); filter: var(--paper-filter);
   }
   .thumb-num { font-size: 12px; color: var(--ink-muted); }
-  .toc-list, .layers-list { display: flex; flex-direction: column; gap: 4px; }
+  .toc-list, .layers-list { display: flex; flex-direction: column; gap: 8px; }
 
   .toc-row {
     width: 100%; padding: 8px 12px; border: none; border-radius: 6px; background: transparent;
@@ -374,7 +385,7 @@
   .toc-row:hover, .layer-row:hover { background-color: var(--bg-desk); }
   .toc-title { flex: 1; line-height: 1.35; }
   .toc-page { font-size: 12px; color: var(--ink-muted); }
-  .search-form { display: flex; gap: 4px; margin-bottom: 8px; }
+  .search-form { display: flex; gap: 8px; margin-bottom: 8px; }
   .search-input {
     flex: 1; min-width: 0; height: 30px; padding: 0 8px; border: 1px solid var(--border-control);
     border-radius: 6px; background-color: var(--bg-desk); color: var(--ink); font-size: 12px;
@@ -393,7 +404,7 @@
   .hit-snippet { font-size: 12px; color: var(--ink-muted); line-height: 1.35; }
   .match-case-row { display: flex; align-items: center; gap: 6px; padding: 0 4px 6px; font-size: 12px; color: var(--ink-muted); cursor: pointer; }
   .search-nav-row { display: flex; align-items: center; justify-content: space-between; padding: 4px 6px; }
-  .search-nav-btns { display: inline-flex; gap: 4px; }
+  .search-nav-btns { display: inline-flex; gap: 8px; }
   .nav-step-btn { width: 28px; height: 28px; border: 1px solid var(--border-control); border-radius: 6px; background: var(--bg-desk); color: var(--ink); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
   .search-hit.active { border-color: var(--accent); background-color: var(--accent-soft); }
   .layers-head { display: flex; flex-direction: column; gap: 6px; margin-bottom: 6px; }

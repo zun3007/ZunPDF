@@ -18,6 +18,7 @@ const ENV_PDFIUM_V8_PATH: &str = "ZUNPDF_PDFIUM_V8_PATH";
 const MAX_MANIFEST_BYTES: u64 = 512 * 1024;
 const MAX_ADDON_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const OFFICIAL_ADDON_PREFIX: &str = "https://github.com/zun3007/ZunPDF/releases/download/";
+const OFFICIAL_ADDON_PATH_PREFIX: &str = "/zun3007/ZunPDF/releases/download/";
 
 pub const OCR_REQUIRED_FILES: &[&str] = &[
     "onnxruntime.dll",
@@ -27,7 +28,7 @@ pub const OCR_REQUIRED_FILES: &[&str] = &[
     "model_meta.json",
 ];
 
-const OCR_MODEL_FILES: &[&str] = &["det.onnx", "rec_vi.onnx", "dict_vi.txt"];
+const OCR_MODEL_FILES: &[&str] = &["det.onnx", "rec_vi.onnx", "dict_vi.txt", "model_meta.json"];
 
 fn platform_ort_lib_name() -> &'static str {
     if cfg!(windows) {
@@ -213,12 +214,73 @@ fn is_valid_sha256_hex(hex: &str) -> bool {
 fn is_allowed_addon_filename(id: AddonId, name: &str) -> bool {
     match id {
         AddonId::OcrVietnamesePack => {
-            name == platform_ort_lib_name()
-                || OCR_MODEL_FILES.contains(&name)
-                || name == "model_meta.json"
+            name == platform_ort_lib_name() || OCR_MODEL_FILES.contains(&name)
         }
         AddonId::InteractiveFormsV8 => name == platform_pdfium_lib_name(),
     }
+}
+
+fn has_dot_or_encoded_dot_segment(raw_trimmed: &str) -> bool {
+    let Some((_, after_scheme)) = raw_trimmed.split_once("://") else {
+        return true;
+    };
+    let Some(idx) = after_scheme.find('/') else {
+        return false;
+    };
+    let raw_path = &after_scheme[idx..];
+    let path_only = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
+    path_only.split(['/', '\\']).any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."
+        )
+    })
+}
+
+/// Strictly validate an official `ZunPDF` GitHub Releases add-on URL against dot-segment
+/// traversal, userinfo, query/fragment injection, and host spoofing.
+pub fn validate_official_addon_url(raw: &str) -> ZunResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains(char::is_whitespace)
+        || trimmed.contains('\\')
+    {
+        return Err(ZunError::InvalidArgument(format!(
+            "URL gói mở rộng không hợp lệ (chỉ chấp nhận {OFFICIAL_ADDON_PREFIX})"
+        )));
+    }
+    if has_dot_or_encoded_dot_segment(trimmed) {
+        return Err(ZunError::InvalidArgument(format!(
+            "URL gói mở rộng chứa thành phần đường dẫn không hợp lệ ({OFFICIAL_ADDON_PREFIX})"
+        )));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| ZunError::InvalidArgument(format!("URL gói mở rộng không hợp lệ: {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ZunError::InvalidArgument(format!(
+            "URL gói mở rộng không được chứa thông tin xác thực ({OFFICIAL_ADDON_PREFIX})"
+        )));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() || trimmed.contains(['?', '#']) {
+        return Err(ZunError::InvalidArgument(format!(
+            "URL gói mở rộng không được chứa query hoặc fragment ({OFFICIAL_ADDON_PREFIX})"
+        )));
+    }
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("github.com")
+        || parsed.port().is_some()
+        || !parsed.path().starts_with(OFFICIAL_ADDON_PATH_PREFIX)
+        || parsed
+            .path_segments()
+            .is_some_and(|mut segs| segs.any(|s| s == "." || s == ".."))
+    {
+        return Err(ZunError::InvalidArgument(format!(
+            "URL gói mở rộng phải thuộc nguồn chính thức ({OFFICIAL_ADDON_PREFIX})"
+        )));
+    }
+    Ok(parsed.into())
 }
 
 struct TempFileGuard {
@@ -377,12 +439,7 @@ fn fetch_with_safe_redirects(
 }
 
 fn validate_addon_item(id: AddonId, item: &AddonRemoteFile) -> ZunResult<&str> {
-    if !item.url.starts_with(OFFICIAL_ADDON_PREFIX) {
-        return Err(ZunError::InvalidArgument(format!(
-            "URL tệp gói mở rộng phải thuộc nguồn chính thức ({OFFICIAL_ADDON_PREFIX}): {}",
-            item.url
-        )));
-    }
+    let _ = validate_official_addon_url(&item.url)?;
     if !is_valid_sha256_hex(&item.sha256) {
         return Err(ZunError::InvalidArgument(format!(
             "Thiếu chữ ký băm SHA-256 hợp lệ cho {}",
@@ -439,15 +496,10 @@ pub fn install_addon_from_manifest(id: AddonId, manifest_url: &str) -> ZunResult
         AddonId::InteractiveFormsV8 => "pdfium-v8",
     };
     let resolved = if manifest_url.trim().is_empty() {
-        default_addon_manifest_url(id).to_string()
+        validate_official_addon_url(default_addon_manifest_url(id))?
     } else {
-        manifest_url.trim().to_string()
+        validate_official_addon_url(manifest_url)?
     };
-    if !resolved.starts_with(OFFICIAL_ADDON_PREFIX) {
-        return Err(ZunError::InvalidArgument(format!(
-            "Manifest URL phải bắt đầu bằng {OFFICIAL_ADDON_PREFIX}"
-        )));
-    }
 
     let dest_dir = resolve_addons_root().join(subdir);
     std::fs::create_dir_all(&dest_dir)?;
@@ -532,6 +584,34 @@ mod tests {
             sha256: valid_sha.clone(),
         };
         assert!(validate_addon_item(AddonId::OcrVietnamesePack, &bad_url_item).is_err());
+
+        // Dot-segment path traversal & query/fragment/userinfo bypasses must fail.
+        for bypass_url in [
+            "https://github.com/zun3007/ZunPDF/releases/download/../../../../attacker/repo/releases/download/v1/x.json",
+            "https://github.com/zun3007/ZunPDF/releases/download/addons-v2/det.onnx?q=1",
+            "https://github.com/zun3007/ZunPDF/releases/download/addons-v2/det.onnx#frag",
+            "https://github.com/zun3007/ZunPDF/releases/download/addons-v2/./det.onnx",
+            "https://github.com/zun3007/ZunPDF/releases/download/addons-v2/%2e%2e/det.onnx",
+            "https://user:pass@github.com/zun3007/ZunPDF/releases/download/addons-v2/det.onnx",
+        ] {
+            assert!(
+                validate_official_addon_url(bypass_url).is_err(),
+                "expected validate_official_addon_url rejection for {bypass_url}"
+            );
+            assert!(
+                install_addon_from_manifest(AddonId::OcrVietnamesePack, bypass_url).is_err(),
+                "expected install_addon_from_manifest rejection for {bypass_url}"
+            );
+            let bad_item = AddonRemoteFile {
+                filename: "det.onnx".to_string(),
+                url: bypass_url.to_string(),
+                sha256: valid_sha.clone(),
+            };
+            assert!(
+                validate_addon_item(AddonId::OcrVietnamesePack, &bad_item).is_err(),
+                "expected validate_addon_item rejection for {bypass_url}"
+            );
+        }
 
         // Path traversal / separators rejected before allowlist check.
         for bad_name in ["../det.onnx", "sub/det.onnx", r"sub\det.onnx", ".."] {

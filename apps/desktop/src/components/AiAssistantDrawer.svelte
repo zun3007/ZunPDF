@@ -236,11 +236,11 @@
   .drawer-body { flex: 1; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 9px; }
   .field-in, .field-area { width: 100%; padding: 6px 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg-desk); color: var(--ink); font-size: 12px; }
   .field-in { height: 32px; }
-  .model-row { display: flex; gap: 6px; }
+  .model-row { display: flex; gap: 8px; }
   .icon-mini { width: 32px; height: 32px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg-desk); color: var(--ink); cursor: pointer; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; }
   .cfg-details { border: 1px solid var(--border); border-radius: 7px; background: var(--bg-desk); padding: 6px 8px; }
-  .cfg-summary { font-size: 11.5px; font-weight: 600; color: var(--ink-muted); cursor: pointer; }
-  .cfg-body { margin-top: 8px; display: flex; flex-direction: column; gap: 7px; }
+  .cfg-summary { font-size: 12px; font-weight: 600; color: var(--ink-muted); cursor: pointer; }
+  .cfg-body { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
   .check-row { display: flex; align-items: flex-start; gap: 7px; font-size: 12px; cursor: pointer; }
   .check-row input { margin-top: 2px; flex-shrink: 0; }
   .check-row span { display: inline-flex; align-items: flex-start; gap: 5px; line-height: 1.35; }
@@ -249,12 +249,12 @@
   .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
   .btn-outline { height: 30px; border: 1px solid var(--border-strong); border-radius: 7px; background: transparent; color: var(--ink); font-size: 12px; padding: 0 10px; cursor: pointer; }
   .review-box { padding: 10px; border: 1px solid var(--accent); border-radius: 8px; background: var(--accent-soft); display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
-  .review-stat { font-size: 11.5px; color: var(--accent); font-weight: 600; }
+  .review-stat { font-size: 12px; color: var(--accent); font-weight: 600; }
   .pii-chips { display: flex; flex-wrap: wrap; gap: 4px; }
-  .pii-chip { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; background: var(--bg-chrome); color: var(--ink); border: 1px solid var(--border); }
-  .ctx-note { font-size: 11px; color: var(--ink-muted); }
-  .preview-pre { margin: 0; max-height: 120px; overflow-y: auto; white-space: pre-wrap; font-family: var(--font-mono); font-size: 11px; padding: 6px; border-radius: 6px; background: var(--bg-chrome); color: var(--ink); }
-  .review-actions { display: flex; justify-content: flex-end; gap: 6px; }
+  .pii-chip { font-size: 12px; padding: 1px 6px; border-radius: 999px; background: var(--bg-chrome); color: var(--ink); border: 1px solid var(--border); }
+  .ctx-note { font-size: 12px; color: var(--ink-muted); }
+  .preview-pre { margin: 0; max-height: 120px; overflow-y: auto; white-space: pre-wrap; font-family: var(--font-mono); font-size: 12px; padding: 6px; border-radius: 6px; background: var(--bg-chrome); color: var(--ink); }
+  .review-actions { display: flex; justify-content: flex-end; gap: 8px; }
   .reply-box { padding: 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-desk); font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; }
 
   @media (max-width: 720px) {

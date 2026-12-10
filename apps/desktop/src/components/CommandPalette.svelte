@@ -318,6 +318,11 @@
     border-bottom: 1px solid var(--border);
   }
 
+  .palette-search-row:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+
   .palette-input {
     flex: 1;
     border: none;

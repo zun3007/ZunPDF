@@ -161,7 +161,7 @@
 </script>
 
 {#if doc && studio.activeLens === 'sign'}
-  <aside class="sign-drawer" aria-label={i18n.msg.signTitle}>
+  <aside id="lens-panel-sign" class="sign-drawer" aria-label={i18n.msg.signTitle}>
     <div class="drawer-head">
       <div class="head-row">
         <PenTool size={15} />

@@ -10,6 +10,7 @@ use underskrift::{
     SigningOptions, SoftwareSigner, Standard14Font, SubFilter, TextConfig, TextLine,
     VisibleSignatureConfig,
 };
+use zeroize::Zeroizing;
 use zunpdf_core::{
     DigitalSignRequest, DigitalSignResult, ZunError, ZunResult, atomic_replace_file, next_temp_seq,
     resolve_verified_socket_addr, validate_safe_url_str,
@@ -250,8 +251,10 @@ pub fn sign_pdf_with_pkcs12(
             pfx_path.display()
         )));
     }
-    let signer = SoftwareSigner::from_pkcs12_file(pfx_path, &req.pin_or_password).map_err(|e| {
+    let pin = Zeroizing::new(req.pin_or_password.clone());
+    let signer = SoftwareSigner::from_pkcs12_file(pfx_path, pin.as_str()).map_err(|e| {
         ZunError::InvalidArgument(format!("Không mở được tệp chứng thư (.pfx): {e}"))
     })?;
+    drop(pin);
     run_pdf_signer_blocking(input_path, out_path, req, &signer)
 }

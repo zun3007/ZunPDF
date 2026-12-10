@@ -58,6 +58,12 @@
     studio.toolsModalTab = tab;
     studio.toolsModalOpen = true;
   }
+
+  function lensPanelId(id: OfficeLens): string | undefined {
+    if (id === 'organize') return 'lens-panel-organize';
+    if (id === 'read') return studio.activeLens !== 'organize' ? 'lens-panel-read' : undefined;
+    return studio.activeLens === id ? `lens-panel-${id}` : undefined;
+  }
 </script>
 
 <div class="toolbar">
@@ -78,11 +84,13 @@
       <div class="lens-group" role="tablist" aria-label={i18n.msg.appName} use:rovingTabs>
         {#each lenses as lens}
           <button
+            id={`lens-tab-${lens.id}`}
             type="button"
             role="tab"
             class="lens-tab"
             class:selected={studio.activeLens === lens.id}
             aria-selected={studio.activeLens === lens.id}
+            aria-controls={lensPanelId(lens.id)}
             tabindex={studio.activeLens === lens.id ? 0 : -1}
             onclick={() => studio.setLens(lens.id)}
           >

@@ -7855,6 +7855,8 @@ version = "0.4.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -7947,6 +7949,7 @@ dependencies = [
  "underskrift",
  "windows",
  "x509-cert",
+ "zeroize",
  "zunpdf-core",
  "zunpdf-struct",
 ]

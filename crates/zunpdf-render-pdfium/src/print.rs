@@ -362,21 +362,51 @@ pub fn print_document_streaming(
 
     #[cfg(target_os = "windows")]
     {
+        const MAX_COPY_CACHE_SHEETS: u32 = 8;
+        const MAX_COPY_CACHE_BYTES: usize = 256 * 1024 * 1024;
         let spooler =
             print_win32::Win32PrintSpooler::start(opts.printer_name.as_deref(), doc_title)?;
         let copy_count = opts.copies.clamp(1, 999);
-        for _ in 0..copy_count {
+        let sheet_bytes = (geo.sheet_w as usize)
+            .saturating_mul(geo.sheet_h as usize)
+            .saturating_mul(4);
+        let cache_copies = copy_count > 1
+            && expected_sheets <= MAX_COPY_CACHE_SHEETS
+            && (expected_sheets as usize).saturating_mul(sheet_bytes) <= MAX_COPY_CACHE_BYTES;
+
+        if cache_copies {
+            let mut cached_sheets = Vec::with_capacity(expected_sheets as usize);
             let mut buf: Vec<Option<RgbaFrame>> = Vec::with_capacity(geo.per_sheet + 1);
             for &maybe_idx in &ordered {
                 render_ordered_slot(doc, maybe_idx, opts, dpi, policy, &mut buf)?;
                 while buf.len() >= geo.per_sheet {
-                    let sheet = take_next_sheet(&mut buf, geo);
-                    spooler.write_sheet(&sheet)?;
+                    let prepared = spooler.prepare_sheet(&take_next_sheet(&mut buf, geo))?;
+                    spooler.write_prepared_sheet(&prepared)?;
+                    cached_sheets.push(prepared);
                 }
             }
             while !buf.is_empty() {
-                let sheet = take_next_sheet(&mut buf, geo);
-                spooler.write_sheet(&sheet)?;
+                let prepared = spooler.prepare_sheet(&take_next_sheet(&mut buf, geo))?;
+                spooler.write_prepared_sheet(&prepared)?;
+                cached_sheets.push(prepared);
+            }
+            for _ in 1..copy_count {
+                for prepared in &cached_sheets {
+                    spooler.write_prepared_sheet(prepared)?;
+                }
+            }
+        } else {
+            for _ in 0..copy_count {
+                let mut buf: Vec<Option<RgbaFrame>> = Vec::with_capacity(geo.per_sheet + 1);
+                for &maybe_idx in &ordered {
+                    render_ordered_slot(doc, maybe_idx, opts, dpi, policy, &mut buf)?;
+                    while buf.len() >= geo.per_sheet {
+                        spooler.write_sheet(&take_next_sheet(&mut buf, geo))?;
+                    }
+                }
+                while !buf.is_empty() {
+                    spooler.write_sheet(&take_next_sheet(&mut buf, geo))?;
+                }
             }
         }
         Ok(expected_sheets)

@@ -218,7 +218,7 @@
   }
 
   .badge {
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
     color: var(--danger);
     background-color: var(--danger-soft);
@@ -298,7 +298,7 @@
     display: flex;
     align-items: flex-start;
     gap: 8px;
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--ink-muted);
     cursor: pointer;
   }

@@ -1,6 +1,8 @@
 //! Direct PKCS#11 USB Token enumeration and signing via `cryptoki` (VNPT-CA, Viettel-CA, BKAV-CA, FPT-CA).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
 use cryptoki::mechanism::Mechanism;
@@ -11,6 +13,7 @@ use cryptoki::types::RawAuthPin;
 use sha2::{Digest as _, Sha256, Sha384, Sha512};
 use underskrift::error::CryptoError;
 use underskrift::{CryptoSigner, DigestAlgorithm, SignatureAlgorithm};
+use zeroize::Zeroizing;
 use zunpdf_core::{
     AvailableCertificate, CertificateSourceKind, DigitalSignRequest, DigitalSignResult, ZunError,
     ZunResult,
@@ -52,8 +55,67 @@ const SHA512_DIGEST_INFO_PREFIX: &[u8] = &[
     0x00, 0x04, 0x40,
 ];
 
-/// Global lock serializing PKCS#11 `C_Initialize` / `C_Finalize` lifecycle calls across threads.
-static PKCS11_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ModuleInitState {
+    refcount: usize,
+    initialized_by_us: bool,
+}
+
+/// Global lock serializing PKCS#11 `C_Initialize` / `C_Finalize` lifecycle calls and active
+/// session-group reference counts per normalized module path across threads.
+static PKCS11_INIT_LOCK: LazyLock<Mutex<HashMap<String, ModuleInitState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn normalize_module_key(module_path: &Path) -> String {
+    let canon = std::fs::canonicalize(module_path).unwrap_or_else(|_| module_path.to_path_buf());
+    let raw = canon.to_string_lossy();
+    if cfg!(windows) {
+        raw.to_ascii_lowercase()
+    } else {
+        raw.into_owned()
+    }
+}
+
+fn acquire_module_init_slot(
+    map: &mut HashMap<String, ModuleInitState>,
+    module_key: &str,
+    init_fn: impl FnOnce() -> ZunResult<bool>,
+) -> ZunResult<()> {
+    let cur = map.get(module_key).copied().unwrap_or_default();
+    if cur.refcount == 0 {
+        let initialized_by_us = init_fn()?;
+        map.insert(
+            module_key.to_string(),
+            ModuleInitState {
+                refcount: 1,
+                initialized_by_us,
+            },
+        );
+    } else {
+        map.insert(
+            module_key.to_string(),
+            ModuleInitState {
+                refcount: cur.refcount.saturating_add(1),
+                initialized_by_us: cur.initialized_by_us,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn release_module_init_slot(map: &mut HashMap<String, ModuleInitState>, module_key: &str) -> bool {
+    let Some(cur) = map.get_mut(module_key) else {
+        return false;
+    };
+    if cur.refcount <= 1 {
+        let should_finalize = cur.initialized_by_us;
+        map.remove(module_key);
+        should_finalize
+    } else {
+        cur.refcount -= 1;
+        false
+    }
+}
 
 fn validate_pkcs11_module_path(raw: &str) -> ZunResult<PathBuf> {
     let trimmed = raw.trim();
@@ -161,45 +223,42 @@ fn probe_pkcs11_modules(explicit: Option<&str>) -> Vec<PathBuf> {
 
 struct Pkcs11ContextGuard {
     ctx: Pkcs11,
-    initialized_by_us: bool,
+    module_key: String,
 }
 
 impl Pkcs11ContextGuard {
     fn open(module_path: &Path) -> ZunResult<Self> {
-        let _init_guard = PKCS11_INIT_LOCK
+        let module_key = normalize_module_key(module_path);
+        let mut init_map = PKCS11_INIT_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let ctx = Pkcs11::new(module_path)
             .map_err(|e| ZunError::InvalidArgument(format!("PKCS#11 load error: {e}")))?;
-        let initialized_by_us =
+        acquire_module_init_slot(&mut init_map, &module_key, || {
             match ctx.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
-                Ok(()) => true,
+                Ok(()) => Ok(true),
                 Err(cryptoki::error::Error::Pkcs11(
                     cryptoki::error::RvError::CryptokiAlreadyInitialized,
                     _,
-                )) => false,
-                Err(e) => {
-                    return Err(ZunError::InvalidArgument(format!(
-                        "PKCS#11 initialize error: {e}"
-                    )));
-                }
-            };
-        Ok(Self {
-            ctx,
-            initialized_by_us,
-        })
+                )) => Ok(false),
+                Err(e) => Err(ZunError::InvalidArgument(format!(
+                    "PKCS#11 initialize error: {e}"
+                ))),
+            }
+        })?;
+        Ok(Self { ctx, module_key })
     }
 }
 
 impl Drop for Pkcs11ContextGuard {
     fn drop(&mut self) {
-        if self.initialized_by_us {
-            let _init_guard = PKCS11_INIT_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Err(err) = self.ctx.clone().finalize() {
-                eprintln!("PKCS#11 C_Finalize warning: {err}");
-            }
+        let mut init_map = PKCS11_INIT_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if release_module_init_slot(&mut init_map, &self.module_key)
+            && let Err(err) = self.ctx.clone().finalize()
+        {
+            eprintln!("PKCS#11 C_Finalize warning: {err}");
         }
     }
 }
@@ -291,19 +350,12 @@ impl Drop for SessionLogoutGuard<'_> {
 struct Pkcs11Signer {
     ctx_guard: Pkcs11ContextGuard,
     slot: Slot,
-    pin_bytes: Vec<u8>,
+    pin_bytes: Zeroizing<Vec<u8>>,
     cka_id: Vec<u8>,
     cka_label: Vec<u8>,
     cert_der: Vec<u8>,
     digest_alg: DigestAlgorithm,
     sig_alg: SignatureAlgorithm,
-}
-
-impl Drop for Pkcs11Signer {
-    fn drop(&mut self) {
-        self.pin_bytes.fill(0);
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-    }
 }
 
 fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
@@ -410,7 +462,7 @@ impl Pkcs11Signer {
             return Ok(Self {
                 ctx_guard,
                 slot,
-                pin_bytes: pin.as_bytes().to_vec(),
+                pin_bytes: Zeroizing::new(pin.as_bytes().to_vec()),
                 cka_id: obj_id,
                 cka_label: obj_label,
                 cert_der: der,
@@ -432,7 +484,7 @@ impl CryptoSigner for Pkcs11Signer {
             .ctx
             .open_ro_session(self.slot)
             .map_err(|e| CryptoError::SigningFailed(format!("PKCS#11 session: {e}")))?;
-        let raw_pin = RawAuthPin::new(Box::new(self.pin_bytes.clone()));
+        let raw_pin = RawAuthPin::new(Box::new((*self.pin_bytes).clone()));
         let logged_in = match session.login_with_raw(UserType::User, &raw_pin) {
             Ok(()) => true,
             Err(cryptoki::error::Error::Pkcs11(
@@ -568,4 +620,37 @@ pub fn sign_pdf_with_pkcs11(
         })?
     };
     run_pdf_signer_blocking(input_path, out_path, req, &signer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkcs11_refcount_defers_finalize_until_last_guard_drops() {
+        let mut map: HashMap<String, ModuleInitState> = HashMap::new();
+        let key = "c:\\windows\\system32\\token.dll";
+        let mut init_calls = 0usize;
+
+        acquire_module_init_slot(&mut map, key, || {
+            init_calls += 1;
+            Ok(true)
+        })
+        .unwrap();
+        acquire_module_init_slot(&mut map, key, || {
+            init_calls += 1;
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(init_calls, 1);
+        assert_eq!(map.get(key).unwrap().refcount, 2);
+        assert!(!release_module_init_slot(&mut map, key));
+        assert_eq!(map.get(key).unwrap().refcount, 1);
+        assert!(release_module_init_slot(&mut map, key));
+        assert!(!map.contains_key(key));
+
+        let ext_key = "c:\\windows\\system32\\external.dll";
+        acquire_module_init_slot(&mut map, ext_key, || Ok(false)).unwrap();
+        assert!(!release_module_init_slot(&mut map, ext_key));
+    }
 }

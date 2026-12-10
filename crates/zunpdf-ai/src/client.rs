@@ -160,6 +160,29 @@ fn prepare_masked_inputs(req: &AiChatRequest) -> (String, String, String, usize)
     )
 }
 
+fn extract_bounded_genai_reply(res: &genai::chat::ChatResponse) -> ZunResult<String> {
+    let total_text_bytes: usize = res
+        .content
+        .texts()
+        .into_iter()
+        .fold(0usize, |acc, seg| acc.saturating_add(seg.len()));
+    let reasoning_bytes = res.reasoning_content.as_deref().map_or(0, str::len);
+    if total_text_bytes.saturating_add(reasoning_bytes) > MAX_AI_RESPONSE_BYTES {
+        return Err(ZunError::InvalidArgument(format!(
+            "Phản hồi AI vượt quá giới hạn ({MAX_AI_RESPONSE_BYTES} bytes)"
+        )));
+    }
+    let reply_text = res.first_text().ok_or_else(|| {
+        ZunError::InvalidArgument("Mô hình AI không trả về nội dung văn bản".into())
+    })?;
+    if reply_text.len() > MAX_AI_RESPONSE_BYTES {
+        return Err(ZunError::InvalidArgument(format!(
+            "Phản hồi AI vượt quá giới hạn ({MAX_AI_RESPONSE_BYTES} bytes)"
+        )));
+    }
+    Ok(reply_text.to_string())
+}
+
 /// Execute an opt-in AI request across built-in providers (`genai`) or Custom `OpenAPI` 3.x.
 pub async fn execute_ai_chat(
     config: &AiProviderConfig,
@@ -238,6 +261,11 @@ pub async fn execute_ai_chat(
             "Nội dung tài liệu (đã qua duyệt bảo mật):\n{effective_context}\n\nCâu hỏi / Yêu cầu:\n{effective_prompt}",
         )
     };
+    if combined_user.len().saturating_add(effective_system.len()) > MAX_AI_RESPONSE_BYTES {
+        return Err(ZunError::InvalidArgument(format!(
+            "Ngữ cảnh gửi AI vượt quá giới hạn ({MAX_AI_RESPONSE_BYTES} bytes)"
+        )));
+    }
     let mut chat_req = ChatRequest::new(vec![ChatMessage::user(combined_user)]);
     if !effective_system.trim().is_empty() {
         chat_req = chat_req.with_system(effective_system);
@@ -256,12 +284,7 @@ pub async fn execute_ai_chat(
             ))
         })?;
 
-    let reply_text = res
-        .first_text()
-        .ok_or_else(|| {
-            ZunError::InvalidArgument("Mô hình AI không trả về nội dung văn bản".into())
-        })?
-        .to_string();
+    let reply_text = extract_bounded_genai_reply(&res)?;
 
     Ok(AiChatResponse {
         reply_text,
@@ -269,4 +292,33 @@ pub async fn execute_ai_chat(
         pii_redactions_applied: pii_count,
         latency_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use genai::chat::{ChatResponse, MessageContent, Usage};
+
+    fn make_response(text: String) -> ChatResponse {
+        let model_iden = ModelIden::new(AdapterKind::OpenAI, "gpt-test");
+        ChatResponse {
+            content: MessageContent::from_text(text),
+            reasoning_content: None,
+            model_iden: model_iden.clone(),
+            provider_model_iden: model_iden,
+            stop_reason: None,
+            usage: Usage::default(),
+            captured_raw_body: None,
+            response_id: None,
+        }
+    }
+
+    #[test]
+    fn extract_bounded_genai_reply_accepts_normal_and_rejects_oversized() {
+        let ok_resp = make_response("Xin chào".to_string());
+        assert_eq!(extract_bounded_genai_reply(&ok_resp).unwrap(), "Xin chào");
+
+        let huge_resp = make_response("a".repeat(MAX_AI_RESPONSE_BYTES + 1));
+        assert!(extract_bounded_genai_reply(&huge_resp).is_err());
+    }
 }

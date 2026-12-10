@@ -152,24 +152,39 @@ fn encode_pdf_unicode(value: &str) -> Object {
     Object::String(bytes, StringFormat::Literal)
 }
 
-fn first_on_state_in_ap(doc: &Document, dict: &Dictionary) -> Option<Vec<u8>> {
-    let ap_obj = dict.get(b"AP").ok()?;
+fn ap_n_on_states(doc: &Document, dict: &Dictionary) -> Vec<Vec<u8>> {
+    let Ok(ap_obj) = dict.get(b"AP") else {
+        return Vec::new();
+    };
     let ap_dict = match ap_obj {
         Object::Dictionary(d) => d,
-        Object::Reference(id) => doc.get_dictionary(*id).ok()?,
-        _ => return None,
+        Object::Reference(id) => match doc.get_dictionary(*id) {
+            Ok(d) => d,
+            Err(_) => return Vec::new(),
+        },
+        _ => return Vec::new(),
     };
-    let n_obj = ap_dict.get(b"N").ok()?;
+    let Ok(n_obj) = ap_dict.get(b"N") else {
+        return Vec::new();
+    };
     let n_dict = match n_obj {
         Object::Dictionary(d) => d,
-        Object::Reference(id) => doc.get_dictionary(*id).ok()?,
-        _ => return None,
+        Object::Reference(id) => match doc.get_dictionary(*id) {
+            Ok(d) => d,
+            Err(_) => return Vec::new(),
+        },
+        _ => return Vec::new(),
     };
     n_dict
         .iter()
         .map(|(k, _)| k)
-        .find(|k| k.as_slice() != b"Off")
+        .filter(|k| k.as_slice() != b"Off")
         .cloned()
+        .collect()
+}
+
+fn first_on_state_in_ap(doc: &Document, dict: &Dictionary) -> Option<Vec<u8>> {
+    ap_n_on_states(doc, dict).into_iter().next()
 }
 
 fn extract_opt_entries(doc: &Document, dict: &Dictionary) -> Vec<(String, String)> {
@@ -261,22 +276,54 @@ fn apply_button_update(
             .as_bytes()
             .to_vec();
         let mut chosen = (!wanted.is_empty() && wanted != b"Off").then_some(wanted);
-        let mut kid_on_states: Vec<(ObjectId, Vec<u8>)> = Vec::with_capacity(kid_ids.len());
+        if kid_ids.is_empty() {
+            let on_states = doc
+                .get_dictionary(field_id)
+                .ok()
+                .map(|d| ap_n_on_states(doc, d))
+                .unwrap_or_default();
+            if chosen.is_none() && update.checked {
+                chosen = on_states.first().cloned().or_else(|| Some(b"Yes".to_vec()));
+            }
+            let target_state = chosen.unwrap_or_else(|| b"Off".to_vec());
+            let widget_matches = target_state != b"Off"
+                && (on_states.iter().any(|s| s == &target_state)
+                    || (on_states.is_empty() && update.checked));
+            let as_name = if widget_matches {
+                target_state.clone()
+            } else {
+                b"Off".to_vec()
+            };
+            if let Ok(Object::Dictionary(d)) = doc.get_object_mut(field_id) {
+                d.set("V", Object::Name(target_state));
+                if d.get(b"Subtype")
+                    .is_ok_and(|s| matches!(s, Object::Name(n) if n == b"Widget"))
+                {
+                    d.set("AS", Object::Name(as_name));
+                }
+            }
+            return;
+        }
+        let mut kid_on_states: Vec<(ObjectId, Vec<Vec<u8>>)> = Vec::with_capacity(kid_ids.len());
         for &kid_id in kid_ids {
             if let Ok(d) = doc.get_dictionary(kid_id) {
-                let on = first_on_state_in_ap(doc, d).unwrap_or_else(|| b"Yes".to_vec());
-                if chosen.is_none() && update.checked {
-                    chosen = Some(on.clone());
+                let mut states = ap_n_on_states(doc, d);
+                if states.is_empty() {
+                    states.push(b"Yes".to_vec());
                 }
-                kid_on_states.push((kid_id, on));
+                if chosen.is_none() && update.checked {
+                    chosen = states.first().cloned();
+                }
+                kid_on_states.push((kid_id, states));
             }
         }
         let target_state = chosen.unwrap_or_else(|| b"Off".to_vec());
         if let Ok(Object::Dictionary(d)) = doc.get_object_mut(field_id) {
             d.set("V", Object::Name(target_state.clone()));
         }
-        for (kid_id, on_state) in kid_on_states {
-            let as_name = if target_state != b"Off" && on_state == target_state {
+        for (kid_id, on_states) in kid_on_states {
+            let as_name = if target_state != b"Off" && on_states.iter().any(|s| s == &target_state)
+            {
                 target_state.clone()
             } else {
                 b"Off".to_vec()
@@ -372,11 +419,14 @@ fn walk_and_update_field(
         _ => Vec::new(),
     };
 
-    let update_opt = ctx
-        .by_name
-        .get(&full_name)
-        .copied()
-        .or_else(|| partial.as_ref().and_then(|p| ctx.by_name.get(p).copied()));
+    let update_opt = if partial.is_some() {
+        ctx.by_name
+            .get(&full_name)
+            .copied()
+            .or_else(|| partial.as_ref().and_then(|p| ctx.by_name.get(p).copied()))
+    } else {
+        None
+    };
 
     if let Some(update) = update_opt
         && let Some(ft) = field_type_owned.as_deref()
@@ -444,10 +494,16 @@ pub fn fill_form_fields(
     let passwords: Vec<&str> = password.into_iter().collect();
     let mut doc = load_document_tolerant(input, &passwords)?.doc;
 
-    let by_name: HashMap<String, &FormFieldUpdate> = updates
-        .iter()
-        .map(|u| (u.name.trim().to_string(), u))
-        .collect();
+    let mut by_name: HashMap<String, &FormFieldUpdate> = HashMap::with_capacity(updates.len());
+    for update in updates {
+        let key = update.name.trim().to_string();
+        match by_name.get(&key) {
+            Some(existing) if existing.checked && !update.checked => {}
+            _ => {
+                by_name.insert(key, update);
+            }
+        }
+    }
 
     let acro_id_opt = doc
         .catalog()
@@ -455,7 +511,7 @@ pub fn fill_form_fields(
         .and_then(|c| c.get(b"AcroForm").ok())
         .and_then(|o| o.as_reference().ok());
 
-    let root_fields: Vec<ObjectId> = doc
+    let acro_fields_obj = doc
         .catalog()
         .ok()
         .and_then(|c| c.get(b"AcroForm").ok())
@@ -465,14 +521,18 @@ pub fn fill_form_fields(
             _ => None,
         })
         .and_then(|acro| acro.get(b"Fields").ok())
-        .and_then(|o| match o {
-            Object::Array(a) => Some(a.clone()),
-            _ => None,
-        })
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|o| o.as_reference().ok())
-        .collect();
+        .cloned();
+    let root_fields: Vec<ObjectId> = match acro_fields_obj {
+        Some(Object::Array(a)) => a,
+        Some(Object::Reference(id)) => match doc.get_object(id) {
+            Ok(Object::Array(a)) => a.clone(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+    .into_iter()
+    .filter_map(|o| o.as_reference().ok())
+    .collect();
 
     let mut ctx = AcroUpdateCtx {
         by_name: &by_name,
@@ -590,5 +650,156 @@ mod tests {
             let fields = list_form_fields(&pdfium, &f1040, None).expect("list irs f1040");
             assert!(fields.len() > 20);
         }
+    }
+
+    fn make_radio_ap(doc: &mut Document, export_name: &str) -> Object {
+        let on_stream = lopdf::Stream::new(Dictionary::new(), Vec::new());
+        let off_stream = lopdf::Stream::new(Dictionary::new(), Vec::new());
+        let on_id = doc.add_object(Object::Stream(on_stream));
+        let off_id = doc.add_object(Object::Stream(off_stream));
+        let mut n_dict = Dictionary::new();
+        n_dict.set(export_name, Object::Reference(on_id));
+        n_dict.set("Off", Object::Reference(off_id));
+        let mut ap_dict = Dictionary::new();
+        ap_dict.set("N", Object::Dictionary(n_dict));
+        Object::Dictionary(ap_dict)
+    }
+
+    fn build_indirect_radio_sample(pdfium: &Pdfium, src: &Path) {
+        let mut base = pdfium.create_new_pdf().expect("create pdf");
+        {
+            let _ = base
+                .pages_mut()
+                .create_page_at_start(PdfPagePaperSize::a4())
+                .expect("a4 page");
+        }
+        base.save_to_file(src).expect("save base");
+        drop(base);
+
+        let mut cos = Document::load(src).expect("load cos");
+        let page_id = *cos.get_pages().get(&1).expect("page 1");
+
+        let mut w1 = Dictionary::new();
+        w1.set("Type", Object::Name(b"Annot".to_vec()));
+        w1.set("Subtype", Object::Name(b"Widget".to_vec()));
+        w1.set(
+            "Rect",
+            Object::Array(vec![50.into(), 700.into(), 70.into(), 720.into()]),
+        );
+        w1.set("P", Object::Reference(page_id));
+        w1.set("AS", Object::Name(b"Off".to_vec()));
+        let ap1 = make_radio_ap(&mut cos, "ChoiceA");
+        w1.set("AP", ap1);
+        let w1_id = cos.add_object(Object::Dictionary(w1));
+
+        let mut w2 = Dictionary::new();
+        w2.set("Type", Object::Name(b"Annot".to_vec()));
+        w2.set("Subtype", Object::Name(b"Widget".to_vec()));
+        w2.set(
+            "Rect",
+            Object::Array(vec![90.into(), 700.into(), 110.into(), 720.into()]),
+        );
+        w2.set("P", Object::Reference(page_id));
+        w2.set("AS", Object::Name(b"Off".to_vec()));
+        let ap2 = make_radio_ap(&mut cos, "ChoiceB");
+        w2.set("AP", ap2);
+        let w2_id = cos.add_object(Object::Dictionary(w2));
+
+        let mut group = Dictionary::new();
+        group.set("FT", Object::Name(b"Btn".to_vec()));
+        group.set("Ff", Object::Integer(1 << 15));
+        group.set("T", Object::string_literal("PayMode"));
+        group.set("V", Object::Name(b"Off".to_vec()));
+        group.set(
+            "Kids",
+            Object::Array(vec![Object::Reference(w1_id), Object::Reference(w2_id)]),
+        );
+        let group_id = cos.add_object(Object::Dictionary(group));
+        for wid in [w1_id, w2_id] {
+            if let Ok(Object::Dictionary(d)) = cos.get_object_mut(wid) {
+                d.set("Parent", Object::Reference(group_id));
+            }
+        }
+        if let Ok(Object::Dictionary(pdict)) = cos.get_object_mut(page_id) {
+            pdict.set(
+                "Annots",
+                Object::Array(vec![Object::Reference(w1_id), Object::Reference(w2_id)]),
+            );
+        }
+        let fields_arr_id = cos.add_object(Object::Array(vec![Object::Reference(group_id)]));
+        let mut acro = Dictionary::new();
+        acro.set("Fields", Object::Reference(fields_arr_id));
+        let acro_id = cos.add_object(Object::Dictionary(acro));
+        if let Ok(cat) = cos.catalog_mut() {
+            cat.set("AcroForm", Object::Reference(acro_id));
+        }
+        cos.save(src).expect("save indirect radio pdf");
+    }
+
+    #[test]
+    fn fills_indirect_acroform_fields_and_preserves_radio_widget_selection() {
+        let Ok(pdfium) = bind_pdfium() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("zunpdf_form_indirect_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("radio_indirect.pdf");
+        let dst = dir.join("radio_filled.pdf");
+        build_indirect_radio_sample(&pdfium, &src);
+
+        // Send checked ChoiceB followed by unchecked ChoiceA sharing the same field name.
+        let updates = vec![
+            FormFieldUpdate {
+                name: "PayMode".to_string(),
+                value: "ChoiceB".to_string(),
+                checked: true,
+            },
+            FormFieldUpdate {
+                name: "PayMode".to_string(),
+                value: "ChoiceA".to_string(),
+                checked: false,
+            },
+        ];
+        let rep = fill_form_fields(&pdfium, &src, None, &updates, false, &dst)
+            .expect("fill indirect radio form");
+        assert_eq!(rep.fields_updated, 1);
+
+        let out_cos = Document::load(&dst).expect("reload filled");
+        let out_acro_id = out_cos
+            .catalog()
+            .unwrap()
+            .get(b"AcroForm")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let out_fields_id = out_cos
+            .get_dictionary(out_acro_id)
+            .unwrap()
+            .get(b"Fields")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let Object::Array(root_arr) = out_cos.get_object(out_fields_id).unwrap() else {
+            panic!("missing indirect Fields array");
+        };
+        let out_group = out_cos
+            .get_dictionary(root_arr[0].as_reference().unwrap())
+            .unwrap();
+        assert_eq!(
+            out_group.get(b"V").unwrap(),
+            &Object::Name(b"ChoiceB".to_vec())
+        );
+        let Object::Array(kids) = out_group.get(b"Kids").unwrap() else {
+            panic!("missing Kids");
+        };
+        let d1 = out_cos
+            .get_dictionary(kids[0].as_reference().unwrap())
+            .unwrap();
+        let d2 = out_cos
+            .get_dictionary(kids[1].as_reference().unwrap())
+            .unwrap();
+        assert_eq!(d1.get(b"AS").unwrap(), &Object::Name(b"Off".to_vec()));
+        assert_eq!(d2.get(b"AS").unwrap(), &Object::Name(b"ChoiceB".to_vec()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

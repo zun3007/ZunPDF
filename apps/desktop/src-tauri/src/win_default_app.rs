@@ -14,6 +14,19 @@ pub fn build_icon_value(exe_path: &Path) -> String {
     format!("{},0", exe_path.display())
 }
 
+/// Format the per-user `App Paths` subkey for an executable name.
+#[must_use]
+pub fn build_app_paths_key(exe_name: &str) -> String {
+    format!("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{exe_name}")
+}
+
+/// Detect whether a legacy `PDF Document` `shell\open\command` string points to `ZunPDF`.
+#[must_use]
+pub fn is_legacy_zunpdf_command(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    lower.contains("zunpdf-desktop.exe") || lower.contains("\\zunpdf\\")
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win32_reg {
@@ -24,13 +37,17 @@ mod win32_reg {
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-        REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW,
-        RegSetValueExW,
+        REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW,
+        RegQueryValueExW, RegSetValueExW,
     };
-    use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+    use windows::Win32::UI::Shell::{
+        SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify,
+    };
     use windows::core::{HSTRING, PCWSTR};
 
-    use super::{build_icon_value, build_open_command};
+    use super::{
+        build_app_paths_key, build_icon_value, build_open_command, is_legacy_zunpdf_command,
+    };
 
     const APP_DESC: &str = "ZunPDF - Fast, private PDF viewer, editor & signer";
 
@@ -150,27 +167,59 @@ mod win32_reg {
         Some(String::from_utf16_lossy(&u16s))
     }
 
-    pub fn register_exe_path(exe: &Path) -> Result<(), String> {
-        let exe_name = exe
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| "Cannot resolve executable file name".to_string())?;
-        let open_cmd = build_open_command(exe);
-        if query_hkcu_sz(
+    fn is_registration_complete(open_cmd: &str, exe_str: &str, exe_name: &str) -> bool {
+        let app_paths_key = build_app_paths_key(exe_name);
+        let cmd_ok = query_hkcu_sz(
             "Software\\Classes\\ZunPDF.Document\\shell\\open\\command",
             None,
         )
         .as_deref()
-            == Some(open_cmd.as_str())
-        {
-            return Ok(());
+            == Some(open_cmd);
+        let reg_ok = query_hkcu_sz("Software\\RegisteredApplications", Some("ZunPDF")).as_deref()
+            == Some("Software\\ZunPDF\\Capabilities");
+        let cap_name_ok = query_hkcu_sz("Software\\ZunPDF\\Capabilities", Some("ApplicationName"))
+            .as_deref()
+            == Some("ZunPDF");
+        let cap_pdf_ok = query_hkcu_sz(
+            "Software\\ZunPDF\\Capabilities\\FileAssociations",
+            Some(".pdf"),
+        )
+        .as_deref()
+            == Some("ZunPDF.Document");
+        let app_paths_ok = query_hkcu_sz(&app_paths_key, None).as_deref() == Some(exe_str);
+        let legacy_clean = query_hkcu_sz(
+            "Software\\Classes\\PDF Document\\shell\\open\\command",
+            None,
+        )
+        .is_none_or(|cmd| !is_legacy_zunpdf_command(&cmd));
+        cmd_ok && reg_ok && cap_name_ok && cap_pdf_ok && app_paths_ok && legacy_clean
+    }
+
+    fn cleanup_legacy_pdf_document_progid() {
+        let Some(cmd) = query_hkcu_sz(
+            "Software\\Classes\\PDF Document\\shell\\open\\command",
+            None,
+        ) else {
+            return;
+        };
+        if !is_legacy_zunpdf_command(&cmd) {
+            return;
         }
-        let icon = build_icon_value(exe);
+        let legacy_h = HSTRING::from("Software\\Classes\\PDF Document");
+        // SAFETY: `legacy_h` is a valid NUL-terminated UTF-16 subkey under `HKEY_CURRENT_USER`.
+        unsafe {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &legacy_h);
+        }
+        if query_hkcu_sz("Software\\Classes\\.pdf", None).as_deref() == Some("PDF Document") {
+            let _ = set_hkcu_sz("Software\\Classes\\.pdf", None, "ZunPDF.Document");
+        }
+    }
+
+    fn write_progid_entries(exe_name: &str, open_cmd: &str, icon: &str) -> Result<(), String> {
         let app_key = format!("Software\\Classes\\Applications\\{exe_name}");
         let app_types_key = format!("{app_key}\\SupportedTypes");
         let app_cmd_key = format!("{app_key}\\shell\\open\\command");
-
-        let entries: [(&str, Option<&str>, &str); 14] = [
+        let entries: [(&str, Option<&str>, &str); 12] = [
             (
                 "Software\\Classes\\ZunPDF.Document",
                 None,
@@ -184,7 +233,7 @@ mod win32_reg {
             (
                 "Software\\Classes\\ZunPDF.Document\\DefaultIcon",
                 None,
-                &icon,
+                icon,
             ),
             (
                 "Software\\Classes\\ZunPDF.Document\\Application",
@@ -199,7 +248,7 @@ mod win32_reg {
             (
                 "Software\\Classes\\ZunPDF.Document\\Application",
                 Some("ApplicationIcon"),
-                &icon,
+                icon,
             ),
             (
                 "Software\\Classes\\ZunPDF.Document\\shell\\open",
@@ -209,7 +258,7 @@ mod win32_reg {
             (
                 "Software\\Classes\\ZunPDF.Document\\shell\\open\\command",
                 None,
-                &open_cmd,
+                open_cmd,
             ),
             (
                 "Software\\Classes\\.pdf\\OpenWithProgids",
@@ -218,7 +267,27 @@ mod win32_reg {
             ),
             (&app_key, Some("FriendlyAppName"), "ZunPDF"),
             (&app_types_key, Some(".pdf"), ""),
-            (&app_cmd_key, None, &open_cmd),
+            (&app_cmd_key, None, open_cmd),
+        ];
+        for (subkey, name, val) in entries {
+            set_hkcu_sz(subkey, name, val)?;
+        }
+        Ok(())
+    }
+
+    pub fn register_exe_path(exe: &Path) -> Result<(), String> {
+        let exe_name = exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Cannot resolve executable file name".to_string())?;
+        let exe_str = exe.to_string_lossy();
+        let open_cmd = build_open_command(exe);
+        if is_registration_complete(&open_cmd, &exe_str, exe_name) {
+            return Ok(());
+        }
+        let icon = build_icon_value(exe);
+        write_progid_entries(exe_name, &open_cmd, &icon)?;
+        for (subkey, name, val) in [
             (
                 "Software\\ZunPDF\\Capabilities",
                 Some("ApplicationName"),
@@ -229,28 +298,34 @@ mod win32_reg {
                 Some("ApplicationDescription"),
                 APP_DESC,
             ),
-        ];
-        for (subkey, name, val) in entries {
+            (
+                "Software\\ZunPDF\\Capabilities",
+                Some("ApplicationIcon"),
+                icon.as_str(),
+            ),
+            (
+                "Software\\ZunPDF\\Capabilities\\FileAssociations",
+                Some(".pdf"),
+                "ZunPDF.Document",
+            ),
+            (
+                "Software\\RegisteredApplications",
+                Some("ZunPDF"),
+                "Software\\ZunPDF\\Capabilities",
+            ),
+        ] {
             set_hkcu_sz(subkey, name, val)?;
         }
-        set_hkcu_sz(
-            "Software\\ZunPDF\\Capabilities",
-            Some("ApplicationIcon"),
-            &icon,
-        )?;
-        set_hkcu_sz(
-            "Software\\ZunPDF\\Capabilities\\FileAssociations",
-            Some(".pdf"),
-            "ZunPDF.Document",
-        )?;
-        set_hkcu_sz(
-            "Software\\RegisteredApplications",
-            Some("ZunPDF"),
-            "Software\\ZunPDF\\Capabilities",
-        )?;
-        // SAFETY: `SHCNE_ASSOCCHANGED` with `SHCNF_IDLIST` takes null item pointers by Win32 contract.
+        let app_paths_key = build_app_paths_key(exe_name);
+        set_hkcu_sz(&app_paths_key, None, &exe_str)?;
+        if let Some(parent_dir) = exe.parent() {
+            let parent_str = parent_dir.to_string_lossy();
+            set_hkcu_sz(&app_paths_key, Some("Path"), &parent_str)?;
+        }
+        cleanup_legacy_pdf_document_progid();
+        // SAFETY: `SHCNE_ASSOCCHANGED` with `SHCNF_IDLIST | SHCNF_FLUSH` takes null item pointers by Win32 contract.
         unsafe {
-            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, None, None);
         }
         Ok(())
     }
@@ -287,5 +362,15 @@ mod tests {
             build_icon_value(sample),
             r"C:\Program Files\ZunPDF\ZunPDF.exe,0"
         );
+        assert_eq!(
+            build_app_paths_key("zunpdf-desktop.exe"),
+            r"Software\Microsoft\Windows\CurrentVersion\App Paths\zunpdf-desktop.exe"
+        );
+        assert!(is_legacy_zunpdf_command(
+            r#""C:\Users\Admin\AppData\Local\ZunPDF\zunpdf-desktop.exe" "%1""#
+        ));
+        assert!(!is_legacy_zunpdf_command(
+            r#""C:\Program Files\Foxit Reader\FoxitReader.exe" "%1""#
+        ));
     }
 }

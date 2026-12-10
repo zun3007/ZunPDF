@@ -16,15 +16,20 @@
   WriteRegStr HKCU "Software\ZunPDF\Capabilities" "ApplicationIcon" "$INSTDIR\${MAINBINARYNAME}.exe,0"
   WriteRegStr HKCU "Software\ZunPDF\Capabilities\FileAssociations" ".pdf" "ZunPDF.Document"
   WriteRegStr HKCU "Software\RegisteredApplications" "ZunPDF" "Software\ZunPDF\Capabilities"
-  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\${MAINBINARYNAME}.exe" "Path" "$INSTDIR"
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x1000, i 0, i 0)'
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
-  DeleteRegValue HKCU "Software\RegisteredApplications" "ZunPDF"
-  DeleteRegValue HKCU "Software\Classes\.pdf\OpenWithProgids" "ZunPDF.Document"
-  DeleteRegKey HKCU "Software\ZunPDF\Capabilities"
-  DeleteRegKey /ifempty HKCU "Software\ZunPDF"
-  DeleteRegKey HKCU "Software\Classes\ZunPDF.Document"
-  DeleteRegKey HKCU "Software\Classes\Applications\${MAINBINARYNAME}.exe"
-  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
+  ${If} $UpdateMode <> 1
+    DeleteRegValue HKCU "Software\RegisteredApplications" "ZunPDF"
+    DeleteRegValue HKCU "Software\Classes\.pdf\OpenWithProgids" "ZunPDF.Document"
+    DeleteRegKey HKCU "Software\ZunPDF\Capabilities"
+    DeleteRegKey /ifempty HKCU "Software\ZunPDF"
+    DeleteRegKey HKCU "Software\Classes\ZunPDF.Document"
+    DeleteRegKey HKCU "Software\Classes\Applications\${MAINBINARYNAME}.exe"
+    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\${MAINBINARYNAME}.exe"
+    System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x1000, i 0, i 0)'
+  ${EndIf}
 !macroend

@@ -26,9 +26,9 @@ pub use preprocess::{
     rotate_dynamic_cw, rotate_gray_cw,
 };
 pub use runtime::{
-    OcrModelMeta, OcrRuntimeSession, compute_det_target_size, ctc_greedy_decode,
+    OcrModelMeta, OcrRuntimeSession, RecLineChunk, compute_det_target_size, ctc_greedy_decode,
     ctc_greedy_decode_with_options, ensure_ort_initialized, extract_boxes_from_prob_map,
-    image_to_det_nchw_tensor_array, infer_tile_onnx,
+    image_to_det_nchw_tensor_array, infer_tile_onnx, prepare_rec_chunks, stitch_ocr_chunks,
 };
 
 /// Detect which 0-based pages inside a PDF require OCR (`scan` or `garbled CMap`).

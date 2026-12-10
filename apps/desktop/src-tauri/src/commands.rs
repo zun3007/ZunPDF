@@ -351,7 +351,9 @@ pub fn print_document(
 
 #[tauri::command(async)]
 pub fn open_default_apps_settings(app: AppHandle) -> Result<(), String> {
-    let _ = crate::win_default_app::register_current_exe();
+    if let Err(err) = crate::win_default_app::register_current_exe() {
+        eprintln!("Warning: could not refresh Windows Default Apps registration: {err}");
+    }
     app.opener()
         .open_url(
             "ms-settings:defaultapps?registeredAppUser=ZunPDF",

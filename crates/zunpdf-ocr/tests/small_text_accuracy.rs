@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use image::{Rgb, RgbImage};
+use image::{DynamicImage, Rgb, RgbImage};
 use zunpdf_core::{OcrTextBlock, PdfRect, SafetyPolicy};
 use zunpdf_ocr::{
     compute_det_target_size, ctc_greedy_decode_with_options, extract_boxes_from_prob_map,
-    image_to_det_nchw_tensor_array, merge_tile_boxes_nms,
+    image_to_det_nchw_tensor_array, merge_tile_boxes_nms, prepare_rec_chunks, stitch_ocr_chunks,
 };
 use zunpdf_render_pdfium::{PdfiumActor, embed_invisible_text_layer};
 
@@ -176,4 +176,115 @@ fn benchmark_small_text_a4_end_to_end() {
     assert!(all_text.contains("stability") || all_text.contains("Footnote"));
     assert!(all_text.contains("VNPT-CA") || all_text.contains("chứng thư"));
     let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn wide_line_chunking_respects_max_width_and_stitches_cleanly() {
+    // 1. Wide 2400x40 image with clean white word gaps near the middle splits on gaps.
+    let mut gapped = RgbImage::from_pixel(2400, 40, Rgb([255, 255, 255]));
+    for y in 10..30 {
+        for x in 20..820 {
+            gapped.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+        for x in 900..1720 {
+            gapped.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+        for x in 1800..2360 {
+            gapped.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+    }
+    let chunks_gapped = prepare_rec_chunks(&DynamicImage::ImageRgb8(gapped), 32, 1024);
+    assert!(chunks_gapped.len() >= 2);
+    assert!(
+        chunks_gapped
+            .iter()
+            .all(|c| (32..=1024).contains(&c.image.width()))
+    );
+    assert!(chunks_gapped[1..].iter().all(|c| c.clean_cut_before));
+
+    // 2. Continuous unbroken 2400x40 dark stripe falls back to overlapping chunks <= 1024 px.
+    let mut unbroken = RgbImage::from_pixel(2400, 40, Rgb([255, 255, 255]));
+    for y in 10..30 {
+        for x in 10..2390 {
+            unbroken.put_pixel(x, y, Rgb([15, 15, 15]));
+        }
+    }
+    let chunks_unbroken = prepare_rec_chunks(&DynamicImage::ImageRgb8(unbroken), 32, 1024);
+    assert!(chunks_unbroken.len() >= 2);
+    assert!(
+        chunks_unbroken
+            .iter()
+            .all(|c| (32..=1024).contains(&c.image.width()))
+    );
+    assert!(chunks_unbroken[1..].iter().all(|c| !c.clean_cut_before));
+
+    // 3. Narrow 120x40 crop stays single chunk within [32..=1024].
+    let narrow = RgbImage::from_pixel(120, 40, Rgb([255, 255, 255]));
+    let chunks_narrow = prepare_rec_chunks(&DynamicImage::ImageRgb8(narrow), 32, 1024);
+    assert_eq!(chunks_narrow.len(), 1);
+    assert!((32..=1024).contains(&chunks_narrow[0].image.width()));
+
+    // 4. Clean cut join inserts space; overlapping join deduplicates matching boundary chars.
+    let (clean_joined, clean_conf) = stitch_ocr_chunks(&[
+        ("Cộng hòa".to_string(), 0.95, false),
+        ("xã hội".to_string(), 0.90, true),
+    ]);
+    assert_eq!(clean_joined, "Cộng hòa xã hội");
+    assert!(clean_conf > 0.9);
+
+    let (overlap_joined, _) = stitch_ocr_chunks(&[
+        ("Hợp đồng dị".to_string(), 0.92, false),
+        ("dịch vụ 2026".to_string(), 0.94, false),
+    ]);
+    assert_eq!(overlap_joined, "Hợp đồng dịch vụ 2026");
+}
+
+#[allow(unsafe_code)]
+#[test]
+#[ignore = "runs live ONNX det+AsterNet inference on wide >1140px line to prove no pos_encoder crash"]
+fn wide_line_above_256_tokens_does_not_crash_pos_encoder() {
+    let installed = Path::new(r"C:\Users\Admin\AppData\Local\ZunPDF\addons");
+    if installed.join("ocr").join("rec_vi.onnx").is_file() {
+        // SAFETY: ignored live ONNX regression test.
+        unsafe {
+            std::env::set_var("ZUNPDF_ADDONS_DIR", installed);
+        }
+    } else {
+        panic!("Installed OCR addons not found at {}", installed.display());
+    }
+
+    let mut sess = zunpdf_ocr::OcrRuntimeSession::load().expect("load live OCR addons");
+    // Exact boundary regression: 1140px at height 32 -> T=285 previously crashed `/language_head/pos_encoder/Add`.
+    for width in [1140_u32, 1400_u32, 2400_u32] {
+        let mut line = RgbImage::from_pixel(width, 32, Rgb([255, 255, 255]));
+        for y in 8..24 {
+            for x in (12..width.saturating_sub(12)).step_by(3) {
+                line.put_pixel(x, y, Rgb([20, 20, 20]));
+            }
+        }
+        let direct = sess.recognize_line(&DynamicImage::ImageRgb8(line));
+        assert!(
+            direct.is_ok(),
+            "direct recognize_line failed at width={width}px: {direct:?}"
+        );
+    }
+    for width in [1600_u32, 2400_u32] {
+        // 40px tall dark bar spanning >1140px triggers T > 285 without chunking.
+        let mut wide = RgbImage::from_pixel(width, 96, Rgb([255, 255, 255]));
+        for y in 30..62 {
+            for x in 20..(width - 20) {
+                wide.put_pixel(x, y, Rgb([20, 20, 20]));
+            }
+        }
+        let img = DynamicImage::ImageRgb8(wide);
+        let tile = zunpdf_ocr::TileWindow {
+            x: 0,
+            y: 0,
+            width,
+            height: 96,
+        };
+        let media = PdfRect::new(0.0, 0.0, 595.0, 40.0);
+        let res = sess.infer_tile(&img, tile, 0, 0.0, media);
+        assert!(res.is_ok(), "wide {width}px line crashed ONNX: {res:?}");
+    }
 }

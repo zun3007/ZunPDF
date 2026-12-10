@@ -18,10 +18,12 @@ use crate::preprocess::{TileWindow, map_oriented_px_to_media_pt};
 
 static ORT_ENV_INIT: OnceLock<Result<Environment, String>> = OnceLock::new();
 
-/// Runtime metadata describing recognition input height, channel order, and logit format.
+/// Runtime metadata describing recognition input height, max width, channel order, and logit format.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct OcrModelMeta {
     pub rec_height: u32,
+    #[serde(default)]
+    pub max_rec_width: Option<u32>,
     pub color_order: String,
     pub use_space_char: bool,
     pub log_probs: bool,
@@ -31,10 +33,19 @@ impl Default for OcrModelMeta {
     fn default() -> Self {
         Self {
             rec_height: 48,
+            max_rec_width: None,
             color_order: "bgr".to_string(),
             use_space_char: true,
             log_probs: false,
         }
+    }
+}
+
+impl OcrModelMeta {
+    /// Effective maximum recognition width (`<= 1024 px` default keeps `AsterNet` frames `<= 256`).
+    #[must_use]
+    pub fn effective_max_rec_width(&self) -> u32 {
+        self.max_rec_width.map_or(1024, |w| w.clamp(256, 4096))
     }
 }
 
@@ -155,6 +166,7 @@ fn load_model_meta(ocr_dir: &Path, dict_len: usize) -> OcrModelMeta {
     if dict_len == 226 {
         return OcrModelMeta {
             rec_height: 32,
+            max_rec_width: Some(1024),
             color_order: "rgb".to_string(),
             use_space_char: false,
             log_probs: true,
@@ -308,42 +320,211 @@ pub fn extract_boxes_from_prob_map(
     boxes
 }
 
-fn prepare_rec_rgb(line_crop: &DynamicImage, rec_height: u32) -> RgbImage {
-    let cw = line_crop.width().max(1);
-    let ch = line_crop.height().max(1);
-    let scaled_w =
-        (((cw as f32) * (rec_height as f32 / (ch as f32).max(1.0))).ceil() as u32).clamp(8, 2560);
-    let resized = line_crop
-        .resize_exact(scaled_w, rec_height, FilterType::CatmullRom)
-        .to_rgb8();
+/// Prepared horizontal line chunk bounded by the recognition model's maximum sequence width.
+#[derive(Debug, Clone)]
+pub struct RecLineChunk {
+    pub image: RgbImage,
+    pub clean_cut_before: bool,
+}
 
-    // Pad narrow crops on the right instead of stretching 1-2 character symbols.
-    let min_pad_w = scaled_w.max(32);
-    let mut padded = RgbImage::from_pixel(min_pad_w, rec_height, Rgb([255, 255, 255]));
-    for y in 0..rec_height {
-        for x in 0..scaled_w {
-            padded.put_pixel(x, y, *resized.get_pixel(x, y));
-        }
+fn auto_invert_if_dark_border(img: &mut RgbImage) {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return;
     }
-
-    // Auto-invert light text rendered on dark fills (e.g., badges/inverted table headers).
     let (mut border_sum, mut border_cnt) = (0_u64, 0_u64);
-    for x in 0..scaled_w {
-        let p_top = padded.get_pixel(x, 0).0;
-        let p_bot = padded.get_pixel(x, rec_height - 1).0;
+    for x in 0..w {
+        let p_top = img.get_pixel(x, 0).0;
+        let p_bot = img.get_pixel(x, h - 1).0;
         border_sum += u64::from(p_top[0]) + u64::from(p_top[1]) + u64::from(p_top[2]);
         border_sum += u64::from(p_bot[0]) + u64::from(p_bot[1]) + u64::from(p_bot[2]);
         border_cnt += 6;
     }
     let border_luma = border_sum.checked_div(border_cnt).map_or(255, |v| v as u8);
     if border_luma < 110 {
-        for px in padded.pixels_mut() {
+        for px in img.pixels_mut() {
             px.0[0] = 255_u8.saturating_sub(px.0[0]);
             px.0[1] = 255_u8.saturating_sub(px.0[1]);
             px.0[2] = 255_u8.saturating_sub(px.0[2]);
         }
     }
+}
+
+fn pad_chunk_rgb(src: &RgbImage, x0: u32, x1: u32, max_rec_width: u32) -> RgbImage {
+    let (src_w, h) = src.dimensions();
+    let max_w = max_rec_width.max(32);
+    let end_x = x1.min(src_w);
+    let raw_w = end_x.saturating_sub(x0).min(max_w);
+    let pad_w = raw_w.clamp(32, max_w);
+    let mut padded = RgbImage::from_pixel(pad_w, h, Rgb([255, 255, 255]));
+    for y in 0..h {
+        for x in 0..raw_w {
+            padded.put_pixel(x, y, *src.get_pixel(x0 + x, y));
+        }
+    }
     padded
+}
+
+fn find_best_word_gap_x(img: &RgbImage, win_lo: u32, win_hi: u32, ideal_x: u32) -> Option<u32> {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 || win_lo > win_hi {
+        return None;
+    }
+    let lo = win_lo.min(w - 1);
+    let hi = win_hi.max(lo).min(w - 1);
+    let mut best: Option<(u32, u32, u8)> = None;
+    for x in lo..=hi {
+        let bx0 = x.saturating_sub(1);
+        let bx1 = (x + 1).min(w - 1);
+        let (mut sum, mut cnt) = (0_u64, 0_u64);
+        for y in 0..h {
+            for bx in bx0..=bx1 {
+                let p = img.get_pixel(bx, y).0;
+                sum += u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]);
+                cnt += 3;
+            }
+        }
+        let mean_luma = sum.checked_div(cnt).map_or(0, |v| v as u8);
+        if mean_luma >= 235 {
+            let dist = x.abs_diff(ideal_x);
+            let better = match best {
+                None => true,
+                Some((b_dist, _, b_luma)) => {
+                    dist < b_dist || (dist == b_dist && mean_luma > b_luma)
+                }
+            };
+            if better {
+                best = Some((dist, x, mean_luma));
+            }
+        }
+    }
+    best.map(|(_, x, _)| x)
+}
+
+/// Resize a cropped text line to `rec_height` and split into chunks guaranteed `<= max_rec_width`.
+#[must_use]
+pub fn prepare_rec_chunks(
+    line_crop: &DynamicImage,
+    rec_height: u32,
+    max_rec_width: u32,
+) -> Vec<RecLineChunk> {
+    let max_w = max_rec_width.max(256);
+    let cw = line_crop.width().max(1);
+    let ch = line_crop.height().max(1);
+    let scaled_w = (((cw as f32) * (rec_height as f32 / ch as f32)).ceil() as u32).clamp(8, 8192);
+    let mut resized = line_crop
+        .resize_exact(scaled_w, rec_height, FilterType::CatmullRom)
+        .to_rgb8();
+    // Auto-invert once across the full line so light-on-dark badges stay uniform across chunks.
+    auto_invert_if_dark_border(&mut resized);
+
+    if scaled_w <= max_w {
+        return vec![RecLineChunk {
+            image: pad_chunk_rgb(&resized, 0, scaled_w, max_w),
+            clean_cut_before: false,
+        }];
+    }
+
+    let chunk_target = max_w.clamp(128, 960);
+    let overlap = (chunk_target / 15).clamp(32, 64);
+    let mut chunks = Vec::new();
+    let mut x0 = 0_u32;
+    let mut next_clean = false;
+
+    while x0 < scaled_w {
+        let rem = scaled_w - x0;
+        if rem <= max_w {
+            chunks.push(RecLineChunk {
+                image: pad_chunk_rgb(&resized, x0, scaled_w, max_w),
+                clean_cut_before: next_clean,
+            });
+            break;
+        }
+        let rem_chunks = rem.div_ceil(chunk_target).max(2);
+        let step = rem.div_ceil(rem_chunks).min(chunk_target);
+        let ideal = (x0 + step).min(x0 + max_w);
+        let win_lo = (x0 + step / 2).max(x0 + 64);
+        let win_hi = (x0 + max_w).min(scaled_w.saturating_sub(1));
+
+        if let Some(gap_x) = find_best_word_gap_x(&resized, win_lo, win_hi, ideal) {
+            let x1 = gap_x.clamp(x0 + 32, (x0 + max_w).min(scaled_w));
+            chunks.push(RecLineChunk {
+                image: pad_chunk_rgb(&resized, x0, x1, max_w),
+                clean_cut_before: next_clean,
+            });
+            x0 = x1;
+            next_clean = true;
+        } else {
+            let x1 = (ideal + overlap / 2).min(x0 + max_w).min(scaled_w);
+            chunks.push(RecLineChunk {
+                image: pad_chunk_rgb(&resized, x0, x1, max_w),
+                clean_cut_before: next_clean,
+            });
+            x0 = x1.saturating_sub(overlap).max(x0 + 32);
+            next_clean = false;
+        }
+    }
+    chunks
+}
+
+fn overlap_prefix_chars(prev: &str, next: &str) -> usize {
+    let prev_chars: Vec<char> = prev.chars().collect();
+    let next_chars: Vec<char> = next.chars().take(24).collect();
+    let tail_start = prev_chars.len().saturating_sub(24);
+    let tail = &prev_chars[tail_start..];
+    let max_k = tail.len().min(next_chars.len());
+    for k in (2..=max_k).rev() {
+        if tail[tail.len() - k..] == next_chars[..k] {
+            return k;
+        }
+    }
+    0
+}
+
+/// Stitch decoded OCR chunks for a single line, respecting clean word cuts and overlapping joins.
+#[must_use]
+pub fn stitch_ocr_chunks(parts: &[(String, f32, bool)]) -> (String, f32) {
+    let mut acc = String::new();
+    let mut weighted_conf = 0.0_f32;
+    let mut total_chars = 0_usize;
+
+    for (raw_text, conf, clean_cut_before) in parts {
+        let txt = raw_text.trim();
+        if txt.is_empty() || *conf < 0.20 {
+            continue;
+        }
+        let char_len = txt.chars().count();
+        weighted_conf += conf * char_len as f32;
+        total_chars += char_len;
+
+        if acc.is_empty() {
+            acc.push_str(txt);
+            continue;
+        }
+        let skip_chars = if *clean_cut_before {
+            0
+        } else {
+            overlap_prefix_chars(&acc, txt)
+        };
+        if skip_chars >= 2 {
+            for ch in txt.chars().skip(skip_chars) {
+                acc.push(ch);
+            }
+        } else {
+            if !acc.ends_with(' ') && !txt.starts_with(' ') {
+                acc.push(' ');
+            }
+            acc.push_str(txt);
+        }
+    }
+
+    let nfc: String = acc.trim().nfc().collect();
+    let mean_conf = if total_chars > 0 {
+        weighted_conf / total_chars as f32
+    } else {
+        0.0
+    };
+    (nfc, mean_conf)
 }
 
 /// Reusable ONNX Runtime sessions (`det.onnx`, `rec_vi.onnx`), metadata, and CTC dictionary.
@@ -386,6 +567,46 @@ impl OcrRuntimeSession {
         })
     }
 
+    /// Recognize a single cropped line, chunking wide aspect ratios cleanly within model limits.
+    pub fn recognize_line(&mut self, line_crop: &DynamicImage) -> ZunResult<(String, f32)> {
+        let rec_height = self.meta.rec_height.clamp(24, 64);
+        let max_rec_width = self.meta.effective_max_rec_width();
+        let bgr_rec = self.meta.color_order.eq_ignore_ascii_case("bgr");
+        let chunks = prepare_rec_chunks(line_crop, rec_height, max_rec_width);
+        let mut decoded = Vec::with_capacity(chunks.len());
+
+        for chunk in chunks {
+            if chunk.image.width() > max_rec_width {
+                return Err(ZunError::InvalidArgument(format!(
+                    "OCR chunk width {} exceeds model limit {max_rec_width}",
+                    chunk.image.width()
+                )));
+            }
+            let rec_in = image_to_rec_nchw_tensor(&chunk.image, bgr_rec)?;
+            let rec_out = self
+                .rec_sess
+                .run(ort::inputs![rec_in])
+                .map_err(|e| ZunError::InvalidArgument(format!("Rec inference error: {e}")))?;
+            let rec_tensor = rec_out.values().next().ok_or_else(|| {
+                ZunError::InvalidArgument("Rec inference returned no outputs".into())
+            })?;
+            let (shape, logits) = rec_tensor
+                .try_extract_tensor::<f32>()
+                .map_err(|e| ZunError::InvalidArgument(format!("Rec output extract error: {e}")))?;
+            let num_classes = shape.last().copied().unwrap_or(0).max(0) as usize;
+            let (text, conf) = ctc_greedy_decode_with_options(
+                logits,
+                num_classes,
+                &self.dict,
+                self.meta.use_space_char,
+                self.meta.log_probs,
+            );
+            decoded.push((text, conf, chunk.clean_cut_before));
+        }
+
+        Ok(stitch_ocr_chunks(&decoded))
+    }
+
     /// Run inference across one sliding tile and project detections back into original `media_box`.
     pub fn infer_tile(
         &mut self,
@@ -426,11 +647,11 @@ impl OcrRuntimeSession {
 
         let raw_boxes =
             extract_boxes_from_prob_map(prob_slice, det_w as usize, det_h as usize, 0.25);
+        drop(det_out);
         let scale_x = tile.width as f32 / det_w as f32;
         let scale_y = tile.height as f32 / det_h as f32;
         let img_w = page_img.width().max(1) as f32;
         let img_h = page_img.height().max(1) as f32;
-        let bgr_rec = self.meta.color_order.eq_ignore_ascii_case("bgr");
 
         let mut out_blocks = Vec::new();
         for b in raw_boxes {
@@ -444,26 +665,7 @@ impl OcrRuntimeSession {
                 continue;
             }
             let line_crop = page_img.crop_imm(px0, py0, cw, ch);
-            let rec_rgb = prepare_rec_rgb(&line_crop, self.meta.rec_height.clamp(24, 64));
-            let rec_in = image_to_rec_nchw_tensor(&rec_rgb, bgr_rec)?;
-            let rec_out = self
-                .rec_sess
-                .run(ort::inputs![rec_in])
-                .map_err(|e| ZunError::InvalidArgument(format!("Rec inference error: {e}")))?;
-            let rec_tensor = rec_out.values().next().ok_or_else(|| {
-                ZunError::InvalidArgument("Rec inference returned no outputs".into())
-            })?;
-            let (shape, logits) = rec_tensor
-                .try_extract_tensor::<f32>()
-                .map_err(|e| ZunError::InvalidArgument(format!("Rec output extract error: {e}")))?;
-            let num_classes = shape.last().copied().unwrap_or(0).max(0) as usize;
-            let (text, conf) = ctc_greedy_decode_with_options(
-                logits,
-                num_classes,
-                &self.dict,
-                self.meta.use_space_char,
-                self.meta.log_probs,
-            );
+            let (text, conf) = self.recognize_line(&line_crop)?;
             if text.is_empty() || conf < 0.30 {
                 continue;
             }

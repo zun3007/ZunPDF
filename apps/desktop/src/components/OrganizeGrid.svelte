@@ -281,7 +281,7 @@
   }
 </script>
 
-<svelte:window onpointermove={handleWindowPointerMove} onpointerup={endPointerDrag} onpointercancel={endPointerDrag} onkeydown={(e) => { if (e.key === 'Escape') showToolsMenu = false; }} />
+<svelte:window onpointermove={handleWindowPointerMove} onpointerup={endPointerDrag} onpointercancel={endPointerDrag} onpointerdown={(e) => { if (showToolsMenu && !(e.target instanceof Element && e.target.closest('.tools-menu-wrap'))) showToolsMenu = false; }} onkeydown={(e) => { if (e.key === 'Escape') showToolsMenu = false; }} />
 
 {#if doc}
   <section class="organize-workspace" aria-label={i18n.msg.lensOrganize}>
@@ -295,7 +295,7 @@
       </div>
 
       <div class="bar-actions">
-        <div class="size-seg" role="group" aria-label={i18n.msg.organizeSizeMd}>
+        <div class="size-seg" role="group" aria-label={i18n.msg.organizeCardSizeLabel}>
           {#each (['sm', 'md', 'lg'] as const) as sz}
             <button type="button" class="seg-chip" class:selected={cardSize === sz} aria-pressed={cardSize === sz} onclick={() => (cardSize = sz)}>
               {sz === 'sm' ? i18n.msg.organizeSizeSm : sz === 'md' ? i18n.msg.organizeSizeMd : i18n.msg.organizeSizeLg}
@@ -306,14 +306,14 @@
         <button type="button" class="btn-outline" onclick={() => handleInsertPdf()}><FilePlus2 size={14} /><span>{i18n.msg.organizeInsertPdf}</span></button>
         <button type="button" class="btn-outline" onclick={() => handleAddImages()}><ImagePlus size={14} /><span>{i18n.msg.organizeAddImages}</span></button>
         <div class="tools-menu-wrap">
-          <button type="button" class="btn-outline" aria-expanded={showToolsMenu} onclick={() => (showToolsMenu = !showToolsMenu)}>
-            <Sparkles size={14} /><span>{i18n.msg.organizeToolsBtn}</span>
+          <button type="button" class="btn-outline" aria-haspopup="menu" aria-expanded={showToolsMenu} onclick={() => (showToolsMenu = !showToolsMenu)}>
+            <Sparkles size={14} /><span>{i18n.msg.toolsMenu}</span>
           </button>
           {#if showToolsMenu}
-            <div class="tools-menu-pop">
-              <button type="button" onclick={() => { studio.toolsModalTab = 'watermark'; studio.toolsModalOpen = true; }}><Sparkles size={14} /><span>{i18n.msg.organizeToolsBtn}</span></button>
-              <button type="button" onclick={() => (studio.compressModalOpen = true)}><Minimize2 size={14} /><span>{i18n.msg.organizeCompressBtn}</span></button>
-              <button type="button" onclick={() => { studio.toolsModalTab = 'export'; studio.toolsModalOpen = true; }}><FileSpreadsheet size={14} /><span>{i18n.msg.organizeExportBtn}</span></button>
+            <div class="tools-menu-pop" role="menu">
+              <button type="button" role="menuitem" onclick={() => { studio.toolsModalTab = 'watermark'; studio.toolsModalOpen = true; }}><Sparkles size={14} /><span>{i18n.msg.organizeToolsBtn}</span></button>
+              <button type="button" role="menuitem" onclick={() => (studio.compressModalOpen = true)}><Minimize2 size={14} /><span>{i18n.msg.organizeCompressBtn}</span></button>
+              <button type="button" role="menuitem" onclick={() => { studio.toolsModalTab = 'export'; studio.toolsModalOpen = true; }}><FileSpreadsheet size={14} /><span>{i18n.msg.organizeExportBtn}</span></button>
             </div>
           {/if}
         </div>

@@ -329,5 +329,7 @@
   "pageJumpLabel": "Jump to page number",
   "printInvalidRange": "Invalid page range (e.g. 1-3, 5).",
   "dropPdfOverlay": "Drop PDF files here to open",
-  "renderErrorPage": "Could not render page {page}"
+  "renderErrorPage": "Could not render page {page}",
+  "organizeCardSizeLabel": "Page card size",
+  "openTabsLabel": "Open document tabs"
 }

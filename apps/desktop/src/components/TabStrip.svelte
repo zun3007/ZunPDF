@@ -15,7 +15,7 @@
     <div
       class="tabs-list"
       role="group"
-      aria-label={i18n.msg.homeTitle}
+      aria-label={i18n.msg.openTabsLabel}
       use:rovingTabs={{ itemSelector: '.tab-home, .doc-tab-select' }}
     >
       <button

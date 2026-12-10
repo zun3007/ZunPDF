@@ -329,5 +329,7 @@
   "pageJumpLabel": "Nhập số trang để chuyển tới",
   "printInvalidRange": "Vùng trang chưa hợp lệ (ví dụ: 1-3, 5).",
   "dropPdfOverlay": "Thả tệp PDF vào đây để mở ngay",
-  "renderErrorPage": "Không hiển thị được trang {page}"
+  "renderErrorPage": "Không hiển thị được trang {page}",
+  "organizeCardSizeLabel": "Kích thước khung xem trước",
+  "openTabsLabel": "Danh sách thẻ tài liệu"
 }

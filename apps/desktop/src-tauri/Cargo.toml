@@ -32,3 +32,6 @@ zunpdf-ocr = { path = "../../../crates/zunpdf-ocr" }
 zunpdf-render-pdfium = { path = "../../../crates/zunpdf-render-pdfium" }
 zunpdf-sign = { path = "../../../crates/zunpdf-sign" }
 zunpdf-struct = { path = "../../../crates/zunpdf-struct" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Security", "Win32_System_Registry", "Win32_UI_Shell"] }

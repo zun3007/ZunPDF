@@ -286,8 +286,16 @@ pub fn print_document(
 
 #[tauri::command]
 pub fn open_default_apps_settings(app: AppHandle) -> Result<(), String> {
+    let _ = crate::win_default_app::register_current_exe();
     app.opener()
-        .open_url("ms-settings:defaultapps", None::<&str>)
+        .open_url(
+            "ms-settings:defaultapps?registeredAppUser=ZunPDF",
+            None::<&str>,
+        )
+        .or_else(|_| {
+            app.opener()
+                .open_url("ms-settings:defaultapps", None::<&str>)
+        })
         .map_err(|e| e.to_string())
 }
 

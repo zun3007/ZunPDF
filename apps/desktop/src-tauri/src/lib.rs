@@ -5,6 +5,7 @@ mod commands_office;
 mod commands_phase3;
 mod state;
 mod tray;
+mod win_default_app;
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -102,6 +103,7 @@ pub fn run() {
             commands_phase3::ai_run_chat_cmd,
         ])
         .setup(|app| {
+            let _ = win_default_app::register_current_exe();
             setup_tray(app.handle())?;
             Ok(())
         })

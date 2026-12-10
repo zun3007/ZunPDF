@@ -159,3 +159,82 @@ export function rovingTabs(node: HTMLElement, options: RovingTabsOptions = {}) {
     },
   };
 }
+
+export interface MenuPopoverOptions {
+  onClose: () => void;
+}
+
+/** WAI-ARIA Menu Button popover: focuses first menuitem on open, ArrowUp/Down/Home/End roving, Escape focus-restore, Tab & outside-click dismiss. */
+export function menuPopover(node: HTMLElement, options: MenuPopoverOptions) {
+  let onClose = options.onClose;
+  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+  function getItems(): HTMLElement[] {
+    return Array.from(
+      node.querySelectorAll<HTMLElement>('[role="menuitem"]:not([disabled])'),
+    ).filter((el) => el.offsetParent !== null);
+  }
+
+  function focusAt(items: HTMLElement[], idx: number): void {
+    for (let i = 0; i < items.length; i++) {
+      items[i].setAttribute('tabindex', i === idx ? '0' : '-1');
+    }
+    items[idx]?.focus({ preventScroll: true });
+  }
+
+  queueMicrotask(() => {
+    if (!node.isConnected) return;
+    const items = getItems();
+    if (items.length > 0) focusAt(items, 0);
+  });
+
+  function handleKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+      if (opener && opener.isConnected) {
+        queueMicrotask(() => opener.focus({ preventScroll: true }));
+      }
+      return;
+    }
+    if (event.key === 'Tab') {
+      onClose();
+      return;
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    const items = getItems();
+    if (items.length === 0) return;
+    event.preventDefault();
+    const cur = items.findIndex((el) => el === document.activeElement || el.contains(document.activeElement));
+    const next =
+      event.key === 'Home'
+        ? 0
+        : event.key === 'End'
+          ? items.length - 1
+          : event.key === 'ArrowDown'
+            ? (cur < 0 ? 0 : (cur + 1) % items.length)
+            : (cur <= 0 ? items.length - 1 : cur - 1);
+    focusAt(items, next);
+  }
+
+  function handleWindowPointerDown(event: PointerEvent): void {
+    const target = event.target;
+    if (!(target instanceof Node)) return;
+    if (node.contains(target) || (opener && opener.contains(target))) return;
+    onClose();
+  }
+
+  node.addEventListener('keydown', handleKeydown);
+  window.addEventListener('pointerdown', handleWindowPointerDown);
+
+  return {
+    update(next: MenuPopoverOptions) {
+      onClose = next.onClose;
+    },
+    destroy() {
+      node.removeEventListener('keydown', handleKeydown);
+      window.removeEventListener('pointerdown', handleWindowPointerDown);
+    },
+  };
+}

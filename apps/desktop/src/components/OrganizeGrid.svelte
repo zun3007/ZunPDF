@@ -8,6 +8,7 @@
     Minimize2, RotateCw, Save, Sparkles, Trash2, Undo2,
   } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
+  import { menuPopover } from '../lib/a11y';
   import { pageCanvasAction } from '../lib/canvas_action';
   import { closeDocument, openDocument, pickPdfFilesDialog } from '../lib/ipc';
   import {
@@ -281,7 +282,7 @@
   }
 </script>
 
-<svelte:window onpointermove={handleWindowPointerMove} onpointerup={endPointerDrag} onpointercancel={endPointerDrag} onpointerdown={(e) => { if (showToolsMenu && !(e.target instanceof Element && e.target.closest('.tools-menu-wrap'))) showToolsMenu = false; }} onkeydown={(e) => { if (e.key === 'Escape') showToolsMenu = false; }} />
+<svelte:window onpointermove={handleWindowPointerMove} onpointerup={endPointerDrag} onpointercancel={endPointerDrag} />
 
 {#if doc}
   <section class="organize-workspace" aria-label={i18n.msg.lensOrganize}>
@@ -310,7 +311,7 @@
             <Sparkles size={14} /><span>{i18n.msg.toolsMenu}</span>
           </button>
           {#if showToolsMenu}
-            <div class="tools-menu-pop" role="menu">
+            <div class="tools-menu-pop" role="menu" use:menuPopover={{ onClose: () => (showToolsMenu = false) }}>
               <button type="button" role="menuitem" onclick={() => { studio.toolsModalTab = 'watermark'; studio.toolsModalOpen = true; }}><Sparkles size={14} /><span>{i18n.msg.organizeToolsBtn}</span></button>
               <button type="button" role="menuitem" onclick={() => (studio.compressModalOpen = true)}><Minimize2 size={14} /><span>{i18n.msg.organizeCompressBtn}</span></button>
               <button type="button" role="menuitem" onclick={() => { studio.toolsModalTab = 'export'; studio.toolsModalOpen = true; }}><FileSpreadsheet size={14} /><span>{i18n.msg.organizeExportBtn}</span></button>

@@ -546,6 +546,11 @@ pub fn search_document_unicode(
     })
 }
 
+fn is_safe_external_uri(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+}
+
 fn resolve_link_target(link: &PdfLink<'_>) -> (Option<u32>, Option<String>) {
     let mut dest_page: Option<u32> = None;
     let mut uri: Option<String> = None;
@@ -555,7 +560,7 @@ fn resolve_link_target(link: &PdfLink<'_>) -> (Option<u32>, Option<String>) {
                 .uri()
                 .ok()
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty() && is_safe_external_uri(s));
         }
         Some(PdfAction::LocalDestination(local_act)) => {
             dest_page = local_act
@@ -678,5 +683,15 @@ mod tests {
         assert!(hits[0].snippet.ends_with('…'));
         assert!(hits[0].snippet.contains("mục tiêu"));
         assert_eq!(hits[0].rects.len(), 1);
+    }
+
+    #[test]
+    fn external_uri_allowlist_blocks_unsafe_schemes() {
+        assert!(is_safe_external_uri("https://zunpdf.example/doc"));
+        assert!(is_safe_external_uri("http://intranet.local/guide"));
+        assert!(is_safe_external_uri("mailto:support@zunpdf.vn"));
+        assert!(!is_safe_external_uri("javascript:alert(1)"));
+        assert!(!is_safe_external_uri("data:text/html,<script>1</script>"));
+        assert!(!is_safe_external_uri("file:///C:/Windows/win.ini"));
     }
 }

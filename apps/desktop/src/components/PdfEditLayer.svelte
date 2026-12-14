@@ -191,7 +191,7 @@
     committing = true;
     const run = (async () => {
       try {
-        const ok = await studio.commitInlineTextEdit(commit);
+        const ok = await studio.commitInlineTextEdit(commit, docId);
         if (ok) {
           if (activeBlock?.block_id === blk.block_id) activeBlock = null;
           onAfterEdit?.();

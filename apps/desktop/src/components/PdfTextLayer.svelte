@@ -115,12 +115,22 @@
     });
   }
 
+  function safeLinkUri(raw: string | null): string | null {
+    if (!raw) return null;
+    const trimmed = raw.trim();
+    return /^(https?:\/\/|mailto:)/i.test(trimmed) ? trimmed : null;
+  }
+
   function handleLinkClick(event: MouseEvent, link: PdfLinkRegion): void {
     event.preventDefault(); event.stopPropagation();
-    if (link.dest_page !== null) onJumpToPage?.(link.dest_page);
-    else if (link.uri) {
-      if (onOpenExternalUrl) onOpenExternalUrl(link.uri);
-      else window.open(link.uri, '_blank', 'noopener,noreferrer');
+    if (link.dest_page !== null) {
+      onJumpToPage?.(link.dest_page);
+      return;
+    }
+    const safeUri = safeLinkUri(link.uri);
+    if (safeUri) {
+      if (onOpenExternalUrl) onOpenExternalUrl(safeUri);
+      else window.open(safeUri, '_blank', 'noopener,noreferrer');
     }
   }
 </script>
@@ -152,10 +162,11 @@
 >
   {#each links as link, idx (idx)}
     {@const s = clampNormPct(link.rect, 0.6, 0.6)}
+    {@const safeUri = safeLinkUri(link.uri)}
     <a
       class="pdf-link-hit"
-      href={link.uri ?? `#page-${(link.dest_page ?? 0) + 1}`}
-      aria-label={link.uri ?? `${i18n.msg.pageLabel} ${(link.dest_page ?? 0) + 1}`}
+      href={safeUri ?? (link.dest_page !== null ? `#page-${link.dest_page + 1}` : '#')}
+      aria-label={safeUri ?? `${i18n.msg.pageLabel} ${(link.dest_page ?? 0) + 1}`}
       style:left={s.left} style:top={s.top} style:width={s.width} style:height={s.height}
       onpointerdown={(e) => e.stopPropagation()}
       onclick={(e) => handleLinkClick(e, link)}

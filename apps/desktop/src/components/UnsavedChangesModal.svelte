@@ -38,7 +38,7 @@
     const shouldCloseWin = Boolean(prompt.closeWindowAfter);
     busy = true;
     try {
-      studio.setActiveTab(tabId);
+      await studio.setActiveTab(tabId);
       const ok = await studio.saveActiveDoc();
       if (ok) {
         await studio.closeTab(tabId, true);
@@ -66,7 +66,7 @@
     if (!prompt || busy) return;
     busy = true;
     try {
-      studio.setActiveTab(prompt.tabId);
+      await studio.setActiveTab(prompt.tabId);
       await studio.saveActiveDocAs();
     } finally {
       busy = false;
@@ -77,7 +77,7 @@
     if (!prompt || busy) return;
     busy = true;
     try {
-      studio.setActiveTab(prompt.tabId);
+      await studio.setActiveTab(prompt.tabId);
       await studio.saveActiveDoc(true);
     } finally {
       busy = false;

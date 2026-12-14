@@ -64,13 +64,18 @@ export interface QueuedAnnotation extends AnnotationSpec {
 
 class StudioStore {
   tabs = $state<DocumentTabState[]>([]);
-  activeTabId = $state<string>('home');
+  private _activeTabId = $state<string>('home');
+  get activeTabId(): string { return this._activeTabId; }
+  set activeTabId(next: string) {
+    if (this._activeTabId === next) return;
+    void this.flushInlineEdit();
+    this._activeTabId = next;
+    this.scheduleRecoveryDraftSave();
+  }
   activeLens = $state<OfficeLens>('read');
   theme = $state<ThemeMode>(readStored<ThemeMode>('zunpdf-theme', 'light'));
   nightPaperTint = $state<boolean>(readStored<string>('zunpdf-night-paper', 'false') === 'true');
-  sideRailOpen = $state<boolean>(
-    typeof window !== 'undefined' ? window.innerWidth >= 1440 : false,
-  );
+  sideRailOpen = $state<boolean>(typeof window !== 'undefined' ? window.innerWidth >= 1440 : false);
   sideRailTab = $state<SideRailTab>('thumbs');
   splitViewEnabled = $state<boolean>(false);
   commandPaletteOpen = $state<boolean>(false);
@@ -82,9 +87,7 @@ class StudioStore {
   settingsModalOpen = $state<boolean>(false);
   aiEnabled = $state<boolean>(readStored<string>('zunpdf-ai-enabled', 'false') === 'true');
   aiDrawerOpen = $state<boolean>(false);
-  autoUpdateEnabled = $state<boolean>(
-    readStored<string>('zunpdf-autoupdate', 'true') === 'true',
-  );
+  autoUpdateEnabled = $state<boolean>(readStored<string>('zunpdf-autoupdate', 'true') === 'true');
   availableUpdateVersion = $state<string | null>(null);
   compareModeOpen = $state<boolean>(false);
   compareLeftPath = $state<string>('preview://contract-2026.pdf');
@@ -92,9 +95,7 @@ class StudioStore {
   activeStampToPlace = $state<SavedStamp | null>(null);
   stampWidthPt = $state<number>(130);
   savedStamps = $state<SavedStamp[]>(readStoredJsonList<SavedStamp>('zunpdf-stamps', 12));
-  defaultBannerDismissed = $state<boolean>(
-    readStored<string>('zunpdf-default-dismissed', 'false') === 'true',
-  );
+  defaultBannerDismissed = $state<boolean>(readStored<string>('zunpdf-default-dismissed', 'false') === 'true');
   trayWarmMode = $state<boolean>(true);
   toastText = $state<string | null>(null);
   passwordPrompt = $state<{ path: string; error: string | null } | null>(null);
@@ -107,9 +108,7 @@ class StudioStore {
   unsavedPrompt = $state<UnsavedPromptState | null>(null);
   editTargetHint = $state<{ pageIndex: number; rect: PdfRect } | null>(null);
   pickSignatureSpotActive = $state<boolean>(false);
-  pickedSignatureSpot = $state<{ pageIndex: number; rect: [number, number, number, number] } | null>(
-    null,
-  );
+  pickedSignatureSpot = $state<{ pageIndex: number; rect: [number, number, number, number] } | null>(null);
   focusSearchSeq = $state<number>(0);
   private scrollSeq = 0;
   private toastTimer: number | null = null;
@@ -358,8 +357,11 @@ class StudioStore {
     this.unsavedPrompt = null;
   }
 
-  setActiveTab(tabId: string): void {
-    this.activeTabId = tabId;
+  async setActiveTab(tabId: string): Promise<void> {
+    if (this._activeTabId !== tabId) {
+      await this.flushInlineEdit();
+    }
+    this._activeTabId = tabId;
     this.scheduleRecoveryDraftSave();
   }
 
@@ -658,8 +660,11 @@ class StudioStore {
     }
   }
 
-  async commitInlineTextEdit(commit: TextEditCommit): Promise<boolean> {
-    const doc = this.activeDoc;
+  async commitInlineTextEdit(commit: TextEditCommit, docIdOverride?: number): Promise<boolean> {
+    const doc =
+      docIdOverride !== undefined
+        ? (this.tabs.find((t) => t.docId === docIdOverride) ?? null)
+        : this.activeDoc;
     if (!doc) return false;
     const ok = await this.runDocMutation(doc, () => applyInlineTextEdit(doc.docId, commit));
     if (ok) this.editTargetHint = null;
@@ -715,6 +720,7 @@ class StudioStore {
   }
 
   async undoActiveDoc(): Promise<void> {
+    await this.flushInlineEdit();
     const doc = this.activeDoc;
     if (!doc || !doc.canUndo) return;
     await this.runDocMutation(doc, () => undoDocument(doc.docId));
@@ -722,6 +728,7 @@ class StudioStore {
   }
 
   async redoActiveDoc(): Promise<void> {
+    await this.flushInlineEdit();
     const doc = this.activeDoc;
     if (!doc || !doc.canRedo) return;
     await this.runDocMutation(doc, () => redoDocument(doc.docId));
@@ -739,9 +746,7 @@ class StudioStore {
     try {
       const status = await saveDocument(doc.docId, null);
       applySaveStatusToTab(doc, status);
-      if (this.unsavedPrompt?.tabId === doc.tabId) {
-        this.unsavedPrompt = null;
-      }
+      if (this.unsavedPrompt?.tabId === doc.tabId) this.unsavedPrompt = null;
       this.showToast(i18n.msg.savedInPlaceToast);
       return true;
     } catch (err) {
@@ -751,12 +756,7 @@ class StudioStore {
   }
 
   private recordRecentFile(path: string, title: string, fileSizeMb: number): void {
-    this.recentFiles = prependRecentFile(this.recentFiles, {
-      path,
-      title,
-      file_size_mb: fileSizeMb,
-      opened_at: Date.now(),
-    });
+    this.recentFiles = prependRecentFile(this.recentFiles, { path, title, file_size_mb: fileSizeMb, opened_at: Date.now() });
     writeStoredJson('zunpdf-recent', this.recentFiles);
   }
 
@@ -769,9 +769,7 @@ class StudioStore {
       if (!outPath) return false;
       const status = await saveDocument(doc.docId, outPath);
       applySaveStatusToTab(doc, status, outPath);
-      if (this.unsavedPrompt?.tabId === doc.tabId) {
-        this.unsavedPrompt = null;
-      }
+      if (this.unsavedPrompt?.tabId === doc.tabId) this.unsavedPrompt = null;
       this.recordRecentFile(doc.path, doc.title, doc.fileSizeMb);
       void this.persistRecoveryDraft();
       this.showToast(i18n.msg.savedInPlaceToast);

@@ -1,10 +1,10 @@
 # Living Project Atlas & Shared Mental Model — `ZunPDF`
 
 ## 1. Shared Mental Model 4-Chunk Sync (<= 10-Second Read)
-1. **Business Intent:** **Primary Goal:** Deliver verified bounded-horizon increments (Verified scenarios: 0, Open: 2, Spec-to-Code MCI: FAIL (1 MCI))
-2. **Causal Data Flow (`UI -> API -> Data`):** PdfEditLayer.svelte -> PdfEditLayer.svelte -> PdfEditLayer_state | PdfTextLayer.svelte -> PdfTextLayer.svelte -> PdfTextLayer_state | UnsavedChangesModal.svelte -> UnsavedChangesModal.svelte -> UnsavedChangesModal_state
+1. **Business Intent:** **Primary Goal:** Deliver verified bounded-horizon increments (Verified scenarios: 2, Open: 0, Spec-to-Code MCI: FAIL (7 MCI))
+2. **Causal Data Flow (`UI -> API -> Data`):** product-spec.md -> product-spec.md -> product-spec_state | progress.md -> progress.md -> progress_state | acceptance-matrix.md -> acceptance-matrix.md -> acceptance-matrix_state
 3. **Untouched Blast-Radius Shield:** 100% untouched sibling modules: .env.example, apps/desktop/src/i18n/index.svelte.ts, apps/desktop/src/lib/a11y.ts, apps/desktop/src/lib/canvas_action.ts, apps/desktop/src/lib/doc_mutations.ts, apps/desktop/src/lib/ipc.ts
-4. **Boundary Risks & 10s Spot-Check:** Orphaned Read entities: 0 (none) | Complexity hotspots (cc>=15): 1 | 10s Spot-Check: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`
+4. **Boundary Risks & 10s Spot-Check:** Orphaned Read entities: 0 (none) | Complexity hotspots (cc>=15): 0 | 10s Spot-Check: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`
 - **Snapshot Delta:** No prior baseline snapshot.
 
 ## 2. Review Spotlight (Top-3 Verification Questions)
@@ -15,35 +15,30 @@
 ## 3. End-to-End Business & User Flows (`User Journey -> UI -> API -> Data`)
 ```mermaid
 flowchart LR
-    U1["UI: PdfEditLayer.svelte"] --> A1["Engine/API: PdfEditLayer.svelte"] --> D1["Data: PdfEditLayer_state (CLOSED_SSOT)"]
-    U2["UI: PdfTextLayer.svelte"] --> A2["Engine/API: PdfTextLayer.svelte"] --> D2["Data: PdfTextLayer_state (CLOSED_SSOT)"]
+    U1["UI: product-spec.md"] --> A1["Engine/API: product-spec.md"] --> D1["Data: product-spec_state (CLOSED_SSOT)"]
+    U2["UI: progress.md"] --> A2["Engine/API: progress.md"] --> D2["Data: progress_state (CLOSED_SSOT)"]
 ```
 
 | Flow ID | UI Surface / Entry | API / Domain Service | Data Entity / Table | Lifecycle Status |
 |---|---|---|---|---|
-| `FLOW-01` | `apps/desktop/src/components/PdfEditLayer.svelte` | `apps/desktop/src/components/PdfEditLayer.svelte` | `PdfEditLayer_state` | **CLOSED_SSOT** |
-| `FLOW-02` | `apps/desktop/src/components/PdfTextLayer.svelte` | `apps/desktop/src/components/PdfTextLayer.svelte` | `PdfTextLayer_state` | **CLOSED_SSOT** |
-| `FLOW-03` | `apps/desktop/src/components/UnsavedChangesModal.svelte` | `apps/desktop/src/components/UnsavedChangesModal.svelte` | `UnsavedChangesModal_state` | **CLOSED_SSOT** |
+| `FLOW-01` | `docs/product-spec.md` | `docs/product-spec.md` | `product-spec_state` | **CLOSED_SSOT** |
+| `FLOW-02` | `docs/progress.md` | `docs/progress.md` | `progress_state` | **CLOSED_SSOT** |
+| `FLOW-03` | `docs/acceptance-matrix.md` | `docs/acceptance-matrix.md` | `acceptance-matrix_state` | **CLOSED_SSOT** |
 
 ## 4. 5-Layer Architecture Delta & Blast-Radius Map
 ```mermaid
 flowchart LR
-    S1["MODIFIED: search.rs (Domain Engine)"]
-    S2["MODIFIED: store.svelte.ts (Api Wiring)"]
-    S3["MODIFIED: PdfEditLayer.svelte (Surface Ui)"]
-    S4["MODIFIED: PdfTextLayer.svelte (Surface Ui)"]
-    S5["MODIFIED: UnsavedChangesModal.svelte (Surface Ui)"]
+    S1["ADDED: acceptance-matrix.md (Surface Ui)"]
+    S2["MODIFIED: product-spec.md (Surface Ui)"]
+    S3["MODIFIED: progress.md (Surface Ui)"]
     S1 --> S2
     S2 --> S3
-    S3 --> S4
-    S4 --> S5
     U0["UNTOUCHED: .env.example, index.svelte.ts (100% Intact)"]
 ```
 
-- **[MODIFIED] [apps/desktop/src/lib/store.svelte.ts](../apps/desktop/src/lib/store.svelte.ts)** (*Api Wiring*, max CC=95): `StudioStore.registerInlineEditFlusher` (L119, CC:0, callers:1), `StudioStore.guardWindowClose` (L137, CC:0, callers:1), `StudioStore.addSavedStamp` (L156, CC:0, callers:1), `StudioStore.removeSavedStamp` (L162, CC:0, callers:1)
-- **[MODIFIED] [crates/zunpdf-render-pdfium/src/search.rs](../crates/zunpdf-render-pdfium/src/search.rs)** (*Domain Engine*, max CC=0): `SearchPageStats` (L17, CC:0, callers:0), `SearchPageStats` (L23, CC:0, callers:0), `unicode_map_error_ratio` (L26, CC:0, callers:0), `RawIndexedChar` (L36, CC:0, callers:0)
 - **[UNTOUCHED] [apps/desktop/src/lib/preview_mock.ts](../apps/desktop/src/lib/preview_mock.ts)** (*Surface Ui*, max CC=7): `previewSearch` (L363, CC:7, callers:1), `previewRenderPageBitmap` (L330, CC:6, callers:1), `renderCadCanvas` (L244, CC:5, callers:1), `previewApplyInlineTextEdit` (L478, CC:3, callers:1)
 - **[UNTOUCHED] [apps/desktop/src/lib/text_selection.ts](../apps/desktop/src/lib/text_selection.ts)** (*Domain Engine*, max CC=19): `extractSelectedText` (L214, CC:19, callers:2), `computeSelectionRects` (L261, CC:15, callers:1), `findBestSpanIndex` (L76, CC:13, callers:1), `hitTestTextPoint` (L109, CC:11, callers:1)
+- **[UNTOUCHED] [apps/desktop/src/lib/store.svelte.ts](../apps/desktop/src/lib/store.svelte.ts)** (*Api Wiring*, max CC=95): `StudioStore.registerInlineEditFlusher` (L119, CC:0, callers:1), `StudioStore.guardWindowClose` (L137, CC:0, callers:1), `StudioStore.addSavedStamp` (L156, CC:0, callers:1), `StudioStore.removeSavedStamp` (L162, CC:0, callers:1)
 - **[UNTOUCHED] [scripts/fetch_samples.py](../scripts/fetch_samples.py)** (*Domain Engine*, max CC=45): `write_catalog_markdown` (L666, CC:45, callers:1), `profile_pdf_direct` (L499, CC:15, callers:2), `profile_pdf_safe` (L598, CC:10, callers:1), `SampleSpec` (L33, CC:0, callers:2)
 - **[UNTOUCHED] [apps/desktop/src/lib/viewport_math.ts](../apps/desktop/src/lib/viewport_math.ts)** (*Surface Ui*, max CC=24): `computePageDisplaySize` (L73, CC:6, callers:2), `nativeRotationDeg` (L10, CC:3, callers:3), `projectPdfRectToNormalized` (L108, CC:3, callers:1), `normalizedBoxToPdfRect` (L132, CC:3, callers:1)
 - **[UNTOUCHED] [apps/desktop/src/lib/ipc_edit.ts](../apps/desktop/src/lib/ipc_edit.ts)** (*Domain Engine*, max CC=2): `useTauriDoc` (L28, CC:1, callers:15), `extractPageLinks` (L49, CC:1, callers:1), `detectScannedPages` (L203, CC:2, callers:0), `searchDocumentV2` (L32, CC:1, callers:0)
@@ -85,6 +80,7 @@ flowchart LR
 - **[UNTOUCHED] [crates/zunpdf-core/src/edit_models.rs](../crates/zunpdf-core/src/edit_models.rs)** (*Foundation*, max CC=0): `SearchOptions` (L10, CC:0, callers:0), `Default` (L16, CC:0, callers:0), `default` (L17, CC:0, callers:0), `SearchDocumentResponse` (L28, CC:0, callers:0)
 - **[UNTOUCHED] [crates/zunpdf-core/src/error.rs](../crates/zunpdf-core/src/error.rs)** (*Domain Engine*, max CC=0): `ZunError` (L7, CC:0, callers:0), `ZunResult` (L46, CC:0, callers:0)
 - **[UNTOUCHED] [crates/zunpdf-core/src/layout.rs](../crates/zunpdf-core/src/layout.rs)** (*Domain Engine*, max CC=0): `PrefixSumLayout` (L9, CC:0, callers:0), `PrefixSumLayout` (L14, CC:0, callers:0), `new` (L17, CC:0, callers:0), `total_height` (L36, CC:0, callers:0)
+- **[UNTOUCHED] [crates/zunpdf-core/src/lib.rs](../crates/zunpdf-core/src/lib.rs)** (*Domain Engine*, max CC=0): module-level
 
 ## 5. Decision Ledger & Falsified Dead-End Hypotheses
 ### Architectural Decisions

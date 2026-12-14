@@ -11,8 +11,8 @@
 - [UNTOUCHED] Existing unrelated modules and configurations must remain 100% intact
 
 ## 3. Testable Acceptance Scenarios (`WHEN ... THEN ...`)
-- [ ] [REQ-01] WHEN user opens the primary screen -> THEN primary CTA and grouped controls render within 1 viewport with zero console/network errors
-- [ ] [REQ-02] WHEN interactive toggles (Theme / Fullscreen / Modal) are clicked -> THEN active state label and reversible exit control update accurately
+- [x] [REQ-01] WHEN user opens the primary screen -> THEN primary CTA and grouped controls render within 1 viewport with zero console/network errors (`verify_ui_pair.py`: `states=2, layout_errors=0, anti_slop=0, ux_blocking=0`)
+- [x] [REQ-02] WHEN interactive toggles (Theme / Fullscreen / Modal) are clicked -> THEN active state label and reversible exit control update accurately (`AppearanceMenu.svelte`, `TopToolbar.svelte`, `UnsavedChangesModal.svelte`, `Design Critic CONVERGED`)
 
 ## 4. Open Clarifications (Max 3 — Resolve Before Coding)
 - None (record `[NEEDS CLARIFICATION: question]` here if any domain invariant is open; must be resolved before shipping).

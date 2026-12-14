@@ -1,0 +1,12 @@
+# Acceptance Matrix — ZunPDF v0.5.0
+
+| ID | Feature / Scenario | Acceptance Condition (`WHEN ... -> THEN ...`) | Verification Evidence | Status |
+|---|---|---|---|---|
+| `AC-01` | Primary HomeHub & Doc Viewport | Opening HomeHub or PDF renders primary CTA, compact toolbar, and clean typography at `1280×800` with 0 console/layout/anti-slop errors. | `verify_ui_pair.py` (`states=2, layout_errors=0, anti_slop=0, ux_blocking=0`), `v050_ui_pair_latest.png` | `[x]` |
+| `AC-02` | Realtime Inline Edit (Digital Vector) | Clicking text in Edit lens edits UTF-8 Vietnamese inline (`font_match.rs`, visual baseline `<= 0.8pt`, rotation `angle_deg`, column wrap) and falls back cleanly on blank space. | `v050_edit_search_selection` (`6/6`), `v050_edit_qa_regressions` (`2/2`), `v050_edit_digital_after.png` | `[x]` |
+| `AC-03` | Scan Background Inpaint & Tr 3 Sync | Editing scanned pages samples outer paper ring + `2×2` grain (no `#FFFFFF` boxes), estimates ink (`Otsu`/`preserve_sampled_ink`), saves JPEG Q90, and syncs `Tr 3` text. | `scan_inpaint.rs`, `v050_edit_search_selection` (`6/6`), `v050_edit_qa_regressions` (`2/2`), `v050_edit_scan_after.png` | `[x]` |
+| `AC-04` | `0px` Per-Char Selection & Copy | Dragging across chars/lines/pages selects exact `loose_bounds ∪ vertical tight_bounds` glyphs and copies without leading/trailing off-by-1 truncation; dblclick selects word. | `text.rs` (`19/19`), `text_selection.ts`, `PdfViewport.svelte` | `[x]` |
+| `AC-05` | Vietnamese Unicode Search (`Ctrl+F`) | `Ctrl+F` / Find searches NFC/NFD IME input, `Đ/đ/Ă/ă/Ơ/ơ/Ư/ư`, TCVN3/VNI legacy fonts, and AcroForm `/V`; `Enter` steps matches and scrolls to rect. | `search.rs` unit tests, `v050_edit_search_selection`, `SideRail.svelte` | `[x]` |
+| `AC-06` | `Ctrl+S`, Undo/Redo & Signed Guard | `Ctrl+S` flushes active edits, saves atomically (keeping AES-256 & TOC), warns before overwriting signed PDFs, guards unsaved tab/window close, caps Undo/Redo at `64 MiB`. | `actor_edit.rs`, `store.svelte.ts`, `UnsavedChangesModal.svelte` | `[x]` |
+| `AC-07` | Office Workflow & Security | SMB/UNC shares allowed (`..`, `\\.\`, `IPC$` blocked); PDF links restricted to `https?://` + `mailto:`; Organize/Form export uses in-memory staged bytes. | `net_fs.rs` (`7/7`), `search.rs`, `PdfTextLayer.svelte`, `commands_edit.rs` | `[x]` |
+| `AC-08` | Signed Build & GitHub Release | Signed `v0.5.0` NSIS (`10.55 MiB`), MSI (`16.04 MiB`), Portable/CLI ZIPs, `.sig`, and live `latest.json` published cleanly. | `task-6286`, `task-6291`, `curl.exe latest.json` (`a3468c6`) | `[x]` |

@@ -1,5 +1,12 @@
 # Execution Progress Ledger — ZunPDF
-*Last Synced: 2026-12-10 03:38 UTC*
+*Last Synced: 2026-12-14 05:23 UTC*
+
+## Step-by-Step Plan (v0.5.0 Realtime Edit, 0px Selection, VN Search & Office UX Overhaul)
+- [x] Wave 1: Canonical per-char `char_boxes` (`text.rs`), TCVN3/VNI decoder (`legacy_vn.rs`), Rust Unicode NFC + IME search & URI allowlist (`search.rs`), UNC LAN safety (`net_fs.rs`), partial scan detection (`preprocess.rs`)
+- [x] Wave 2: Realtime inline edit engine (`font_match.rs`, `scan_inpaint.rs`, `edit_layout.rs`, `edit_engine.rs`) + bounded `64 MiB` `Ctrl+Z/Y` & atomic `Ctrl+S` (`actor_edit.rs`) + `v050_edit_search_selection` (`6/6`) + `v050_edit_qa_regressions` (`2/2`)
+- [x] Wave 3: Tauri IPC commands (`commands_edit.rs` incl. `export_staged_organize_cmd`, `export_staged_forms_cmd`), lock-safe overwrite (`commands_office.rs`, `commands_phase3.rs`), `0.5.0` version bump
+- [x] Wave 4: Frontend `0px` multi-page selection (`text_selection.ts`, `PdfTextLayer.svelte`, `PdfViewport.svelte`), `PdfEditLayer.svelte` (IME guard + mini-toolbar + scan/vector auto-fallback), `PdfFormOverlay.svelte`, `PdfContextMenu.svelte`, `UnsavedChangesModal.svelte`, `SideRail.svelte` & `TopToolbar.svelte` responsive overhaul
+- [x] Wave 5: Dual Critics (`Design Critic` + `Adversarial QA & Cognitive Critic`) converged to `0` findings, `verify_ui_pair.py` (`DYAD-01: PASS`), `docs/acceptance-matrix.md` closed (`8/8`), signed `v0.5.0` bundles published (`a3468c6`)
 
 ## Step-by-Step Plan (v0.4.0 Deep Audit & Optimization)
 - [x] Step 1: Empirical AsterNet ONNX probe on small-text VI/EN/CAD crops (227 classes, 0.994–0.999 conf)

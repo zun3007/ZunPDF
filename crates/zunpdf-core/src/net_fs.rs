@@ -103,6 +103,8 @@ fn is_forbidden_metadata_host(norm_host: &str) -> bool {
         || norm_host == "metadata"
         || norm_host == "instance-data"
         || norm_host.ends_with(".internal")
+        || norm_host.ends_with(".localhost")
+        || norm_host.ends_with(".localdomain")
         || ext_is_local
 }
 
@@ -151,13 +153,7 @@ fn split_authority_host_port(authority: &str, default_port: u16) -> ZunResult<(S
     Ok((clean_host, port))
 }
 
-/// Strictly validate an outbound `HTTPS` (or optional exact-loopback `HTTP`) URL string.
-///
-/// Returns `(trimmed_url, normalized_host, port, is_loopback)`.
-pub fn validate_safe_url_str(
-    raw_url: &str,
-    allow_loopback_http: bool,
-) -> ZunResult<(String, String, u16, bool)> {
+fn validate_raw_url_authority(raw_url: &str) -> ZunResult<&str> {
     let trimmed = raw_url.trim();
     if trimmed.chars().any(char::is_control) || trimmed.contains(char::is_whitespace) {
         return Err(ZunError::InvalidArgument(
@@ -180,10 +176,48 @@ pub fn validate_safe_url_str(
         ));
     }
     if scheme_raw.eq_ignore_ascii_case("http") || scheme_raw.eq_ignore_ascii_case("https") {
-        // Also validate raw authority port syntax cleanly before WHATWG normalization.
         let _ = split_authority_host_port(raw_authority, 443)?;
     }
+    Ok(trimmed)
+}
 
+fn enforce_url_host_policy(scheme: &str, host: &str, allow_loopback_http: bool) -> ZunResult<bool> {
+    let is_loopback =
+        is_exact_loopback_name(host) || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if is_loopback && !allow_loopback_http {
+        return Err(ZunError::InvalidArgument(
+            "Chặn kết nối tới địa chỉ loopback (localhost / 127.0.0.1 / [::1])".into(),
+        ));
+    }
+    if scheme == "http" && !is_loopback {
+        return Err(ZunError::InvalidArgument(
+            "Kết nối HTTP chỉ cho phép tới localhost / 127.0.0.1 / [::1]".into(),
+        ));
+    }
+    if is_forbidden_metadata_host(host) {
+        return Err(ZunError::InvalidArgument(
+            "Chặn địa chỉ máy chủ nội bộ hoặc metadata".into(),
+        ));
+    }
+    if !is_loopback
+        && let Ok(ip) = host.parse::<IpAddr>()
+        && is_blocked_ip(ip)
+    {
+        return Err(ZunError::InvalidArgument(
+            "Chặn địa chỉ IP nội bộ / liên kết cục bộ không an toàn".into(),
+        ));
+    }
+    Ok(is_loopback)
+}
+
+/// Strictly validate an outbound `HTTPS` (or optional exact-loopback `HTTP`) URL string.
+///
+/// Returns `(trimmed_url, normalized_host, port, is_loopback)`.
+pub fn validate_safe_url_str(
+    raw_url: &str,
+    allow_loopback_http: bool,
+) -> ZunResult<(String, String, u16, bool)> {
+    let trimmed = validate_raw_url_authority(raw_url)?;
     let parsed = url::Url::parse(trimmed)
         .map_err(|e| ZunError::InvalidArgument(format!("URL không hợp lệ: {e}")))?;
     let scheme = parsed.scheme();
@@ -200,14 +234,9 @@ pub fn validate_safe_url_str(
     let raw_host = parsed
         .host_str()
         .ok_or_else(|| ZunError::InvalidArgument("URL thiếu tên máy chủ".into()))?;
-    if raw_host.contains('%') {
+    if raw_host.contains('%') || raw_host.ends_with('.') {
         return Err(ZunError::InvalidArgument(
-            "URL chứa ký tự mã hóa phần trăm không hợp lệ trong tên máy chủ".into(),
-        ));
-    }
-    if raw_host.ends_with('.') {
-        return Err(ZunError::InvalidArgument(
-            "Không chấp nhận dấu chấm ở cuối tên máy chủ".into(),
+            "Tên máy chủ URL chứa ký tự hoặc dấu chấm cuối không hợp lệ".into(),
         ));
     }
     let host = strip_ipv6_brackets(raw_host).to_ascii_lowercase();
@@ -217,33 +246,7 @@ pub fn validate_safe_url_str(
     let port = parsed
         .port_or_known_default()
         .ok_or_else(|| ZunError::InvalidArgument("Cổng URL không hợp lệ".into()))?;
-    let is_loopback =
-        is_exact_loopback_name(&host) || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-
-    if is_loopback && !allow_loopback_http {
-        return Err(ZunError::InvalidArgument(
-            "Chặn kết nối tới địa chỉ loopback (localhost / 127.0.0.1 / [::1])".into(),
-        ));
-    }
-    if scheme == "http" && !is_loopback {
-        return Err(ZunError::InvalidArgument(
-            "Kết nối HTTP chỉ cho phép tới localhost / 127.0.0.1 / [::1]".into(),
-        ));
-    }
-    if is_forbidden_metadata_host(&host) {
-        return Err(ZunError::InvalidArgument(
-            "Chặn địa chỉ máy chủ nội bộ hoặc metadata".into(),
-        ));
-    }
-    if !is_loopback
-        && let Ok(ip) = host.parse::<IpAddr>()
-        && is_blocked_ip(ip)
-    {
-        return Err(ZunError::InvalidArgument(
-            "Chặn địa chỉ IP nội bộ / liên kết cục bộ không an toàn".into(),
-        ));
-    }
-
+    let is_loopback = enforce_url_host_policy(scheme, &host, allow_loopback_http)?;
     Ok((parsed.into(), host, port, is_loopback))
 }
 
@@ -255,7 +258,15 @@ pub fn resolve_verified_socket_addrs(
 ) -> ZunResult<Vec<std::net::SocketAddr>> {
     use std::net::ToSocketAddrs as _;
 
-    if is_loopback || host.parse::<IpAddr>().is_ok() {
+    if is_loopback {
+        return Ok(Vec::new());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_blocked_ip(ip) {
+            return Err(ZunError::InvalidArgument(
+                "Chặn địa chỉ IP nội bộ / liên kết cục bộ không an toàn".into(),
+            ));
+        }
         return Ok(Vec::new());
     }
     let addrs: Vec<std::net::SocketAddr> = (host, port)
@@ -286,6 +297,173 @@ pub fn resolve_verified_socket_addr(
     Ok(resolve_verified_socket_addrs(host, port, is_loopback)?
         .into_iter()
         .next())
+}
+
+fn has_invalid_unc_server_chars(raw_server: &str) -> bool {
+    raw_server.is_empty()
+        || matches!(raw_server.trim_end(), "." | "..")
+        || raw_server.ends_with('.')
+        || raw_server.contains([':', '@', '%', '*', '?', '"', '<', '>', '|'])
+        || raw_server.chars().any(char::is_whitespace)
+}
+
+fn is_blocked_unc_server(raw_server: &str) -> bool {
+    if has_invalid_unc_server_chars(raw_server) {
+        return true;
+    }
+    let lower = raw_server.to_ascii_lowercase();
+    let is_meta = matches!(
+        lower.as_str(),
+        "metadata" | "metadata.google.internal" | "instance-data"
+    ) || lower.ends_with(".internal");
+    if is_meta {
+        return true;
+    }
+    lower.parse::<std::net::Ipv4Addr>().is_ok_and(|v4| {
+        v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
+    })
+}
+
+fn has_invalid_win_segment_chars(seg: &str) -> bool {
+    seg.contains(['*', '?', '"', '<', '>', '|', ':'])
+}
+
+fn is_invalid_win_segment(seg: &str) -> bool {
+    matches!(seg.trim_end(), "" | "." | "..") || has_invalid_win_segment_chars(seg)
+}
+
+fn starts_with_unc_or_device_prefix(trimmed: &str) -> bool {
+    matches!(trimmed.as_bytes(), [b'\\' | b'/', b'\\' | b'/', ..])
+}
+
+fn validate_unc_share(share: &str) -> ZunResult<()> {
+    let bad_admin = share.eq_ignore_ascii_case("ipc$")
+        || share.eq_ignore_ascii_case("pipe")
+        || share.eq_ignore_ascii_case("mailslot");
+    if is_invalid_win_segment(share) || bad_admin {
+        return Err(ZunError::InvalidArgument(
+            "Tên thư mục chia sẻ UNC không hợp lệ".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_unc_tail<'a>(parts: impl Iterator<Item = &'a str>) -> ZunResult<Vec<&'a str>> {
+    let tail: Vec<&str> = parts.collect();
+    if tail.is_empty() || tail.iter().any(|seg| is_invalid_win_segment(seg)) {
+        return Err(ZunError::InvalidArgument(
+            "Đường dẫn tệp trên UNC không hợp lệ".into(),
+        ));
+    }
+    Ok(tail)
+}
+
+fn validate_unc_path(trimmed: &str) -> ZunResult<PathBuf> {
+    if !starts_with_unc_or_device_prefix(trimmed) {
+        return Err(ZunError::InvalidArgument(
+            "Đường dẫn UNC không hợp lệ".into(),
+        ));
+    }
+    let rest = &trimmed[2..];
+    if rest.starts_with('.') || rest.starts_with('?') {
+        return Err(ZunError::InvalidArgument(
+            "Không chấp nhận đường dẫn thiết bị Windows".into(),
+        ));
+    }
+    let mut parts = rest.split(['\\', '/']).filter(|s| !s.is_empty());
+    let server = parts
+        .next()
+        .ok_or_else(|| ZunError::InvalidArgument("Đường dẫn UNC thiếu tên máy chủ".into()))?;
+    if is_blocked_unc_server(server) {
+        return Err(ZunError::InvalidArgument(
+            "Tên máy chủ UNC không hợp lệ hoặc bị chặn".into(),
+        ));
+    }
+    let share = parts.next().ok_or_else(|| {
+        ZunError::InvalidArgument("Đường dẫn UNC thiếu tên thư mục chia sẻ".into())
+    })?;
+    validate_unc_share(share)?;
+    let tail = validate_unc_tail(parts)?;
+    #[cfg(windows)]
+    {
+        Ok(PathBuf::from(format!(
+            r"\\{server}\{share}\{}",
+            tail.join(r"\")
+        )))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(PathBuf::from(format!(
+            "//{server}/{share}/{}",
+            tail.join("/")
+        )))
+    }
+}
+
+/// Validate a local file path or SMB/UNC network share path (`\\server\share\...` or `//server/share/...`).
+///
+/// Rejects empty inputs, `NUL`/control characters, URL schemes (`file://`, `http://`, ...),
+/// Windows device namespaces (`\\.\`, `\\?\`), `IPC$`/pipe shares, metadata/link-local UNC servers,
+/// UNC `.`/`..` traversal, invalid drive/ADS colons, and files whose extension does not match
+/// `allowed_exts` (when non-empty).
+pub fn validate_local_or_unc_file_path(raw: &str, allowed_exts: &[&str]) -> ZunResult<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+        return Err(ZunError::InvalidArgument(
+            "Đường dẫn tệp chứa ký tự không hợp lệ".into(),
+        ));
+    }
+    if trimmed.contains("://") {
+        return Err(ZunError::InvalidArgument(
+            "Không chấp nhận URL thay cho đường dẫn tệp".into(),
+        ));
+    }
+    let pb = if starts_with_unc_or_device_prefix(trimmed) {
+        validate_unc_path(trimmed)?
+    } else {
+        let has_drive_prefix = trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && trimmed.as_bytes().get(1) == Some(&b':');
+        let after_drive = if has_drive_prefix {
+            &trimmed[2..]
+        } else {
+            trimmed
+        };
+        if has_invalid_win_segment_chars(after_drive) {
+            return Err(ZunError::InvalidArgument(
+                "Đường dẫn tệp chứa ký tự không hợp lệ".into(),
+            ));
+        }
+        let has_parent_seg = after_drive
+            .split(['\\', '/'])
+            .any(|seg| seg.trim_end() == "..");
+        let pb = PathBuf::from(trimmed);
+        if has_parent_seg
+            || pb
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(ZunError::InvalidArgument(
+                "Đường dẫn tệp không được chứa thành phần '..'".into(),
+            ));
+        }
+        pb
+    };
+    if !allowed_exts.is_empty() {
+        let ext_ok = pb
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| allowed_exts.iter().any(|a| ext.eq_ignore_ascii_case(a)));
+        if !ext_ok {
+            return Err(ZunError::InvalidArgument(format!(
+                "Định dạng tệp không hợp lệ (cần {})",
+                allowed_exts.join(", ")
+            )));
+        }
+    }
+    Ok(pb)
 }
 
 /// Safely replace `dest` with sibling staging file `tmp` without deleting `dest` upfront.
@@ -343,6 +521,8 @@ mod tests {
 
         for bad in [
             "http://localhost.evil.com/manifest.json",
+            "https://sub.localhost/v1",
+            "https://foo.localdomain/v1",
             "https://[::ffff:169.254.169.254]/latest",
             "https://[::127.0.0.1]/latest",
             "https://[2002:7f00:0001::]/latest",
@@ -363,5 +543,58 @@ mod tests {
                 "expected rejection for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn validates_local_and_unc_file_paths_safely() {
+        assert!(validate_local_or_unc_file_path(r"C:\docs\hop_dong.pdf", &["pdf"]).is_ok());
+        assert!(validate_local_or_unc_file_path("samples/test.PDF", &["pdf"]).is_ok());
+        assert!(
+            validate_local_or_unc_file_path(r"\\fileserver\shared\KeHoach.pdf", &["pdf"]).is_ok()
+        );
+        assert!(validate_local_or_unc_file_path("//192.168.1.50/scans/01.png", &["png"]).is_ok());
+        assert!(
+            validate_local_or_unc_file_path(r"\\nas-01.corp.local\docs\report.pdf", &["pdf"])
+                .is_ok()
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "C:\\docs\\bad\0.pdf",
+            "file:///C:/docs/a.pdf",
+            "https://example.com/a.pdf",
+            r"\\.\PhysicalDrive0\a.pdf",
+            r"\/.\PhysicalDrive0\a.pdf",
+            r"\\?\C:\docs\a.pdf",
+            r"\\server\IPC$\a.pdf",
+            r"/\server\IPC$\a.pdf",
+            r"\\server\pipe\a.pdf",
+            r"\\169.254.169.254\share\a.pdf",
+            r"\/169.254.169.254\share\a.pdf",
+            r"\\169.254.169.254.\share\a.pdf",
+            r"\\metadata.google.internal\share\a.pdf",
+            r"\\metadata.google.internal.\share\a.pdf",
+            r"\\server\share\..\..\secret.pdf",
+            r"\\server\share\.. \secret.pdf",
+            r"\\server\share\. \secret.pdf",
+            r"\\server\.. \secret.pdf",
+            r"\\server\share",
+            "1:ads.pdf",
+            ".:evil.pdf",
+            r"C:\docs\evil.exe",
+            r"C:\docs\..\secret.pdf",
+            r"C:\docs\.. \secret.pdf",
+            "C:..\\secret.pdf",
+            "samples/../secret.pdf",
+            "../secret.pdf",
+        ] {
+            assert!(
+                validate_local_or_unc_file_path(bad, &["pdf"]).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+        assert!(validate_local_or_unc_file_path(r"\\server\share\doc.pdf", &["pdf"]).is_ok());
+        assert!(validate_local_or_unc_file_path(r"\\server\share\.", &[]).is_err());
     }
 }

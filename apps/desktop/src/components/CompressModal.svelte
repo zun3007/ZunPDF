@@ -55,7 +55,7 @@
       );
       savedPath = out;
       if (!out.startsWith('preview://')) {
-        await studio.reloadTabsForPath(out, doc.password);
+        await studio.openOrReloadPath(out, doc.password);
       }
     } catch (err) {
       errorMsg = String(err);

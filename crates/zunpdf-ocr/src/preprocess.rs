@@ -32,10 +32,11 @@ pub fn page_needs_ocr(metrics: &PageMetrics, extracted_text: &str) -> bool {
     } else {
         0.0
     };
+    let partial_scan = valid_chars == 0 && metrics.union_img_coverage >= 0.20;
     let raster_scan =
         valid_chars < 15 && (metrics.union_img_coverage >= 0.70 || metrics.is_strip_sliced);
     let hybrid_scan = valid_chars < 120 && metrics.union_img_coverage >= 0.85;
-    raster_scan || hybrid_scan || (total_non_ws >= 10 && garbled_ratio > 0.35)
+    partial_scan || raster_scan || hybrid_scan || (total_non_ws >= 10 && garbled_ratio > 0.35)
 }
 
 fn projection_variances(gray: &GrayImage) -> (f64, f64, f64, f64, f64, f64) {
@@ -135,7 +136,15 @@ pub fn rotate_dynamic_cw(img: &DynamicImage, deg: u16) -> DynamicImage {
 
 fn bilinear_sample_rgba(src: &RgbaImage, sx: f64, sy: f64) -> Rgba<u8> {
     let (w, h) = src.dimensions();
-    if sx < 0.0 || sy < 0.0 || sx >= f64::from(w) || sy >= f64::from(h) {
+    if w == 0
+        || h == 0
+        || !sx.is_finite()
+        || !sy.is_finite()
+        || sx < 0.0
+        || sy < 0.0
+        || sx >= f64::from(w)
+        || sy >= f64::from(h)
+    {
         return Rgba([255, 255, 255, 255]);
     }
     let x0 = (sx.floor() as u32).min(w - 1);
@@ -161,7 +170,7 @@ fn bilinear_sample_rgba(src: &RgbaImage, sx: f64, sy: f64) -> Rgba<u8> {
 /// Apply bilinear deskew rotation around image center with white fill for angles >= `0.5` degrees.
 #[must_use]
 pub fn deskew_dynamic_deg(img: &DynamicImage, skew_deg: f32) -> DynamicImage {
-    if skew_deg.abs() < 0.5 {
+    if !skew_deg.is_finite() || skew_deg.abs() < 0.5 || img.width() == 0 || img.height() == 0 {
         return img.clone();
     }
     let src = img.to_rgba8();
@@ -202,7 +211,7 @@ pub fn map_oriented_px_to_media_pt(
         (px_box[2], px_box[3]),
         (px_box[0], px_box[3]),
     ];
-    let rad = if skew_deg.abs() >= 0.5 {
+    let rad = if skew_deg.is_finite() && skew_deg.abs() >= 0.5 {
         (-skew_deg).to_radians()
     } else {
         0.0
@@ -346,7 +355,7 @@ fn axis_starts(total: u32, tile: u32, stride: u32) -> Vec<u32> {
     let mut starts = Vec::new();
     let mut pos = 0_u32;
     loop {
-        if pos + tile >= total {
+        if pos.saturating_add(tile) >= total {
             starts.push(total.saturating_sub(tile));
             break;
         }
@@ -387,9 +396,7 @@ pub fn merge_tile_boxes_nms(mut boxes: Vec<OcrTextBlock>, iou_threshold: f32) ->
         let bw = (b.bbox_pt[2] - b.bbox_pt[0]).abs().max(1.0);
         let a_score = a.confidence * aw.sqrt();
         let b_score = b.confidence * bw.sqrt();
-        b_score
-            .partial_cmp(&a_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        b_score.total_cmp(&a_score)
     });
     let mut kept: Vec<OcrTextBlock> = Vec::with_capacity(boxes.len());
     for cand in boxes {
@@ -404,23 +411,31 @@ pub fn merge_tile_boxes_nms(mut boxes: Vec<OcrTextBlock>, iou_threshold: f32) ->
             kept.push(cand);
         }
     }
+    // Sort strictly by Y-mid descending, partition into horizontal bands, then sort each band by X.
     kept.sort_by(|a, b| {
         let ay_mid = f32::midpoint(a.bbox_pt[1], a.bbox_pt[3]);
         let by_mid = f32::midpoint(b.bbox_pt[1], b.bbox_pt[3]);
-        let band_tol = ((a.bbox_pt[3] - a.bbox_pt[1]).abs())
-            .min((b.bbox_pt[3] - b.bbox_pt[1]).abs())
-            .max(6.0)
-            * 0.55;
-        if (ay_mid - by_mid).abs() <= band_tol {
-            a.bbox_pt[0]
-                .partial_cmp(&b.bbox_pt[0])
-                .unwrap_or(std::cmp::Ordering::Equal)
-        } else {
-            // PDF origin is bottom-left: higher Y comes earlier in top-to-bottom reading order.
-            by_mid
-                .partial_cmp(&ay_mid)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }
+        by_mid.total_cmp(&ay_mid)
     });
-    kept
+    let mut ordered = Vec::with_capacity(kept.len());
+    let mut band_start = 0;
+    while band_start < kept.len() {
+        let anchor_y = f32::midpoint(kept[band_start].bbox_pt[1], kept[band_start].bbox_pt[3]);
+        let anchor_h = (kept[band_start].bbox_pt[3] - kept[band_start].bbox_pt[1]).abs();
+        let mut band_end = band_start + 1;
+        while band_end < kept.len() {
+            let cur_y = f32::midpoint(kept[band_end].bbox_pt[1], kept[band_end].bbox_pt[3]);
+            let cur_h = (kept[band_end].bbox_pt[3] - kept[band_end].bbox_pt[1]).abs();
+            let band_tol = anchor_h.min(cur_h).max(6.0) * 0.55;
+            if (anchor_y - cur_y).abs() <= band_tol {
+                band_end += 1;
+            } else {
+                break;
+            }
+        }
+        kept[band_start..band_end].sort_by(|a, b| a.bbox_pt[0].total_cmp(&b.bbox_pt[0]));
+        ordered.extend(kept[band_start..band_end].iter().cloned());
+        band_start = band_end;
+    }
+    ordered
 }

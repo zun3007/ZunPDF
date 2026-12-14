@@ -121,6 +121,20 @@ fn tr3_embedded_bbox_stays_anchored_on_right_half_of_page() {
     let _ = std::fs::remove_file(out);
 }
 
+struct RestoreAddonsEnv(Option<std::ffi::OsString>);
+impl Drop for RestoreAddonsEnv {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: single-threaded ignored test cleanup restores process env cleanly.
+        unsafe {
+            match self.0.take() {
+                Some(prev) => std::env::set_var("ZUNPDF_ADDONS_DIR", prev),
+                None => std::env::remove_var("ZUNPDF_ADDONS_DIR"),
+            }
+        }
+    }
+}
+
 #[allow(unsafe_code)]
 #[test]
 #[ignore = "runs full det+AsterNet inference on scratch small_text_a4.png"]
@@ -148,6 +162,8 @@ fn benchmark_small_text_a4_end_to_end() {
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
     std::fs::write(ocr_dir.join("dict_vi.txt"), dict_lines.join("\n")).unwrap();
+
+    let _restore_env = RestoreAddonsEnv(std::env::var_os("ZUNPDF_ADDONS_DIR"));
 
     // SAFETY: ignored isolated benchmark test.
     unsafe {

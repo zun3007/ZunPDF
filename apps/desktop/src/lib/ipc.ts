@@ -23,6 +23,10 @@ export const IS_TAURI_BRIDGE =
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 const previewDocIds = new Set<number>();
 
+export function isPreviewDoc(docId: number): boolean {
+  return previewDocIds.has(docId);
+}
+
 export interface DecodedRgbaBitmap {
   bitmap: ImageBitmap;
   width: number;
@@ -298,7 +302,14 @@ export async function toggleMaximizeWindow(): Promise<void> {
   }
 }
 
+let windowCloseGuard: (() => Promise<boolean> | boolean) | null = null;
+
+export function setWindowCloseGuard(fn: (() => Promise<boolean> | boolean) | null): void {
+  windowCloseGuard = fn;
+}
+
 export async function closeMainWindow(): Promise<void> {
+  if (windowCloseGuard && !(await windowCloseGuard())) return;
   if (IS_TAURI_BRIDGE) {
     const { getCurrentWindow } = await import('@tauri-apps/api/window');
     await getCurrentWindow().close();

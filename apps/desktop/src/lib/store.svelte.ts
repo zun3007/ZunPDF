@@ -1,53 +1,65 @@
 import { i18n } from '../i18n/index.svelte';
 import {
+  applyMutationPayloadToTab,
+  applySaveStatusToTab,
+  buildFormUpdatesFromDraft,
+  buildRecoveryDraftPayload,
+  createDocumentTabState,
+  mergeFormFieldsIntoDraft,
+  omitTabRecord,
+  prependRecentFile,
+  readStored,
+  readStoredJsonList,
+  writeStored,
+  writeStoredJson,
+  type FormFieldDraftMap,
+} from './doc_mutations';
+import {
   closeDocument,
   loadRecoveryDraft,
   openDocument,
   pickPdfFilesDialog,
   saveRecoveryDraft,
-  searchDocument,
   setTrayWarmPreference,
   toggleOcgLayer,
 } from './ipc';
+import {
+  applyInlineTextEdit,
+  redoDocument,
+  saveDocument,
+  searchDocumentV2,
+  stageAnnotations,
+  stageFormFields,
+  stageOrganize,
+  stageStampBytes,
+  undoDocument,
+} from './ipc_edit';
+import { pickSavePdfDialog } from './ipc_office';
 import type {
   AnnotationKind,
   AnnotationSpec,
   DocumentTabState,
   DocumentToolTab,
+  EditMutationPayload,
+  FormFieldInfo,
+  FormFieldUpdate,
   OfficeLens,
   PageOpSpec,
   PdfRect,
   QueuedRedaction,
   RecentFileEntry,
-  RecoveryDraft,
   RedactionRegion,
   SavedStamp,
   SideRailTab,
+  TextEditCommit,
   ThemeMode,
+  UnsavedPromptState,
   ViewMode,
 } from './types';
 
 export type AnnotateMode = 'redact' | AnnotationKind;
 export interface QueuedAnnotation extends AnnotationSpec {
   uid: string;
-}
-
-function readStored<T extends string>(key: string, fallback: T): T {
-  if (typeof window === 'undefined') return fallback;
-  try {
-    return (localStorage.getItem(key) as T) || fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function writeStored(key: string, value: string): void {
-  if (typeof window === 'undefined') return;
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    // Ignore browser storage quota restrictions cleanly.
-  }
 }
 
 class StudioStore {
@@ -79,18 +91,21 @@ class StudioStore {
   compareRightPath = $state<string>('');
   activeStampToPlace = $state<SavedStamp | null>(null);
   stampWidthPt = $state<number>(130);
-  savedStamps = $state<SavedStamp[]>(this.loadSavedStamps());
+  savedStamps = $state<SavedStamp[]>(readStoredJsonList<SavedStamp>('zunpdf-stamps', 12));
   defaultBannerDismissed = $state<boolean>(
     readStored<string>('zunpdf-default-dismissed', 'false') === 'true',
   );
   trayWarmMode = $state<boolean>(true);
   toastText = $state<string | null>(null);
   passwordPrompt = $state<{ path: string; error: string | null } | null>(null);
-  recentFiles = $state<RecentFileEntry[]>(this.loadRecentFiles());
+  recentFiles = $state<RecentFileEntry[]>(readStoredJsonList<RecentFileEntry>('zunpdf-recent', 8));
   annotateMode = $state<AnnotateMode>('Highlight');
   annotateColorRgb = $state<[number, number, number]>([250, 204, 21]);
   pendingAnnotationsByTab = $state<Record<string, QueuedAnnotation[]>>({});
   organizeDraftsByTab = $state<Record<string, PageOpSpec[]>>({});
+  formDraftsByTab = $state<Record<string, FormFieldDraftMap>>({});
+  unsavedPrompt = $state<UnsavedPromptState | null>(null);
+  editTargetHint = $state<{ pageIndex: number; rect: PdfRect } | null>(null);
   pickSignatureSpotActive = $state<boolean>(false);
   pickedSignatureSpot = $state<{ pageIndex: number; rect: [number, number, number, number] } | null>(
     null,
@@ -98,6 +113,37 @@ class StudioStore {
   focusSearchSeq = $state<number>(0);
   private scrollSeq = 0;
   private toastTimer: number | null = null;
+  private recoveryTimer: number | null = null;
+  private pendingInlineFlush: { owner: string; fn: () => Promise<void> } | null = null;
+  private inflightFlush: Promise<void> | null = null;
+
+  registerInlineEditFlusher(owner: string, fn: (() => Promise<void>) | null): void {
+    if (fn) {
+      this.pendingInlineFlush = { owner, fn };
+    } else if (this.pendingInlineFlush?.owner === owner) {
+      this.pendingInlineFlush = null;
+    }
+  }
+
+  private async flushInlineEdit(): Promise<void> {
+    if (this.inflightFlush) { await this.inflightFlush; return; }
+    const pending = this.pendingInlineFlush;
+    if (!pending) return;
+    this.pendingInlineFlush = null;
+    const p = pending.fn().finally(() => { if (this.inflightFlush === p) this.inflightFlush = null; });
+    this.inflightFlush = p;
+    await p;
+  }
+
+  async guardWindowClose(): Promise<boolean> {
+    await this.flushInlineEdit();
+    if (this.trayWarmMode) return true;
+    const dirty = this.tabs.find((t) => t.isDirty);
+    if (!dirty) return true;
+    this.activeTabId = dirty.tabId;
+    this.unsavedPrompt = { tabId: dirty.tabId, mode: 'close-tab', closeWindowAfter: true };
+    return false;
+  }
 
   get activeDoc(): DocumentTabState | null {
     if (this.activeTabId === 'home') return null;
@@ -105,48 +151,13 @@ class StudioStore {
   }
 
   get annotAuthor(): string {
-    if (typeof window === 'undefined') return 'ZunPDF';
-    try {
-      return localStorage.getItem('zunpdf-annot-author')?.trim() || 'ZunPDF';
-    } catch {
-      return 'ZunPDF';
-    }
-  }
-
-  private loadRecentFiles(): RecentFileEntry[] {
-    if (typeof window === 'undefined') return [];
-    try {
-      const raw = localStorage.getItem('zunpdf-recent');
-      if (!raw) return [];
-      const parsed = JSON.parse(raw) as RecentFileEntry[];
-      return Array.isArray(parsed) ? parsed.slice(0, 8) : [];
-    } catch {
-      return [];
-    }
-  }
-
-  private loadSavedStamps(): SavedStamp[] {
-    if (typeof window === 'undefined') return [];
-    try {
-      const raw = localStorage.getItem('zunpdf-stamps');
-      if (!raw) return [];
-      const parsed = JSON.parse(raw) as SavedStamp[];
-      return Array.isArray(parsed) ? parsed.slice(0, 12) : [];
-    } catch {
-      return [];
-    }
+    return readStored('zunpdf-annot-author', 'ZunPDF').trim() || 'ZunPDF';
   }
 
   addSavedStamp(stamp: SavedStamp): void {
     this.savedStamps = [stamp, ...this.savedStamps.filter((s) => s.id !== stamp.id)].slice(0, 12);
     this.activeStampToPlace = stamp;
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.setItem('zunpdf-stamps', JSON.stringify(this.savedStamps));
-      } catch {
-        // Ignore storage limits.
-      }
-    }
+    writeStoredJson('zunpdf-stamps', this.savedStamps);
   }
 
   removeSavedStamp(id: string): void {
@@ -154,13 +165,7 @@ class StudioStore {
     if (this.activeStampToPlace?.id === id) {
       this.activeStampToPlace = null;
     }
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.setItem('zunpdf-stamps', JSON.stringify(this.savedStamps));
-      } catch {
-        // Ignore storage limits.
-      }
-    }
+    writeStoredJson('zunpdf-stamps', this.savedStamps);
   }
 
   get pendingRedactions(): QueuedRedaction[] {
@@ -196,15 +201,6 @@ class StudioStore {
     this.compareModeOpen = true;
   }
 
-  private saveRecentFiles(): void {
-    if (typeof window === 'undefined') return;
-    try {
-      localStorage.setItem('zunpdf-recent', JSON.stringify(this.recentFiles));
-    } catch {
-      // Ignore storage limits.
-    }
-  }
-
   showToast(message: string): void {
     this.toastText = message;
     if (this.toastTimer !== null && typeof window !== 'undefined') {
@@ -222,17 +218,9 @@ class StudioStore {
     if (typeof document !== 'undefined') {
       document.documentElement.dataset.theme = next;
       const meta = document.querySelector('meta[name="color-scheme"]');
-      if (meta && next !== 'sepia') {
-        meta.setAttribute('content', next);
-      }
+      if (meta && next !== 'sepia') meta.setAttribute('content', next);
     }
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.setItem('zunpdf-theme', next);
-      } catch {
-        // Ignore storage limits.
-      }
-    }
+    writeStored('zunpdf-theme', next);
   }
 
   toggleNightPaperTint(): void {
@@ -240,13 +228,7 @@ class StudioStore {
     if (typeof document !== 'undefined') {
       document.documentElement.dataset.nightPaper = String(this.nightPaperTint);
     }
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.setItem('zunpdf-night-paper', String(this.nightPaperTint));
-      } catch {
-        // Ignore storage limits.
-      }
-    }
+    writeStored('zunpdf-night-paper', String(this.nightPaperTint));
   }
 
   async openPath(path: string, password?: string): Promise<void> {
@@ -257,45 +239,15 @@ class StudioStore {
     }
     try {
       const payload = await openDocument(path, password);
-      const tabId = `doc-${payload.doc_id}`;
-      const anyStripSliced = payload.metrics.some((m) => m.is_strip_sliced);
-      const tab: DocumentTabState = {
-        tabId,
-        docId: payload.doc_id,
-        path: payload.path,
-        title: payload.title,
-        pageCount: payload.page_count,
-        metrics: payload.metrics,
-        toc: payload.toc,
-        layers: payload.layers,
-        isEncrypted: payload.encryption.is_encrypted,
-        anyStripSliced,
-        fileSizeMb: payload.file_size_mb,
-        currentPage: 0,
-        zoom: 1,
-        viewMode: 'fit-width',
-        viewRotation: 0,
-        splitPageIndex: null,
-        searchQuery: '',
-        searchMatchCase: false,
-        searchResults: [],
-        activeSearchMatchIndex: 0,
-        scrollTarget: null,
-        versionBump: 0,
-        password: password ?? null,
-        pendingRedactions: [],
-      };
+      const tab = createDocumentTabState(payload, password);
+      const tabId = tab.tabId;
       this.tabs = [...this.tabs, tab];
       this.activeTabId = tabId;
       void this.persistRecoveryDraft();
       if (tab.layers.length > 0 && this.sideRailTab === 'layers') {
         this.sideRailOpen = true;
       }
-      this.recentFiles = [
-        { path: payload.path, title: payload.title, file_size_mb: payload.file_size_mb, opened_at: Date.now() },
-        ...this.recentFiles.filter((r) => r.path !== payload.path),
-      ].slice(0, 8);
-      this.saveRecentFiles();
+      this.recordRecentFile(payload.path, payload.title, payload.file_size_mb);
       if (this.passwordPrompt?.path === path) {
         this.passwordPrompt = null;
       }
@@ -341,6 +293,10 @@ class StudioStore {
           tab.splitPageIndex !== null && tab.splitPageIndex < payload.page_count
             ? tab.splitPageIndex
             : null;
+        tab.signaturesCount = payload.signatures.length;
+        tab.isDirty = false;
+        tab.canUndo = false;
+        tab.canRedo = false;
         tab.versionBump += 1;
         await closeDocument(oldDocId).catch(() => undefined);
       } catch (err) {
@@ -370,26 +326,41 @@ class StudioStore {
     }
   }
 
-  async closeTab(tabId: string): Promise<void> {
+  async closeTab(tabId: string, forceDiscard = false): Promise<void> {
+    if (!forceDiscard) await this.flushInlineEdit();
     const target = this.tabs.find((t) => t.tabId === tabId);
     if (!target) return;
+    if (target.isDirty && !forceDiscard) {
+      this.activeTabId = tabId;
+      this.unsavedPrompt = { tabId, mode: 'close-tab' };
+      return;
+    }
     await closeDocument(target.docId).catch(() => undefined);
     const remaining = this.tabs.filter((t) => t.tabId !== tabId);
     this.tabs = remaining;
-    if (tabId in this.pendingAnnotationsByTab) {
-      const nextAnn = { ...this.pendingAnnotationsByTab };
-      delete nextAnn[tabId];
-      this.pendingAnnotationsByTab = nextAnn;
-    }
-    if (tabId in this.organizeDraftsByTab) {
-      const nextOrg = { ...this.organizeDraftsByTab };
-      delete nextOrg[tabId];
-      this.organizeDraftsByTab = nextOrg;
+    this.pendingAnnotationsByTab = omitTabRecord(this.pendingAnnotationsByTab, tabId);
+    this.organizeDraftsByTab = omitTabRecord(this.organizeDraftsByTab, tabId);
+    this.formDraftsByTab = omitTabRecord(this.formDraftsByTab, tabId);
+    if (this.unsavedPrompt?.tabId === tabId) {
+      this.unsavedPrompt = null;
     }
     if (this.activeTabId === tabId) {
       this.activeTabId = remaining.at(-1)?.tabId ?? 'home';
     }
     void this.persistRecoveryDraft();
+  }
+
+  async requestCloseTab(tabId: string, forceDiscard = false): Promise<void> {
+    return this.closeTab(tabId, forceDiscard);
+  }
+
+  dismissUnsavedPrompt(): void {
+    this.unsavedPrompt = null;
+  }
+
+  setActiveTab(tabId: string): void {
+    this.activeTabId = tabId;
+    this.scheduleRecoveryDraftSave();
   }
 
   get pendingAnnotations(): QueuedAnnotation[] {
@@ -431,6 +402,7 @@ class StudioStore {
     const doc = this.activeDoc;
     if (!doc) return;
     doc.currentPage = Math.max(0, Math.min(pageIndex, doc.pageCount - 1));
+    this.scheduleRecoveryDraftSave();
   }
 
   jumpToPage(pageIndex: number, rect?: PdfRect): void {
@@ -440,9 +412,13 @@ class StudioStore {
     doc.currentPage = clamped;
     this.scrollSeq += 1;
     doc.scrollTarget = { pageIndex: clamped, rect, seq: this.scrollSeq };
+    this.scheduleRecoveryDraftSave();
   }
 
   triggerSearchFocus(): void {
+    if (this.activeLens === 'organize') {
+      this.activeLens = 'read';
+    }
     this.sideRailOpen = true;
     this.sideRailTab = 'search';
     this.focusSearchSeq += 1;
@@ -455,18 +431,31 @@ class StudioStore {
     if (mode !== 'two-page') {
       doc.zoom = 1;
     }
+    this.scheduleRecoveryDraftSave();
+  }
+
+  setActualZoom100(): void {
+    const doc = this.activeDoc;
+    if (!doc) return;
+    doc.viewMode = 'actual';
+    doc.zoom = 1;
+    this.scheduleRecoveryDraftSave();
   }
 
   setZoom(nextZoom: number): void {
     const doc = this.activeDoc;
     if (!doc) return;
-    doc.zoom = Math.max(0.25, Math.min(4.0, Number(nextZoom.toFixed(2))));
+    const clamped = Math.max(0.25, Math.min(4.0, Number(nextZoom.toFixed(2))));
+    if (doc.zoom === clamped) return;
+    doc.zoom = clamped;
+    this.scheduleRecoveryDraftSave();
   }
 
   rotateView90(): void {
     const doc = this.activeDoc;
     if (!doc) return;
     doc.viewRotation = ((doc.viewRotation + 90) % 360) as 0 | 90 | 180 | 270;
+    this.scheduleRecoveryDraftSave();
   }
 
   toggleSplitView(refPage?: number): void {
@@ -509,19 +498,34 @@ class StudioStore {
     }
   }
 
-  async runSearch(query: string, matchCase?: boolean): Promise<void> {
+  async runSearch(
+    query: string,
+    matchCase?: boolean,
+    matchDiacritics?: boolean,
+  ): Promise<void> {
     const doc = this.activeDoc;
     if (!doc) return;
     const mc = matchCase ?? doc.searchMatchCase;
+    const md = matchDiacritics ?? doc.searchMatchDiacritics;
     doc.searchQuery = query;
     doc.searchMatchCase = mc;
+    doc.searchMatchDiacritics = md;
     if (!query.trim()) {
       doc.searchResults = [];
       doc.activeSearchMatchIndex = 0;
+      doc.searchTruncated = false;
+      doc.searchTotalDocChars = 0;
+      doc.searchUnicodeErrorRatio = 0;
+      doc.searchHasLegacyEncoding = false;
       return;
     }
     try {
-      doc.searchResults = await searchDocument(doc.docId, query, mc);
+      const res = await searchDocumentV2(doc.docId, query, mc, md);
+      doc.searchResults = res.matches;
+      doc.searchTruncated = res.truncated;
+      doc.searchTotalDocChars = res.total_doc_chars;
+      doc.searchUnicodeErrorRatio = res.unicode_map_error_ratio;
+      doc.searchHasLegacyEncoding = res.has_legacy_encoding;
       doc.activeSearchMatchIndex = 0;
       if (doc.searchResults.length > 0) {
         const first = doc.searchResults[0];
@@ -542,20 +546,19 @@ class StudioStore {
     this.jumpToPage(hit.page_index, hit.rects[0]);
   }
 
+  scheduleRecoveryDraftSave(): void {
+    if (typeof window === 'undefined') return;
+    if (this.recoveryTimer !== null) {
+      window.clearTimeout(this.recoveryTimer);
+    }
+    this.recoveryTimer = window.setTimeout(() => {
+      this.recoveryTimer = null;
+      void this.persistRecoveryDraft();
+    }, 450);
+  }
+
   async persistRecoveryDraft(): Promise<void> {
-    const draft: RecoveryDraft = {
-      tabs: this.tabs
-        .filter((t) => !t.path.startsWith('preview://'))
-        .map((t) => ({
-          path: t.path,
-          title: t.title,
-          page_index: t.currentPage,
-          zoom: t.zoom,
-          rotation: t.viewRotation,
-        })),
-      active_path: this.activeDoc?.path ?? null,
-      theme: this.theme,
-    };
+    const draft = buildRecoveryDraftPayload(this.tabs, this.activeDoc?.path ?? null, this.theme);
     await saveRecoveryDraft(draft);
   }
 
@@ -570,11 +573,7 @@ class StudioStore {
       const tab = this.tabs.find((t) => t.path === entry.path);
       if (tab) {
         tab.zoom = Math.max(0.25, Math.min(4.0, entry.zoom || 1));
-        tab.viewRotation = ([0, 90, 180, 270].includes(entry.rotation) ? entry.rotation : 0) as
-          | 0
-          | 90
-          | 180
-          | 270;
+        tab.viewRotation = ([0, 90, 180, 270].includes(entry.rotation) ? entry.rotation : 0) as 0 | 90 | 180 | 270;
         if (entry.page_index > 0) {
           this.jumpToPage(entry.page_index);
         }
@@ -590,13 +589,7 @@ class StudioStore {
 
   dismissDefaultBanner(): void {
     this.defaultBannerDismissed = true;
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.setItem('zunpdf-default-dismissed', 'true');
-      } catch {
-        // Ignore storage limits.
-      }
-    }
+    writeStored('zunpdf-default-dismissed', 'true');
   }
 
   async toggleTrayWarmMode(): Promise<void> {
@@ -624,9 +617,168 @@ class StudioStore {
   }
 
   setLens(lens: OfficeLens): void {
+    if (this.activeLens === 'edit' && lens !== 'edit') {
+      void this.flushInlineEdit();
+    }
     this.activeLens = lens;
+    if (lens !== 'edit') {
+      this.editTargetHint = null;
+    }
     if (lens === 'annotate' || lens === 'sign') {
       this.aiDrawerOpen = false;
+    }
+  }
+
+  ensureFormDrafts(tabId: string, fields: FormFieldInfo[]): void {
+    this.formDraftsByTab = {
+      ...this.formDraftsByTab,
+      [tabId]: mergeFormFieldsIntoDraft(this.formDraftsByTab[tabId], fields),
+    };
+  }
+
+  setFormFieldDraft(tabId: string, fieldName: string, value: string, checked: boolean): void {
+    const prev = this.formDraftsByTab[tabId] ?? {};
+    this.formDraftsByTab = {
+      ...this.formDraftsByTab,
+      [tabId]: { ...prev, [fieldName]: { value, checked } },
+    };
+  }
+
+  private async runDocMutation(
+    doc: DocumentTabState,
+    action: () => Promise<EditMutationPayload>,
+  ): Promise<boolean> {
+    try {
+      const payload = await action();
+      applyMutationPayloadToTab(doc, payload);
+      return true;
+    } catch (err) {
+      this.showToast(String(err));
+      return false;
+    }
+  }
+
+  async commitInlineTextEdit(commit: TextEditCommit): Promise<boolean> {
+    const doc = this.activeDoc;
+    if (!doc) return false;
+    const ok = await this.runDocMutation(doc, () => applyInlineTextEdit(doc.docId, commit));
+    if (ok) this.editTargetHint = null;
+    return ok;
+  }
+
+  async stageTabAnnotations(specs?: AnnotationSpec[]): Promise<boolean> {
+    const doc = this.activeDoc;
+    if (!doc) return false;
+    const list = specs ?? this.pendingAnnotations;
+    if (list.length === 0) return false;
+    const ok = await this.runDocMutation(doc, () => stageAnnotations(doc.docId, list));
+    if (ok && !specs) {
+      this.clearPendingAnnotations();
+    }
+    return ok;
+  }
+
+  async stageTabStamp(
+    pageIndex: number,
+    stampPng: Uint8Array,
+    rectPt: [number, number, number, number],
+  ): Promise<boolean> {
+    const doc = this.activeDoc;
+    if (!doc) return false;
+    const ok = await this.runDocMutation(doc, () =>
+      stageStampBytes(doc.docId, pageIndex, stampPng, rectPt),
+    );
+    if (ok) {
+      this.showToast(i18n.msg.stampStagedToast);
+    }
+    return ok;
+  }
+
+  async stageTabForms(updates?: FormFieldUpdate[], flatten = false): Promise<boolean> {
+    const doc = this.activeDoc;
+    if (!doc) return false;
+    const list = updates ?? buildFormUpdatesFromDraft(this.formDraftsByTab[doc.tabId]);
+    if (list.length === 0) return false;
+    return this.runDocMutation(doc, () => stageFormFields(doc.docId, list, flatten));
+  }
+
+  async stageTabOrganize(ops?: PageOpSpec[]): Promise<boolean> {
+    const doc = this.activeDoc;
+    if (!doc) return false;
+    const list = ops ?? this.organizeDraftsByTab[doc.tabId] ?? [];
+    if (list.length === 0) return false;
+    const ok = await this.runDocMutation(doc, () => stageOrganize(doc.docId, list));
+    if (ok && !ops) {
+      this.organizeDraftsByTab = omitTabRecord(this.organizeDraftsByTab, doc.tabId);
+    }
+    return ok;
+  }
+
+  async undoActiveDoc(): Promise<void> {
+    const doc = this.activeDoc;
+    if (!doc || !doc.canUndo) return;
+    await this.runDocMutation(doc, () => undoDocument(doc.docId));
+    this.editTargetHint = null;
+  }
+
+  async redoActiveDoc(): Promise<void> {
+    const doc = this.activeDoc;
+    if (!doc || !doc.canRedo) return;
+    await this.runDocMutation(doc, () => redoDocument(doc.docId));
+    this.editTargetHint = null;
+  }
+
+  async saveActiveDoc(forceOverwrite = false): Promise<boolean> {
+    await this.flushInlineEdit();
+    const doc = this.activeDoc;
+    if (!doc) return false;
+    if (doc.signaturesCount > 0 && !forceOverwrite) {
+      this.unsavedPrompt = { tabId: doc.tabId, mode: 'signed-save' };
+      return false;
+    }
+    try {
+      const status = await saveDocument(doc.docId, null);
+      applySaveStatusToTab(doc, status);
+      if (this.unsavedPrompt?.tabId === doc.tabId) {
+        this.unsavedPrompt = null;
+      }
+      this.showToast(i18n.msg.savedInPlaceToast);
+      return true;
+    } catch (err) {
+      this.showToast(String(err));
+      return false;
+    }
+  }
+
+  private recordRecentFile(path: string, title: string, fileSizeMb: number): void {
+    this.recentFiles = prependRecentFile(this.recentFiles, {
+      path,
+      title,
+      file_size_mb: fileSizeMb,
+      opened_at: Date.now(),
+    });
+    writeStoredJson('zunpdf-recent', this.recentFiles);
+  }
+
+  async saveActiveDocAs(): Promise<boolean> {
+    await this.flushInlineEdit();
+    const doc = this.activeDoc;
+    if (!doc) return false;
+    try {
+      const outPath = await pickSavePdfDialog(doc.title || 'document.pdf');
+      if (!outPath) return false;
+      const status = await saveDocument(doc.docId, outPath);
+      applySaveStatusToTab(doc, status, outPath);
+      if (this.unsavedPrompt?.tabId === doc.tabId) {
+        this.unsavedPrompt = null;
+      }
+      this.recordRecentFile(doc.path, doc.title, doc.fileSizeMb);
+      void this.persistRecoveryDraft();
+      this.showToast(i18n.msg.savedInPlaceToast);
+      return true;
+    } catch (err) {
+      this.showToast(String(err));
+      return false;
     }
   }
 

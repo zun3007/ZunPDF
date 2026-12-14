@@ -1,8 +1,26 @@
-import type { OcgLayer, OpenDocumentPayload, PageMetrics, PrintOptions, SearchMatch, TextSpan } from './types';
+import type {
+  DocMutationStatus,
+  EditMutationPayload,
+  EditableTextBlock,
+  FormFieldInfo,
+  OcgLayer,
+  OpenDocumentPayload,
+  PageMetrics,
+  PdfLinkRegion,
+  PdfRect,
+  PrintOptions,
+  SearchDocumentResponse,
+  SearchMatch,
+  TextEditCommit,
+  TextSpan,
+} from './types';
 
 interface PreviewDocModel {
   payload: OpenDocumentPayload;
   spansByPage: TextSpan[][];
+  undoStack: TextSpan[][][];
+  redoStack: TextSpan[][][];
+  isDirty: boolean;
 }
 
 const previewDocs = new Map<number, PreviewDocModel>();
@@ -49,11 +67,22 @@ function buildContractPreview(path: string): PreviewDocModel {
     { text: '1 gói', rect: { left: 325, bottom: 502, right: 380, top: 517 } },
     { text: '8.200.000', rect: { left: 430, bottom: 502, right: 520, top: 517 } },
   ];
-  const spansP0: TextSpan[] = rawSpans.map((s) => ({
-    ...s,
-    font_size_pt: Number((s.rect.top - s.rect.bottom).toFixed(1)),
-    angle_deg: 0,
-  }));
+  const spansP0: TextSpan[] = rawSpans.map((s) => {
+    const chars = Array.from(s.text);
+    const step = (s.rect.right - s.rect.left) / Math.max(1, chars.length);
+    const char_boxes: PdfRect[] = chars.map((_, idx) => ({
+      left: Number((s.rect.left + idx * step).toFixed(2)),
+      bottom: s.rect.bottom,
+      right: Number((s.rect.left + (idx + 1) * step).toFixed(2)),
+      top: s.rect.top,
+    }));
+    return {
+      ...s,
+      font_size_pt: Number((s.rect.top - s.rect.bottom).toFixed(1)),
+      angle_deg: 0,
+      char_boxes,
+    };
+  });
   return {
     payload: {
       doc_id: docId,
@@ -80,6 +109,9 @@ function buildContractPreview(path: string): PreviewDocModel {
       file_size_mb: 1.42,
     },
     spansByPage: [spansP0, [], [], []],
+    undoStack: [],
+    redoStack: [],
+    isDirty: false,
   };
 }
 
@@ -119,6 +151,9 @@ function buildCadPreview(path: string): PreviewDocModel {
       file_size_mb: 36.53,
     },
     spansByPage: [[], [], []],
+    undoStack: [],
+    redoStack: [],
+    isDirty: false,
   };
 }
 
@@ -359,4 +394,172 @@ export function previewToggleLayer(
 
 export function previewPrintCount(options: PrintOptions): number {
   return Math.max(1, options.copies);
+}
+
+function previewStatus(model: PreviewDocModel): DocMutationStatus {
+  return {
+    is_dirty: model.isDirty,
+    can_undo: model.undoStack.length > 0,
+    can_redo: model.redoStack.length > 0,
+    page_count: model.payload.page_count,
+  };
+}
+
+function previewPayload(model: PreviewDocModel): EditMutationPayload {
+  return { status: previewStatus(model), metrics: structuredClone(model.payload.metrics) };
+}
+
+function stripDiacritics(text: string): string {
+  return text.normalize('NFD').replace(/\p{M}/gu, '').replace(/đ/g, 'd').replace(/Đ/g, 'D');
+}
+
+export function previewSearchV2(
+  docId: number,
+  query: string,
+  matchCase = false,
+  matchDiacritics = true,
+): SearchDocumentResponse {
+  const doc = previewDocs.get(docId);
+  const rawQ = query.trim();
+  if (!doc || !rawQ) {
+    return { matches: [], truncated: false, total_doc_chars: 0, unicode_map_error_ratio: 0, has_legacy_encoding: false };
+  }
+  const norm = (s: string) => {
+    const folded = matchDiacritics ? s : stripDiacritics(s);
+    return matchCase ? folded : folded.toLowerCase();
+  };
+  const q = norm(rawQ);
+  const matches: SearchMatch[] = [];
+  let totalChars = 0;
+  doc.spansByPage.forEach((spans, pageIndex) => {
+    for (const s of spans) {
+      totalChars += s.text.length;
+      if (norm(s.text).includes(q)) {
+        matches.push({ page_index: pageIndex, snippet: s.text, rects: [s.rect] });
+      }
+    }
+  });
+  return { matches, truncated: false, total_doc_chars: totalChars, unicode_map_error_ratio: 0, has_legacy_encoding: false };
+}
+
+export function previewPageLinks(_docId: number, pageIndex: number): PdfLinkRegion[] {
+  if (pageIndex !== 0) return [];
+  return [
+    { rect: { left: 135, bottom: 710, right: 460, top: 730 }, dest_page: 1, uri: null },
+  ];
+}
+
+export function previewInspectEditableBlocks(docId: number, pageIndex: number): EditableTextBlock[] {
+  const doc = previewDocs.get(docId);
+  const spans = doc?.spansByPage[pageIndex] ?? [];
+  const box = doc?.payload.metrics[pageIndex]?.media_box ?? { left: 0, bottom: 0, right: 595, top: 842 };
+  return spans.map((s, idx) => ({
+    block_id: `p${pageIndex}_vec_${idx}`,
+    page_index: pageIndex,
+    rect: s.rect,
+    max_right_pt: box.right - 24,
+    max_bottom_pt: box.bottom + 24,
+    text: s.text,
+    font_family: 'Arial',
+    font_size_pt: s.font_size_pt || 12,
+    line_height_pt: Math.max(14, (s.rect.top - s.rect.bottom) * 1.15),
+    is_bold: idx < 2,
+    is_italic: false,
+    is_serif: false,
+    is_monospace: false,
+    text_color_rgb: [24, 24, 28],
+    sampled_bg_rgb: [255, 255, 255],
+    angle_deg: s.angle_deg,
+    backdrop: 'VectorDigital',
+    source_object_indices: [idx],
+  }));
+}
+
+export function previewApplyInlineTextEdit(docId: number, commit: TextEditCommit): EditMutationPayload {
+  const doc = previewDocs.get(docId);
+  if (!doc) throw new Error('Preview document not found');
+  doc.undoStack.push(structuredClone(doc.spansByPage));
+  doc.redoStack = [];
+  const spans = doc.spansByPage[commit.page_index] ?? [];
+  const idx = commit.source_object_indices[0];
+  if (idx !== undefined && spans[idx]) {
+    spans[idx] = { ...spans[idx], text: commit.new_text, font_size_pt: commit.font_size_pt };
+  } else {
+    spans.push({
+      text: commit.new_text,
+      rect: commit.orig_rect,
+      font_size_pt: commit.font_size_pt,
+      angle_deg: 0,
+    });
+    doc.spansByPage[commit.page_index] = spans;
+  }
+  doc.isDirty = true;
+  return previewPayload(doc);
+}
+
+export function previewStageMutation(docId: number): EditMutationPayload {
+  const doc = previewDocs.get(docId);
+  if (!doc) throw new Error('Preview document not found');
+  doc.undoStack.push(structuredClone(doc.spansByPage));
+  doc.redoStack = [];
+  doc.isDirty = true;
+  return previewPayload(doc);
+}
+
+export function previewUndoDocument(docId: number): EditMutationPayload {
+  const doc = previewDocs.get(docId);
+  if (!doc) throw new Error('Preview document not found');
+  const prev = doc.undoStack.pop();
+  if (prev) {
+    doc.redoStack.push(structuredClone(doc.spansByPage));
+    doc.spansByPage = prev;
+    doc.isDirty = doc.undoStack.length > 0;
+  }
+  return previewPayload(doc);
+}
+
+export function previewRedoDocument(docId: number): EditMutationPayload {
+  const doc = previewDocs.get(docId);
+  if (!doc) throw new Error('Preview document not found');
+  const next = doc.redoStack.pop();
+  if (next) {
+    doc.undoStack.push(structuredClone(doc.spansByPage));
+    doc.spansByPage = next;
+    doc.isDirty = true;
+  }
+  return previewPayload(doc);
+}
+
+export function previewSaveDocument(docId: number): DocMutationStatus {
+  const doc = previewDocs.get(docId);
+  if (!doc) throw new Error('Preview document not found');
+  doc.isDirty = false;
+  return previewStatus(doc);
+}
+
+export function previewListDocFormFields(docId: number): FormFieldInfo[] {
+  const doc = previewDocs.get(docId);
+  if (!doc || doc.payload.layers.length > 0) return [];
+  return [
+    {
+      name: 'DaiDienBenA',
+      kind: 'Text',
+      page_index: 0,
+      rect: [120, 420, 380, 444],
+      value: 'Nguyễn Văn An',
+      options: [],
+      checked: false,
+      read_only: false,
+    },
+    {
+      name: 'DaNghiemThu',
+      kind: 'Checkbox',
+      page_index: 0,
+      rect: [120, 380, 140, 400],
+      value: 'Yes',
+      options: [],
+      checked: true,
+      read_only: false,
+    },
+  ];
 }

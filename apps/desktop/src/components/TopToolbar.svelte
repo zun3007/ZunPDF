@@ -6,21 +6,27 @@
     Maximize2,
     PanelLeft,
     Printer,
+    Redo2,
     RotateCw,
+    Save,
     Search,
     Settings,
+    Sparkles,
+    Undo2,
     Wrench,
     ZoomIn,
     ZoomOut,
   } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
-  import { rovingTabs } from '../lib/a11y';
+  import { menuPopover, rovingTabs } from '../lib/a11y';
   import { studio } from '../lib/store.svelte';
   import type { DocumentToolTab, OfficeLens } from '../lib/types';
+  import { computeDocScalePct } from '../lib/viewport_nav';
   import AppearanceMenu from './AppearanceMenu.svelte';
 
   const lenses: Array<{ id: OfficeLens; labelKey: keyof typeof i18n.msg }> = [
     { id: 'read', labelKey: 'lensRead' },
+    { id: 'edit', labelKey: 'lensEdit' },
     { id: 'annotate', labelKey: 'lensAnnotate' },
     { id: 'organize', labelKey: 'lensOrganize' },
     { id: 'sign', labelKey: 'lensSign' },
@@ -28,30 +34,12 @@
 
   let showAppearancePopover = $state(false);
   let showToolsPopover = $state(false);
-  let toolsWrapEl = $state<HTMLDivElement | null>(null);
-  let toolsTriggerEl = $state<HTMLButtonElement | null>(null);
 
-  $effect(() => {
-    if (!showToolsPopover) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (toolsWrapEl && !toolsWrapEl.contains(e.target as Node)) {
-        showToolsPopover = false;
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        showToolsPopover = false;
-        queueMicrotask(() => toolsTriggerEl?.focus({ preventScroll: true }));
-      }
-    };
-    window.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  });
+  const scalePct = $derived(
+    studio.activeDoc
+      ? computeDocScalePct(studio.activeDoc, studio.sideRailOpen, studio.activeLens)
+      : 100,
+  );
 
   function openToolsTab(tab: DocumentToolTab): void {
     showToolsPopover = false;
@@ -61,7 +49,7 @@
 
   function lensPanelId(id: OfficeLens): string | undefined {
     if (id === 'organize') return 'lens-panel-organize';
-    if (id === 'read') return studio.activeLens !== 'organize' ? 'lens-panel-read' : undefined;
+    if (id === 'read' || id === 'edit') return studio.activeLens !== 'organize' ? 'lens-panel-read' : undefined;
     return studio.activeLens === id ? `lens-panel-${id}` : undefined;
   }
 </script>
@@ -82,7 +70,7 @@
       </button>
 
       <div class="lens-group" role="tablist" aria-label={i18n.msg.appName} use:rovingTabs>
-        {#each lenses as lens}
+        {#each lenses as lens (lens.id)}
           <button
             id={`lens-tab-${lens.id}`}
             type="button"
@@ -112,13 +100,60 @@
       onclick={() => (studio.commandPaletteOpen = true)}
       aria-label={i18n.msg.commandPaletteTitle}
     >
-      <Search size={14} />
-      <span class="palette-label">{i18n.msg.searchToolsPlaceholder}</span>
+      <Sparkles size={14} />
+      <span class="palette-label">{i18n.msg.commandQuickPlaceholder}</span>
     </button>
   </div>
 
   <div class="toolbar-right">
     {#if studio.activeDoc}
+      {@const doc = studio.activeDoc}
+      <div class="edit-cluster">
+        <button
+          type="button"
+          class="icon-btn save-btn"
+          onclick={() => void studio.saveActiveDoc()}
+          title={`${i18n.msg.saveBtn} (Ctrl+S)`}
+          aria-label={`${i18n.msg.saveBtn} (Ctrl+S)`}
+        >
+          <Save size={15} />
+          {#if doc.isDirty}
+            <span class="dirty-dot" aria-hidden="true"></span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          disabled={!doc.canUndo}
+          onclick={() => void studio.undoActiveDoc()}
+          title={`${i18n.msg.undoBtn} (Ctrl+Z)`}
+          aria-label={`${i18n.msg.undoBtn} (Ctrl+Z)`}
+        >
+          <Undo2 size={15} />
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          disabled={!doc.canRedo}
+          onclick={() => void studio.redoActiveDoc()}
+          title={`${i18n.msg.redoBtn} (Ctrl+Y)`}
+          aria-label={`${i18n.msg.redoBtn} (Ctrl+Y)`}
+        >
+          <Redo2 size={15} />
+        </button>
+      </div>
+
+      <button
+        type="button"
+        class="find-btn"
+        onclick={() => studio.triggerSearchFocus()}
+        title={`${i18n.msg.findTextBtn} (Ctrl+F)`}
+        aria-label={`${i18n.msg.findTextBtn} (Ctrl+F)`}
+      >
+        <Search size={14} />
+        <span>{i18n.msg.findTextBtn}</span>
+      </button>
+
       <div class="zoom-cluster">
         <button
           type="button"
@@ -132,11 +167,14 @@
         <button
           type="button"
           class="zoom-readout tabular-nums"
-          onclick={() => studio.setZoom(1)}
+          onclick={() => {
+            studio.setActualZoom100();
+            studio.setZoom(1);
+          }}
           title={i18n.msg.actualSize}
           aria-label={i18n.msg.actualSize}
         >
-          {Math.round((studio.activeDoc.zoom ?? 1) * 100)}%
+          {scalePct}%
         </button>
         <button
           type="button"
@@ -153,33 +191,33 @@
         <button
           type="button"
           class="icon-btn"
-          class:pressed={studio.activeDoc.viewMode === 'fit-width'}
+          class:pressed={doc.viewMode === 'fit-width'}
           onclick={() => studio.setViewMode('fit-width')}
           title={i18n.msg.viewFitWidth}
           aria-label={i18n.msg.viewFitWidth}
-          aria-pressed={studio.activeDoc.viewMode === 'fit-width'}
+          aria-pressed={doc.viewMode === 'fit-width'}
         >
           <ArrowLeftRight size={14} />
         </button>
         <button
           type="button"
           class="icon-btn"
-          class:pressed={studio.activeDoc.viewMode === 'fit-page'}
+          class:pressed={doc.viewMode === 'fit-page'}
           onclick={() => studio.setViewMode('fit-page')}
           title={i18n.msg.viewFitPage}
           aria-label={i18n.msg.viewFitPage}
-          aria-pressed={studio.activeDoc.viewMode === 'fit-page'}
+          aria-pressed={doc.viewMode === 'fit-page'}
         >
           <Maximize2 size={14} />
         </button>
         <button
           type="button"
           class="icon-btn"
-          class:pressed={studio.activeDoc.viewMode === 'two-page'}
+          class:pressed={doc.viewMode === 'two-page'}
           onclick={() => studio.setViewMode('two-page')}
           title={i18n.msg.viewTwoPage}
           aria-label={i18n.msg.viewTwoPage}
-          aria-pressed={studio.activeDoc.viewMode === 'two-page'}
+          aria-pressed={doc.viewMode === 'two-page'}
         >
           <BookOpen size={14} />
         </button>
@@ -187,7 +225,7 @@
 
       <button
         type="button"
-        class="icon-btn"
+        class="icon-btn secondary-tool-btn"
         onclick={() => studio.rotateView90()}
         title={i18n.msg.rotateView}
         aria-label={i18n.msg.rotateView}
@@ -197,7 +235,7 @@
 
       <button
         type="button"
-        class="icon-btn"
+        class="icon-btn secondary-tool-btn"
         class:pressed={studio.splitViewEnabled}
         onclick={() => studio.toggleSplitView()}
         title={i18n.msg.splitView}
@@ -207,48 +245,48 @@
         <Columns2 size={15} />
       </button>
 
-      <div class="tools-wrap" bind:this={toolsWrapEl}>
+      <div class="tools-wrap">
         <button
-          bind:this={toolsTriggerEl}
           type="button"
           class="icon-btn"
           class:pressed={showToolsPopover}
           onclick={() => (showToolsPopover = !showToolsPopover)}
           title={i18n.msg.toolsMenu}
           aria-label={i18n.msg.toolsMenu}
+          aria-haspopup="menu"
           aria-expanded={showToolsPopover}
         >
           <Wrench size={15} />
         </button>
 
         {#if showToolsPopover}
-          <div class="tools-popover">
-            <button type="button" onclick={() => { showToolsPopover = false; studio.compressModalOpen = true; }}>
+          <div class="tools-popover" role="menu" use:menuPopover={{ onClose: () => (showToolsPopover = false) }}>
+            <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.compressModalOpen = true; }}>
               {i18n.msg.toolCompress}
             </button>
-            <button type="button" onclick={() => { showToolsPopover = false; studio.openCompareWorkspace(); }}>
+            <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.openCompareWorkspace(); }}>
               {i18n.msg.toolCompare}
             </button>
-            <button type="button" onclick={() => openToolsTab('watermark')}>
+            <button type="button" role="menuitem" onclick={() => openToolsTab('watermark')}>
               {i18n.msg.toolWatermark}
             </button>
-            <button type="button" onclick={() => openToolsTab('numbers')}>
+            <button type="button" role="menuitem" onclick={() => openToolsTab('numbers')}>
               {i18n.msg.toolPageNumbers}
             </button>
-            <button type="button" onclick={() => openToolsTab('security')}>
+            <button type="button" role="menuitem" onclick={() => openToolsTab('security')}>
               {i18n.msg.toolSecurity}
             </button>
-            <button type="button" onclick={() => openToolsTab('images')}>
+            <button type="button" role="menuitem" onclick={() => openToolsTab('images')}>
               {i18n.msg.toolImagesToPdf}
             </button>
-            <button type="button" onclick={() => { showToolsPopover = false; studio.ocrModalOpen = true; }}>
+            <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.ocrModalOpen = true; }}>
               {i18n.msg.ocrTitle}
             </button>
-            <button type="button" onclick={() => openToolsTab('export')}>
+            <button type="button" role="menuitem" onclick={() => openToolsTab('export')}>
               {i18n.msg.toolExportOffice}
             </button>
             {#if studio.aiEnabled}
-              <button type="button" onclick={() => { showToolsPopover = false; studio.toggleAiDrawer(); }}>
+              <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.toggleAiDrawer(); }}>
                 {i18n.msg.aiTitle}
               </button>
             {/if}
@@ -261,6 +299,7 @@
         class="primary-cta"
         onclick={() => (studio.printDialogOpen = true)}
         title={`${i18n.msg.print} (Ctrl+P)`}
+        aria-label={`${i18n.msg.print} (Ctrl+P)`}
       >
         <Printer size={15} />
         <span>{i18n.msg.print}</span>
@@ -282,139 +321,73 @@
 
 <style>
   .toolbar {
-    height: 48px;
-    min-height: 48px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 0 12px;
-    background-color: var(--bg-chrome);
-    border-bottom: 1px solid var(--border);
+    height: 48px; min-height: 48px; width: 100%; max-width: 100%; display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 0 10px; background-color: var(--bg-chrome); border-bottom: 1px solid var(--border); box-sizing: border-box;
   }
-
-  .toolbar-left,
-  .toolbar-right {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-shrink: 0;
-  }
-
-  .brand-chip {
-    display: inline-flex;
-    align-items: center;
-    padding: 0 8px;
-    height: 32px;
-    color: var(--accent);
-    font-size: 13.5px;
-    font-weight: 700;
-    letter-spacing: -0.01em;
-  }
-
-  .toolbar-center {
-    flex: 1;
-    min-width: 0;
-    max-width: 300px;
-    display: flex;
-    justify-content: center;
-  }
-
-  .lens-group {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px;
-    border-radius: 8px;
-    background-color: var(--bg-desk);
-    border: 1px solid var(--border);
-    gap: 8px;
-  }
-
-  @media (max-width: 1120px) {
-    .toolbar-center { max-width: 190px; }
-    .primary-cta span { display: none; }
-    .lens-tab { padding: 0 9px; font-size: 12px; }
-  }
-  @media (max-width: 880px) {
-    .view-mode-cluster { display: none; }
-  }
-  @media (max-width: 760px) {
-    .toolbar { padding: 0 8px; gap: 8px; }
-    .zoom-cluster { display: none; }
-  }
-  @media (max-width: 560px) {
-    .palette-label { display: none; }
-  }
-
+  .toolbar-left, .toolbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .brand-chip { display: inline-flex; align-items: center; padding: 0 8px; height: 32px; color: var(--accent); font-size: 13.5px; font-weight: 700; }
+  .toolbar-center { flex: 1 1 140px; min-width: 120px; max-width: 240px; display: flex; justify-content: center; }
+  .lens-group { display: inline-flex; align-items: center; padding: 2px; border-radius: 8px; background-color: var(--bg-desk); border: 1px solid var(--border); gap: 8px; }
   .lens-tab {
-    height: 28px;
-    padding: 0 12px;
-    border: 1px solid transparent;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--ink-muted);
-    font-size: 12.5px;
-    font-weight: 500;
-    cursor: pointer;
-    white-space: nowrap;
+    height: 28px; padding: 0 10px; border: 1px solid transparent; border-radius: 6px; background: transparent;
+    color: var(--ink-muted); font-size: 12.5px; font-weight: 500; cursor: pointer; white-space: nowrap;
     transition: background-color 140ms ease, color 140ms ease;
   }
-
-  .lens-tab.selected {
-    background-color: var(--tab-active-bg, var(--bg-paper));
-    color: var(--ink);
-    border-color: var(--border-strong);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
-  }
-
+  .lens-tab.selected { background-color: var(--tab-active-bg, var(--bg-paper)); color: var(--ink); border-color: var(--border-strong); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); }
   .palette-trigger {
-    width: 100%;
-    height: 30px;
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 0 12px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background-color: var(--bg-desk);
-    color: var(--ink-muted);
-    font-size: 12px;
-    cursor: pointer;
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
+    width: 100%; height: 30px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 10px;
+    border: 1px solid var(--border); border-radius: 8px; background-color: var(--bg-desk); color: var(--ink-muted);
+    font-size: 12px; cursor: pointer; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
   }
+  .palette-trigger :global(svg) { flex-shrink: 0; }
   .palette-trigger:hover { border-color: var(--border-strong); color: var(--ink); }
   .icon-btn {
-    width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center;
-    border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--ink-muted); cursor: pointer;
+    position: relative; width: 28px; height: 28px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center;
+    border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--ink-muted); cursor: pointer;
   }
-  .icon-btn:hover { background-color: var(--bg-desk); color: var(--ink); }
+  .icon-btn:hover:not(:disabled) { background-color: var(--bg-desk); color: var(--ink); }
+  .icon-btn:disabled { opacity: 0.36; cursor: not-allowed; }
   .icon-btn.pressed { background-color: var(--accent-soft); color: var(--accent); }
-  .zoom-cluster, .view-mode-cluster {
-    display: inline-flex; align-items: center; gap: 8px;
-    border: 1px solid var(--border); border-radius: 8px; background-color: var(--bg-desk); padding: 2px;
+  .dirty-dot { position: absolute; top: 5px; right: 5px; width: 6px; height: 6px; border-radius: 999px; background-color: var(--accent); }
+  .find-btn {
+    height: 30px; padding: 0 10px; border: 1px solid var(--border); border-radius: 8px; background-color: var(--bg-desk);
+    color: var(--ink); font-size: 12px; font-weight: 500; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap;
   }
-  .zoom-readout {
-    min-width: 48px; height: 28px; border: none; background: transparent;
-    color: var(--ink); font-size: 12px; font-weight: 500; cursor: pointer;
+  .find-btn:hover { border-color: var(--border-strong); background-color: var(--bg-chrome-subtle); }
+  .edit-cluster, .zoom-cluster, .view-mode-cluster {
+    display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--border); border-radius: 8px; background-color: var(--bg-desk); padding: 2px;
   }
+  .zoom-readout { min-width: 40px; height: 26px; padding: 0 2px; border: none; background: transparent; color: var(--ink); font-size: 12px; font-weight: 500; cursor: pointer; }
   .primary-cta {
-    height: 32px; padding: 0 12px; border: none; border-radius: 8px;
-    background-color: var(--accent); color: var(--accent-ink); font-size: 12.5px; font-weight: 600;
-    display: inline-flex; align-items: center; gap: 8px; cursor: pointer; white-space: nowrap;
-    transition: background-color 140ms ease;
+    height: 30px; padding: 0 10px; border: none; border-radius: 8px; background-color: var(--accent); color: var(--accent-ink);
+    font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap;
   }
   .primary-cta:hover { background-color: var(--accent-hover); }
   .tools-wrap { position: relative; }
   .tools-popover {
-    position: absolute; top: calc(100% + 6px); right: 0; width: 204px; padding: 6px;
-    border-radius: 10px; border: 1px solid var(--border); background-color: var(--bg-chrome);
-    box-shadow: var(--shadow-float); z-index: 40; display: flex; flex-direction: column; gap: 2px;
+    position: absolute; top: calc(100% + 6px); right: 0; width: 204px; padding: 6px; border-radius: 10px;
+    border: 1px solid var(--border); background-color: var(--bg-chrome); box-shadow: var(--shadow-float); z-index: 40; display: flex; flex-direction: column; gap: 2px;
   }
-  .tools-popover button {
-    height: 32px; padding: 0 10px; border: none; border-radius: 6px; background: transparent;
-    color: var(--ink); font-size: 12.5px; text-align: left; cursor: pointer;
+  .tools-popover button { height: 32px; padding: 0 10px; border: none; border-radius: 6px; background: transparent; color: var(--ink); font-size: 12.5px; text-align: left; cursor: pointer; }
+  .tools-popover button:hover, .tools-popover button:focus-visible { background-color: var(--accent-soft); color: var(--accent); outline: 2px solid var(--accent); outline-offset: -2px; }
+  @media (max-width: 1380px) {
+    .toolbar-center { max-width: 156px; }
+    .primary-cta span, .find-btn span { display: none; }
+    .lens-tab { padding: 0 7px; font-size: 12px; }
   }
-  .tools-popover button:hover { background-color: var(--accent-soft); color: var(--accent); }
+  @media (max-width: 960px) { .view-mode-cluster { display: none; } }
+  @media (max-width: 820px) {
+    .toolbar { padding: 0 8px; }
+    .zoom-cluster { display: none; }
+  }
+  @media (max-width: 640px) {
+    .toolbar { height: auto; flex-wrap: wrap; padding: 6px 8px; gap: 6px; }
+    .toolbar-left { width: 100%; justify-content: flex-start; min-width: 0; }
+    .lens-group { min-width: 0; max-width: 100%; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+    .lens-group::-webkit-scrollbar { display: none; }
+    .toolbar-center { flex: 0 0 auto; min-width: 32px; max-width: 36px; }
+    .toolbar-right { flex: 1 1 auto; justify-content: flex-end; gap: 6px; }
+    .edit-cluster { gap: 4px; }
+    .palette-label, .find-btn, .secondary-tool-btn { display: none; }
+  }
 </style>

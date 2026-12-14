@@ -23,26 +23,7 @@ use crate::state::AppState;
 const ALLOWED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"];
 
 pub(crate) fn validate_ipc_file_path(raw: &str, allowed_exts: &[&str]) -> Result<PathBuf, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with("\\\\")
-        || trimmed.starts_with("//")
-        || trimmed.contains('\0')
-    {
-        return Err("Đường dẫn tệp không hợp lệ".to_string());
-    }
-    let pb = PathBuf::from(trimmed);
-    let ext_ok = pb
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| allowed_exts.iter().any(|a| ext.eq_ignore_ascii_case(a)));
-    if !ext_ok {
-        return Err(format!(
-            "Định dạng tệp không hợp lệ (cần {})",
-            allowed_exts.join(", ")
-        ));
-    }
-    Ok(pb)
+    zunpdf_core::validate_local_or_unc_file_path(raw, allowed_exts).map_err(|e| e.to_string())
 }
 
 pub(crate) fn validate_ipc_image_path(raw: &str) -> Result<PathBuf, String> {
@@ -64,6 +45,7 @@ pub fn list_signing_certs_cmd(
 
 #[tauri::command(async)]
 pub fn sign_pdf_digital_cmd(
+    state: State<'_, AppState>,
     input: String,
     output: String,
     request: DigitalSignRequest,
@@ -73,6 +55,7 @@ pub fn sign_pdf_digital_cmd(
     if request.source == CertificateSourceKind::Pkcs12File {
         validate_ipc_file_path(&request.cert_path_or_id, &["pfx", "p12"])?;
     }
+    let _ = state.actor.release_path_handles(out_pb.clone());
     let res = sign_pdf_digital(&in_pb, &out_pb, &request).map_err(|e| e.to_string());
     // `DigitalSignRequest::drop` zeroizes `pin_or_password` immediately upon drop.
     drop(request);
@@ -84,7 +67,12 @@ pub fn detect_scanned_pages_cmd(
     state: State<'_, AppState>,
     path: String,
     password: Option<String>,
+    doc_id: Option<u64>,
 ) -> Result<Vec<u32>, String> {
+    if let Some(id) = doc_id {
+        return zunpdf_ocr::detect_scanned_pages_open_doc(&state.actor, DocumentId(id))
+            .map_err(|e| e.to_string());
+    }
     let pb = validate_ipc_file_path(&path, &["pdf"])?;
     detect_scanned_pages(&state.actor, &pb, password.as_deref()).map_err(|e| e.to_string())
 }
@@ -99,6 +87,7 @@ pub fn ocr_document_cmd(
 ) -> Result<OcrDocumentReport, String> {
     let in_pb = validate_ipc_file_path(&input, &["pdf"])?;
     let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
+    let _ = state.actor.release_path_handles(out_pb.clone());
     run_ocr_document(&state.actor, &in_pb, password.as_deref(), &options, &out_pb)
         .map_err(|e| e.to_string())
 }
@@ -204,15 +193,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validate_ipc_image_path_enforces_extensions_and_blocks_unc_nul() {
+    fn validate_ipc_path_allows_unc_and_blocks_device_nul() {
         for ext in ["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "PNG"] {
             assert!(
                 validate_ipc_image_path(&format!("C:\\scans\\page.{ext}")).is_ok(),
                 "expected {ext} to pass"
             );
         }
-        assert!(validate_ipc_image_path("\\\\server\\share\\img.png").is_err());
-        assert!(validate_ipc_image_path("//server/share/img.png").is_err());
+        assert!(validate_ipc_file_path(r"\\Server\Share\HopDong.pdf", &["pdf"]).is_ok());
+        assert!(validate_ipc_image_path("\\\\server\\share\\img.png").is_ok());
+        assert!(validate_ipc_image_path("//server/share/img.png").is_ok());
+        assert!(validate_ipc_file_path(r"\\.\PhysicalDrive0", &["pdf"]).is_err());
+        assert!(validate_ipc_file_path(r"\\.\PhysicalDrive0\a.pdf", &["pdf"]).is_err());
         assert!(validate_ipc_image_path("C:\\scans\\img\0.png").is_err());
         assert!(validate_ipc_image_path("C:\\scans\\doc.pdf").is_err());
         assert!(validate_ipc_image_path("   ").is_err());

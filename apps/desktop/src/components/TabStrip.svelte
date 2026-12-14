@@ -52,6 +52,9 @@
             title={tab.title}
           >
             <span class="doc-tab-title">{tab.title}</span>
+            {#if tab.isDirty}
+              <span class="doc-dirty" aria-label={i18n.msg.unsavedCloseTitle}>*</span>
+            {/if}
             {#if tab.isEncrypted}
               <span class="doc-dot" aria-label={i18n.msg.encryptedBadge}></span>
             {/if}
@@ -59,7 +62,7 @@
           <button
             type="button"
             class="doc-tab-close"
-            onclick={() => studio.closeTab(tab.tabId)}
+            onclick={() => void studio.closeTab(tab.tabId)}
             aria-label={`${i18n.msg.closeTab} ${tab.title}`}
             title={i18n.msg.closeTab}
           >
@@ -223,6 +226,12 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .doc-dirty {
+    color: var(--accent);
+    font-weight: 700;
+    flex-shrink: 0;
   }
 
   .doc-dot {

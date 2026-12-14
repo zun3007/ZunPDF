@@ -18,8 +18,9 @@
   import StatusBar from './components/StatusBar.svelte';
   import TabStrip from './components/TabStrip.svelte';
   import TopToolbar from './components/TopToolbar.svelte';
+  import UnsavedChangesModal from './components/UnsavedChangesModal.svelte';
   import { i18n } from './i18n/index.svelte';
-  import { getInitialFiles, getTrayWarmPreference } from './lib/ipc';
+  import { getInitialFiles, getTrayWarmPreference, setWindowCloseGuard } from './lib/ipc';
   import { checkForAppUpdate } from './lib/ipc_phase3';
   import { studio } from './lib/store.svelte';
 
@@ -32,6 +33,7 @@
   }
 
   function handleGlobalKeydown(event: KeyboardEvent): void {
+    if (event.isComposing || event.keyCode === 229) return;
     const ctrl = event.ctrlKey || event.metaKey;
     const noOverlayOpen =
       !studio.commandPaletteOpen &&
@@ -41,26 +43,55 @@
       !studio.ocrModalOpen &&
       !studio.settingsModalOpen &&
       !studio.passwordPrompt &&
-      !studio.compareModeOpen;
-    if (ctrl && event.key.toLowerCase() === 'k') {
+      !studio.compareModeOpen &&
+      !studio.unsavedPrompt;
+    const key = event.key.toLowerCase();
+    if (ctrl && key === 'k') {
       if (!noOverlayOpen && !studio.commandPaletteOpen) return;
       event.preventDefault();
       studio.commandPaletteOpen = !studio.commandPaletteOpen;
       return;
     }
-    if (ctrl && event.key.toLowerCase() === 'o' && noOverlayOpen) {
+    if (ctrl && key === 'o' && noOverlayOpen) {
       event.preventDefault();
       void studio.openDialogAndFiles();
       return;
     }
-    if (ctrl && event.key.toLowerCase() === 'p' && studio.activeDoc && noOverlayOpen) {
+    if (ctrl && key === 'p' && studio.activeDoc && noOverlayOpen) {
       event.preventDefault();
       studio.printDialogOpen = true;
       return;
     }
-    if (ctrl && event.key.toLowerCase() === 'f' && studio.activeDoc && noOverlayOpen) {
+    if (ctrl && key === 's' && studio.activeDoc && noOverlayOpen) {
+      event.preventDefault();
+      if (event.shiftKey) void studio.saveActiveDocAs();
+      else void studio.saveActiveDoc();
+      return;
+    }
+    if (ctrl && key === 'z' && studio.activeDoc && noOverlayOpen && !isEditableTarget(event.target)) {
+      event.preventDefault();
+      if (event.shiftKey) void studio.redoActiveDoc();
+      else void studio.undoActiveDoc();
+      return;
+    }
+    if (ctrl && key === 'y' && studio.activeDoc && noOverlayOpen && !isEditableTarget(event.target)) {
+      event.preventDefault();
+      void studio.redoActiveDoc();
+      return;
+    }
+    if (ctrl && key === 'e' && studio.activeDoc && noOverlayOpen && !isEditableTarget(event.target)) {
+      event.preventDefault();
+      studio.setLens(studio.activeLens === 'edit' ? 'read' : 'edit');
+      return;
+    }
+    if (ctrl && key === 'f' && studio.activeDoc && noOverlayOpen) {
       event.preventDefault();
       studio.triggerSearchFocus();
+      return;
+    }
+    if ((event.key === 'F3' || (ctrl && key === 'g')) && studio.activeDoc && noOverlayOpen) {
+      event.preventDefault();
+      studio.stepSearchMatch(event.shiftKey ? -1 : 1);
       return;
     }
     if (ctrl && event.key === '0' && studio.activeDoc && noOverlayOpen) {
@@ -78,12 +109,12 @@
       studio.setZoom(studio.activeDoc.zoom - 0.15);
       return;
     }
-    if (ctrl && event.key.toLowerCase() === 'w' && studio.activeDoc && noOverlayOpen) {
+    if (ctrl && key === 'w' && studio.activeDoc && noOverlayOpen) {
       event.preventDefault();
       void studio.closeTab(studio.activeDoc.tabId);
       return;
     }
-    if (!ctrl && !event.altKey && event.key.toLowerCase() === 'r' && !isEditableTarget(event.target)) {
+    if (!ctrl && !event.altKey && key === 'r' && !isEditableTarget(event.target)) {
       if (studio.activeDoc && noOverlayOpen) {
         event.preventDefault();
         studio.rotateView90();
@@ -108,6 +139,7 @@
 
   onMount(() => {
     studio.setTheme(studio.theme);
+    setWindowCloseGuard(() => studio.guardWindowClose());
     void getTrayWarmPreference().then((warm) => {
       studio.trayWarmMode = warm;
     });
@@ -154,6 +186,16 @@
           );
         })
         .catch(() => undefined);
+      void import('@tauri-apps/api/window')
+        .then(async ({ getCurrentWindow }) => {
+          unlistenFns.push(
+            await getCurrentWindow().onCloseRequested(async (event) => {
+              const allowed = await studio.guardWindowClose();
+              if (!allowed || studio.trayWarmMode) event.preventDefault();
+            }),
+          );
+        })
+        .catch(() => undefined);
       void import('@tauri-apps/api/webview')
         .then(async ({ getCurrentWebview }) => {
           unlistenFns.push(
@@ -176,6 +218,7 @@
         .catch(() => undefined);
     }
     return () => {
+      setWindowCloseGuard(null);
       for (const unlisten of unlistenFns) {
         unlisten();
       }
@@ -225,6 +268,7 @@
   <SettingsAddonsModal />
   <PasswordPromptModal />
   <CompareView />
+  <UnsavedChangesModal />
 
   {#if isDragOver}
     <div class="drop-overlay" aria-live="polite">

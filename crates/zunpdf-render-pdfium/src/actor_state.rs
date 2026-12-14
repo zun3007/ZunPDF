@@ -1,6 +1,6 @@
 //! Persistent `PdfDocument` cache, OCG epoch isolation, and render tile lookup for `PdfiumActor`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -45,6 +45,10 @@ pub(crate) struct DocEntry {
     pub(crate) open_doc: Option<PdfDocument<'static>>,
     pub(crate) ocg_epoch: u64,
     pub(crate) page_count: u32,
+    pub(crate) is_dirty: bool,
+    pub(crate) clean_undo_depth: Option<usize>,
+    pub(crate) undo_stack: VecDeque<Vec<u8>>,
+    pub(crate) redo_stack: VecDeque<Vec<u8>>,
 }
 
 impl DocEntry {
@@ -199,6 +203,10 @@ impl ActorState {
                 open_doc: Some(doc),
                 ocg_epoch: 0,
                 page_count,
+                is_dirty: false,
+                clean_undo_depth: Some(0),
+                undo_stack: VecDeque::new(),
+                redo_stack: VecDeque::new(),
             },
         );
         Ok(OpenedSummary { doc_id, page_count })
@@ -635,6 +643,9 @@ impl ActorState {
                 if let Some(ref p) = target {
                     self.invalidate_cache_for_path(p);
                 }
+            }
+            ActorTask::Edit(edit_task) => {
+                self.execute_edit_task(edit_task);
             }
             ActorTask::Shutdown => return false,
             _ => {}

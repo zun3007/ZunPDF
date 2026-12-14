@@ -25,12 +25,49 @@ export function effectiveBox(metric: PageMetrics): PdfRect {
   return metric.media_box;
 }
 
+function effectiveBaseDimensions(
+  metric: PageMetrics,
+  viewRot: number,
+): { baseW: number; baseH: number } {
+  const box = effectiveBox(metric);
+  const rawW = Math.max(1, (box.right - box.left) * metric.user_unit);
+  const rawH = Math.max(1, (box.top - box.bottom) * metric.user_unit);
+  const totalRot = (nativeRotationDeg(metric.rotation) + viewRot) % 360;
+  const swap = totalRot === 90 || totalRot === 270;
+  return { baseW: swap ? rawH : rawW, baseH: swap ? rawW : rawH };
+}
+
+function getClampedDpr(): number {
+  if (typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio)) {
+    return Math.min(2.5, Math.max(1, window.devicePixelRatio));
+  }
+  return 1;
+}
+
 export function computeRenderDpi(zoom: number): number {
-  const dpr =
-    typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio)
-      ? Math.min(2.5, Math.max(1, window.devicePixelRatio))
-      : 1;
+  const dpr = getClampedDpr();
   return Math.min(360, Math.max(96, Math.round(120 * zoom * dpr)));
+}
+
+export function computeEffectiveScalePct(
+  displayWidthPx: number,
+  metric: PageMetrics,
+  viewRot: number,
+): number {
+  const { baseW } = effectiveBaseDimensions(metric, viewRot);
+  const actualWidthPx = baseW * (96 / 72);
+  return Math.max(1, Math.round((displayWidthPx / actualWidthPx) * 100));
+}
+
+export function computeDisplayRenderDpi(
+  displayWidthPx: number,
+  metric: PageMetrics,
+  viewRot: number,
+): number {
+  const { baseW } = effectiveBaseDimensions(metric, viewRot);
+  const dpr = getClampedDpr();
+  const cssDpi = (displayWidthPx / baseW) * 72;
+  return Math.min(360, Math.max(96, Math.round(cssDpi * dpr)));
 }
 
 export function computePageDisplaySize(
@@ -41,22 +78,21 @@ export function computePageDisplaySize(
   containerH = 760,
   viewMode: ViewMode = 'fit-width',
 ): { w: number; h: number } {
-  const box = effectiveBox(metric);
-  const rawW = Math.max(1, (box.right - box.left) * metric.user_unit);
-  const rawH = Math.max(1, (box.top - box.bottom) * metric.user_unit);
-  const totalRot = (nativeRotationDeg(metric.rotation) + viewRot) % 360;
-  const swap = totalRot === 90 || totalRot === 270;
-  const baseW = swap ? rawH : rawW;
-  const baseH = swap ? rawW : rawH;
+  const { baseW, baseH } = effectiveBaseDimensions(metric, viewRot);
+
+  if (viewMode === 'actual') {
+    const scale = (96 / 72) * zoom;
+    return { w: Math.round(baseW * scale), h: Math.round(baseH * scale) };
+  }
 
   if (viewMode === 'two-page') {
     const availW = Math.max(180, (containerW - 72) / 2);
-    const fitW = Math.min(1.15, availW / baseW);
+    const fitW = availW / baseW;
     return { w: Math.round(baseW * fitW * zoom), h: Math.round(baseH * fitW * zoom) };
   }
 
   const availW = Math.max(240, containerW - 48);
-  const fitWidthScale = Math.min(1.3, availW / baseW);
+  const fitWidthScale = availW / baseW;
   if (viewMode === 'fit-page') {
     const availH = Math.max(240, containerH - 44);
     const fitPageScale = Math.min(fitWidthScale, availH / baseH);

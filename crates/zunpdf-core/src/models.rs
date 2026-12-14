@@ -65,9 +65,16 @@ impl RgbaFrame {
         let width = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4]));
         let height = u32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0; 4]));
         let stride = u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4]));
-        let expected_len = (stride as usize).saturating_mul(height as usize);
+        let expected_len = (stride as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| {
+                ZunError::InvalidArgument(format!("RGBA frame size overflow {width}x{height}"))
+            })?;
+        let min_stride = width.checked_mul(4).ok_or_else(|| {
+            ZunError::InvalidArgument(format!("RGBA frame stride overflow {width}"))
+        })?;
         let payload = &bytes[Self::IPC_HEADER_BYTES..];
-        if stride < width.saturating_mul(4) || payload.len() != expected_len {
+        if stride < min_stride || payload.len() != expected_len {
             return Err(ZunError::InvalidArgument(format!(
                 "Invalid RGBA frame dimensions {width}x{height} stride={stride} payload={}",
                 payload.len()
@@ -157,6 +164,8 @@ pub struct TextSpan {
     pub font_size_pt: f32,
     #[serde(default)]
     pub angle_deg: f32,
+    #[serde(default)]
+    pub char_boxes: Vec<PdfRect>,
 }
 
 /// Full-text search hit with context snippet and PDF-point bounding boxes.

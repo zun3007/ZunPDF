@@ -1,7 +1,7 @@
 <script lang="ts">
   import { ScanText, X } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
-  import { detectScannedPages } from '../lib/ipc_phase3';
+  import { detectScannedPages } from '../lib/ipc_edit';
   import { studio } from '../lib/store.svelte';
 
   let scannedPages = $state<number[]>([]);
@@ -20,7 +20,7 @@
     if (key === lastCheckedKey) return;
     lastCheckedKey = key;
     let canceled = false;
-    void detectScannedPages(doc.path, doc.password)
+    void detectScannedPages(doc.path, doc.password, doc.docId)
       .then((pages) => {
         if (!canceled) scannedPages = pages;
       })

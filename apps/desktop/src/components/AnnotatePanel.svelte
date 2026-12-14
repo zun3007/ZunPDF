@@ -60,6 +60,19 @@
     });
   }
 
+  async function stageAnnotationsInPlace(): Promise<void> {
+    if (!doc || studio.pendingAnnotations.length === 0 || saving) return;
+    const count = studio.pendingAnnotations.length;
+    saving = true;
+    try {
+      if (await studio.stageTabAnnotations()) {
+        studio.showToast(i18n.msg.annotateSavedToast.replace('{count}', String(count)));
+      }
+    } finally {
+      saving = false;
+    }
+  }
+
   async function saveAnnotations(): Promise<void> {
     if (!doc || studio.pendingAnnotations.length === 0) return;
     const outPath = await pickSavePdfDialog(`ghichu-${doc.title}`);
@@ -229,6 +242,14 @@
       <div class="drawer-footer">
         <button
           type="button"
+          class="btn-stage-annot"
+          disabled={saving || studio.pendingAnnotations.length === 0}
+          onclick={() => void stageAnnotationsInPlace()}
+        >
+          {i18n.msg.organizeStageInPlace}
+        </button>
+        <button
+          type="button"
           class="btn-save-annot"
           disabled={saving || studio.pendingAnnotations.length === 0}
           onclick={() => saveAnnotations()}
@@ -300,7 +321,12 @@
     width: 100%; height: 30px; padding: 0 8px; border: 1px solid var(--border-control);
     border-radius: 6px; background: var(--bg-chrome); color: var(--ink); font-size: 12px;
   }
-  .drawer-footer { padding: 12px; border-top: 1px solid var(--border); }
+  .drawer-footer { padding: 12px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+  .btn-stage-annot {
+    width: 100%; min-height: 32px; border: 1px solid var(--border-control); border-radius: 8px;
+    background: var(--bg-desk); color: var(--ink); font-size: 12.5px; font-weight: 600; cursor: pointer;
+  }
+  .btn-stage-annot:disabled { opacity: 0.45; cursor: not-allowed; }
   .btn-save-annot {
     width: 100%; min-height: 34px; border: none; border-radius: 8px;
     background: var(--accent); color: var(--accent-ink); font-size: 12.5px; font-weight: 600; cursor: pointer;

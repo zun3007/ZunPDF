@@ -17,6 +17,7 @@ lopdf = { workspace = true }
 lru = { workspace = true }
 pdfium-render = { workspace = true }
 sha2 = { workspace = true }
+unicode-normalization = "0.1"
 zunpdf-core = { path = "../zunpdf-core" }
 zunpdf-struct = { path = "../zunpdf-struct" }
 

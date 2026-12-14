@@ -1,12 +1,17 @@
 //! Layer 1A `PDFium` rendering actor, bounded LRU cache, and native merge backend.
 
 pub mod actor;
+pub mod actor_edit;
 pub(crate) mod actor_ops;
 pub mod actor_state;
 pub mod annotations;
 pub mod cache;
 pub mod compress;
+pub mod edit_engine;
+mod edit_layout;
+pub mod font_match;
 pub mod forms;
+pub mod legacy_vn;
 pub mod loader;
 pub mod ocr_embed;
 pub mod office_ops;
@@ -15,15 +20,20 @@ pub mod print;
 mod print_win32;
 pub mod redact;
 pub mod render;
+pub mod scan_inpaint;
+pub mod search;
 pub mod text;
 
 pub use actor::PdfiumActor;
+pub use actor_edit::MAX_UNDO_REDO_BYTES;
 pub use actor_state::{OpenedFullSummary, OpenedSummary};
 pub use annotations::apply_annotations_native;
 pub use cache::{BoundedTileCache, DEFAULT_TILE_CACHE_BYTES, TileCacheStats};
 pub use compress::{
     classify_is_cad_or_lineart, compress_pdf_safe, compute_worst_patch_ssim, quantize_cad_indexed,
 };
+pub use edit_engine::{apply_inline_text_edit, inspect_page_editable_blocks};
+pub use font_match::{FontMatchSpec, load_matched_vietnamese_font};
 pub use forms::{fill_form_fields, list_form_fields};
 pub use loader::{bind_pdfium, resolve_pdfium_library_path};
 pub use ocr_embed::embed_invisible_text_layer;
@@ -35,6 +45,13 @@ pub use print::{
     dispatch_print_job, list_system_printers, prepare_print_frames, print_document_streaming,
 };
 pub use redact::apply_redactions;
+pub use scan_inpaint::{
+    RasterTextStyle, composite_optical_glyphs, estimate_raster_text_style, inpaint_paper_patch,
+    pdf_rect_to_image_px_box,
+};
+pub use search::{
+    SearchPageStats, extract_page_links, search_document_unicode, search_page_unicode,
+};
 pub use text::{
     extract_page_text_spans, extract_table_tsv, save_frame_png, search_page_matches,
     split_pdf_native,
@@ -233,5 +250,64 @@ mod tests {
         )
         .expect("shrink a4");
         assert_eq!(shrink.len(), 1);
+    }
+
+    #[test]
+    fn wave1_char_boxes_unicode_search_and_links_work_on_vietnamese_pdf() {
+        let Some(vi) =
+            workspace_sample("06-multilingual-fonts-and-scripts/vietnamese-lshort-vi.pdf")
+        else {
+            return;
+        };
+        let pdfium = bind_pdfium().expect("bind pdfium");
+        let doc = render::open_document_path(&pdfium, &vi, None).expect("open lshort-vi");
+        let p5 = doc.pages().get(4).expect("p5");
+        let spans = extract_page_text_spans(&p5, None).expect("spans p5");
+        assert_ne!(spans, [] as [zunpdf_core::TextSpan; 0]);
+        for span in &spans {
+            assert_eq!(span.text.chars().count(), span.char_boxes.len());
+        }
+
+        // Case-insensitive Vietnamese uppercase/lowercase + accent-insensitive fallback
+        let resp_ci = search_document_unicode(
+            &doc,
+            "LỜI MỞ ĐẦU",
+            &zunpdf_core::SearchOptions {
+                match_case: false,
+                match_diacritics: true,
+                max_matches: 10,
+            },
+        )
+        .expect("unicode ci search");
+        assert_ne!(resp_ci.matches, [] as [zunpdf_core::SearchMatch; 0]);
+        assert!(
+            resp_ci.unicode_map_error_ratio < 0.05,
+            "unexpected CMap error ratio on valid Unicode PDF: {}",
+            resp_ci.unicode_map_error_ratio
+        );
+        assert!(!resp_ci.has_legacy_encoding);
+
+        let resp_plain = search_document_unicode(
+            &doc,
+            "loi mo dau",
+            &zunpdf_core::SearchOptions {
+                match_case: false,
+                match_diacritics: false,
+                max_matches: 10,
+            },
+        )
+        .expect("accent-insensitive search");
+        assert_ne!(resp_plain.matches, [] as [zunpdf_core::SearchMatch; 0]);
+
+        // Scan pages for clickable internal destination or URI links
+        let mut all_links = Vec::new();
+        for idx in 0..doc.pages().len().min(16) {
+            if let Ok(pg) = doc.pages().get(idx)
+                && let Ok(page_links) = extract_page_links(&pg)
+            {
+                all_links.extend(page_links);
+            }
+        }
+        assert_ne!(all_links, [] as [zunpdf_core::PdfLinkRegion; 0]);
     }
 }

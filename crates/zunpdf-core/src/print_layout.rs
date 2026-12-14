@@ -45,7 +45,13 @@ pub fn parse_page_ranges(
     }
     let trimmed = spec.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
-        return Ok(filter_subset((0..page_count).collect(), subset));
+        let filtered = filter_subset((0..page_count).collect(), subset);
+        if filtered.is_empty() {
+            return Err(ZunError::InvalidArgument(
+                "No pages matched the selected page range and odd/even filter".to_string(),
+            ));
+        }
+        return Ok(filtered);
     }
 
     let mut seen = HashSet::new();
@@ -298,36 +304,42 @@ mod tests {
                 rect: PdfRect::new(40.0, 700.0, 70.0, 712.0),
                 font_size_pt: 12.0,
                 angle_deg: 0.0,
+                char_boxes: Vec::new(),
             },
             TextSpan {
                 text: "Nội dung".to_string(),
                 rect: PdfRect::new(120.0, 700.0, 200.0, 712.0),
                 font_size_pt: 12.0,
                 angle_deg: 0.0,
+                char_boxes: Vec::new(),
             },
             TextSpan {
                 text: "Thành tiền".to_string(),
                 rect: PdfRect::new(340.0, 700.0, 410.0, 712.0),
                 font_size_pt: 12.0,
                 angle_deg: 0.0,
+                char_boxes: Vec::new(),
             },
             TextSpan {
                 text: "1".to_string(),
                 rect: PdfRect::new(40.0, 680.0, 50.0, 692.0),
                 font_size_pt: 12.0,
                 angle_deg: 0.0,
+                char_boxes: Vec::new(),
             },
             TextSpan {
                 text: "Giấy A4 Double A".to_string(),
                 rect: PdfRect::new(120.0, 680.0, 220.0, 692.0),
                 font_size_pt: 12.0,
                 angle_deg: 0.0,
+                char_boxes: Vec::new(),
             },
             TextSpan {
                 text: "1.250.000 đ".to_string(),
                 rect: PdfRect::new(340.0, 680.0, 415.0, 692.0),
                 font_size_pt: 12.0,
                 angle_deg: 0.0,
+                char_boxes: Vec::new(),
             },
         ];
         let tsv = cluster_spans_to_tsv(&spans);

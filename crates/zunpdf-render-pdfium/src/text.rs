@@ -5,21 +5,38 @@ use std::path::Path;
 use image::{ImageFormat, RgbaImage};
 use pdfium_render::prelude::*;
 use zunpdf_core::{
-    PdfRect, PrintPageSubset, RgbaFrame, SearchMatch, TextSpan, ZunError, ZunResult,
+    PdfRect, PrintPageSubset, RgbaFrame, SearchMatch, SearchOptions, TextSpan, ZunError, ZunResult,
     atomic_replace_file, cluster_spans_to_tsv, parse_page_ranges,
 };
 
+use crate::legacy_vn::{
+    LegacyVnEncoding, decode_tcvn3_char, decode_vni_standalone, detect_legacy_vn_font,
+    try_combine_vni_pair, unicode_to_legacy_byte,
+};
 use crate::render::{TempFileGuard, maybe_reencrypt_source, open_document_path, temp_output_path};
 
 type PdfiumRect = pdfium_render::prelude::PdfRect;
 
-fn to_core_rect(r: PdfiumRect) -> PdfRect {
+pub(crate) fn to_core_rect(r: PdfiumRect) -> PdfRect {
     PdfRect::new(
         r.left().value,
         r.bottom().value,
         r.right().value,
         r.top().value,
     )
+}
+
+pub(crate) fn union_rects(rects: &[PdfRect]) -> Option<PdfRect> {
+    let mut iter = rects.iter().copied();
+    let first = iter.next()?;
+    Some(iter.fold(first, |acc, r| {
+        PdfRect::new(
+            acc.left.min(r.left),
+            acc.bottom.min(r.bottom),
+            acc.right.max(r.right),
+            acc.top.max(r.top),
+        )
+    }))
 }
 
 fn rects_overlap_or_center_inside(span: PdfRect, filter: PdfRect) -> bool {
@@ -36,40 +53,65 @@ fn rects_overlap_or_center_inside(span: PdfRect, filter: PdfRect) -> bool {
 
 struct CharRunAcc {
     text: String,
+    char_boxes: Vec<PdfRect>,
     rect: PdfRect,
+    last_char_rect: PdfRect,
     font_size_pt: f32,
     angle_deg: f32,
     last_right: f32,
-    baseline_y: f32,
+    baseline_pos: f32,
+    pending_vni_base: Option<char>,
 }
 
 impl CharRunAcc {
     fn into_span(self, filter_rect: Option<PdfRect>) -> Option<TextSpan> {
-        let trimmed = self.text.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
+        let chars: Vec<char> = self.text.chars().collect();
+        let start = chars.iter().position(|c| !c.is_whitespace())?;
+        let end = chars.iter().rposition(|c| !c.is_whitespace())? + 1;
+        let trimmed_text: String = chars[start..end].iter().collect();
+        let trimmed_boxes = self.char_boxes[start..end].to_vec();
+        let rect = union_rects(&trimmed_boxes).unwrap_or(self.rect);
         if let Some(filter) = filter_rect
-            && !rects_overlap_or_center_inside(self.rect, filter)
+            && !rects_overlap_or_center_inside(rect, filter)
         {
             return None;
         }
         Some(TextSpan {
-            text: trimmed.to_string(),
-            rect: self.rect,
+            text: trimmed_text,
+            rect,
             font_size_pt: self.font_size_pt,
             angle_deg: self.angle_deg,
+            char_boxes: trimmed_boxes,
         })
+    }
+}
+
+fn is_vertical_angle(angle_deg: f32) -> bool {
+    let norm = angle_deg.rem_euclid(180.0);
+    (norm - 90.0).abs() < 25.0
+}
+
+fn char_baseline_pos(ch: &PdfPageTextChar<'_>, ch_rect: PdfRect, angle_deg: f32) -> f32 {
+    let is_vert = is_vertical_angle(angle_deg);
+    if let Ok((ox, oy)) = ch.origin() {
+        return if is_vert { ox.value } else { oy.value };
+    }
+    if is_vert {
+        ch_rect.left
+    } else {
+        ch_rect.bottom
     }
 }
 
 fn should_break_char_run(
     run: &CharRunAcc,
     ch_rect: PdfRect,
+    baseline_pos: f32,
     font_size: f32,
     angle_deg: f32,
 ) -> bool {
-    let angle_diff = (angle_deg - run.angle_deg).abs();
+    let raw_diff = (angle_deg - run.angle_deg).rem_euclid(360.0);
+    let angle_diff = raw_diff.min(360.0 - raw_diff);
     if angle_diff > 6.0 {
         return true;
     }
@@ -78,25 +120,185 @@ fn should_break_char_run(
         return true;
     }
     let tol_y = run.font_size_pt.max(4.0) * 0.45;
-    let is_vert = (angle_deg - 90.0).abs() < 25.0 || (angle_deg + 90.0).abs() < 25.0;
-    if is_vert {
-        return (ch_rect.left - run.rect.left).abs() > tol_y;
-    }
-    if (ch_rect.bottom - run.baseline_y).abs() > tol_y {
+    if (baseline_pos - run.baseline_pos).abs() > tol_y {
         return true;
+    }
+    let gap_limit = run.font_size_pt.max(4.0) * 1.15;
+    if is_vertical_angle(angle_deg) {
+        let gap_y =
+            (ch_rect.bottom - run.last_char_rect.top).max(run.last_char_rect.bottom - ch_rect.top);
+        return gap_y > gap_limit;
     }
     let gap_x = ch_rect.left - run.last_right;
     let backward_jump = ch_rect.right < run.rect.left - font_size * 0.5;
-    backward_jump || gap_x > run.font_size_pt.max(4.0) * 1.15
+    backward_jump || gap_x > gap_limit
 }
 
-fn char_effective_rect(ch: &PdfPageTextChar<'_>) -> Option<PdfRect> {
-    let raw = ch.tight_bounds().or_else(|_| ch.loose_bounds()).ok()?;
-    let r = to_core_rect(raw);
-    if (r.right - r.left).abs() > 0.01 || (r.top - r.bottom).abs() > 0.01 {
-        return Some(r);
+fn is_non_degenerate_rect(r: PdfRect) -> bool {
+    (r.right - r.left).abs() > 0.01 || (r.top - r.bottom).abs() > 0.01
+}
+
+/// Canonical per-character glyph cell: `loose_bounds` unioned vertically with non-degenerate `tight_bounds`.
+pub(crate) fn char_effective_rect(ch: &PdfPageTextChar<'_>) -> Option<PdfRect> {
+    let loose = ch.loose_bounds().ok().map(to_core_rect);
+    let tight = ch.tight_bounds().ok().map(to_core_rect);
+    if let Some(l) = loose
+        && is_non_degenerate_rect(l)
+    {
+        if let Some(t) = tight
+            && (t.top - t.bottom).abs() > 0.01
+        {
+            return Some(PdfRect::new(
+                l.left,
+                l.bottom.min(t.bottom),
+                l.right,
+                l.top.max(t.top),
+            ));
+        }
+        return Some(l);
     }
-    ch.loose_bounds().ok().map(to_core_rect)
+    if let Some(t) = tight
+        && is_non_degenerate_rect(t)
+    {
+        return Some(t);
+    }
+    None
+}
+
+fn is_vni_combinable_base(ch: char) -> bool {
+    matches!(
+        unicode_to_legacy_byte(ch),
+        Some(
+            b'A' | b'a'
+                | b'E'
+                | b'e'
+                | b'I'
+                | b'i'
+                | b'O'
+                | b'o'
+                | 0xD4
+                | 0xF4
+                | b'U'
+                | b'u'
+                | 0xD6
+                | 0xF6
+                | b'Y'
+                | b'y'
+        )
+    )
+}
+
+fn try_merge_vni_in_run(
+    run: &mut CharRunAcc,
+    uc: char,
+    ch_rect: PdfRect,
+    baseline_pos: f32,
+    font_size: f32,
+    angle_deg: f32,
+) -> bool {
+    if should_break_char_run(run, ch_rect, baseline_pos, font_size, angle_deg) {
+        return false;
+    }
+    let Some(base) = run.pending_vni_base.take() else {
+        return false;
+    };
+    let Some(combined) = try_combine_vni_pair(base, uc) else {
+        return false;
+    };
+    run.text.pop();
+    run.text.push(combined);
+    if let Some(last_box) = run.char_boxes.last_mut() {
+        *last_box = PdfRect::new(
+            last_box.left.min(ch_rect.left),
+            last_box.bottom.min(ch_rect.bottom),
+            last_box.right.max(ch_rect.right),
+            last_box.top.max(ch_rect.top),
+        );
+    }
+    run.rect = PdfRect::new(
+        run.rect.left.min(ch_rect.left),
+        run.rect.bottom.min(ch_rect.bottom),
+        run.rect.right.max(ch_rect.right),
+        run.rect.top.max(ch_rect.top),
+    );
+    run.last_char_rect = PdfRect::new(
+        run.last_char_rect.left.min(ch_rect.left),
+        run.last_char_rect.bottom.min(ch_rect.bottom),
+        run.last_char_rect.right.max(ch_rect.right),
+        run.last_char_rect.top.max(ch_rect.top),
+    );
+    run.last_right = run.last_right.max(ch_rect.right);
+    true
+}
+
+fn push_non_ws_char(
+    spans: &mut Vec<TextSpan>,
+    active: &mut Option<CharRunAcc>,
+    ch: &PdfPageTextChar<'_>,
+    uc: char,
+    filter_rect: Option<PdfRect>,
+) {
+    let Some(ch_rect) = char_effective_rect(ch) else {
+        if let Some(run) = active.as_mut() {
+            run.pending_vni_base = None;
+        }
+        return;
+    };
+    let font_size = ch.scaled_font_size().value.max(2.5);
+    let angle_deg = ch.angle_degrees().unwrap_or(0.0);
+    let baseline_pos = char_baseline_pos(ch, ch_rect, angle_deg);
+    let legacy_enc = detect_legacy_vn_font(&ch.font_name());
+
+    if matches!(legacy_enc, Some(LegacyVnEncoding::Vni))
+        && let Some(run) = active.as_mut()
+        && try_merge_vni_in_run(run, uc, ch_rect, baseline_pos, font_size, angle_deg)
+    {
+        return;
+    }
+
+    let decoded = match legacy_enc {
+        Some(LegacyVnEncoding::Tcvn3 { all_caps }) => decode_tcvn3_char(uc, all_caps),
+        Some(LegacyVnEncoding::Vni) => decode_vni_standalone(uc),
+        None => uc,
+    };
+    let next_vni_base = (matches!(legacy_enc, Some(LegacyVnEncoding::Vni))
+        && is_vni_combinable_base(uc))
+    .then_some(uc);
+
+    let break_now = active
+        .as_ref()
+        .is_some_and(|run| should_break_char_run(run, ch_rect, baseline_pos, font_size, angle_deg));
+    if break_now && let Some(done) = active.take().and_then(|r| r.into_span(filter_rect)) {
+        spans.push(done);
+    }
+    match active.as_mut() {
+        Some(run) => {
+            run.rect = PdfRect::new(
+                run.rect.left.min(ch_rect.left),
+                run.rect.bottom.min(ch_rect.bottom),
+                run.rect.right.max(ch_rect.right),
+                run.rect.top.max(ch_rect.top),
+            );
+            run.last_char_rect = ch_rect;
+            run.last_right = ch_rect.right;
+            run.text.push(decoded);
+            run.char_boxes.push(ch_rect);
+            run.pending_vni_base = next_vni_base;
+        }
+        None => {
+            *active = Some(CharRunAcc {
+                text: decoded.to_string(),
+                char_boxes: vec![ch_rect],
+                rect: ch_rect,
+                last_char_rect: ch_rect,
+                font_size_pt: font_size,
+                angle_deg,
+                last_right: ch_rect.right,
+                baseline_pos,
+                pending_vni_base: next_vni_base,
+            });
+        }
+    }
 }
 
 /// Extract positioned text runs directly from character stream without duplicating overlapping spans.
@@ -112,6 +314,9 @@ pub fn extract_page_text_spans(
 
     for ch in text_page.chars().iter() {
         let Some(uc) = ch.unicode_char() else {
+            if let Some(run) = active.as_mut() {
+                run.pending_vni_base = None;
+            }
             continue;
         };
         if uc == '\r' || uc == '\n' {
@@ -121,49 +326,30 @@ pub fn extract_page_text_spans(
             continue;
         }
         if uc.is_control() {
+            if let Some(run) = active.as_mut() {
+                run.pending_vni_base = None;
+            }
             continue;
         }
-        let Some(ch_rect) = char_effective_rect(&ch) else {
-            continue;
-        };
-        let font_size = ch.scaled_font_size().value.max(2.5);
-        let angle_deg = ch.angle_degrees().unwrap_or(0.0);
         if uc.is_whitespace() {
-            if let Some(run) = active.as_mut()
-                && !run.text.ends_with(' ')
-            {
-                run.text.push(' ');
+            if let Some(run) = active.as_mut() {
+                run.pending_vni_base = None;
+                if !run.text.ends_with(' ') {
+                    let ws_rect = char_effective_rect(&ch).unwrap_or_else(|| {
+                        PdfRect::new(
+                            run.last_right,
+                            run.rect.bottom,
+                            run.last_right,
+                            run.rect.top,
+                        )
+                    });
+                    run.text.push(' ');
+                    run.char_boxes.push(ws_rect);
+                }
             }
             continue;
         }
-        let break_now = active
-            .as_ref()
-            .is_some_and(|run| should_break_char_run(run, ch_rect, font_size, angle_deg));
-        if break_now && let Some(done) = active.take().and_then(|r| r.into_span(filter_rect)) {
-            spans.push(done);
-        }
-        match active.as_mut() {
-            Some(run) => {
-                run.rect = PdfRect::new(
-                    run.rect.left.min(ch_rect.left),
-                    run.rect.bottom.min(ch_rect.bottom),
-                    run.rect.right.max(ch_rect.right),
-                    run.rect.top.max(ch_rect.top),
-                );
-                run.last_right = ch_rect.right;
-                run.text.push(uc);
-            }
-            None => {
-                active = Some(CharRunAcc {
-                    text: uc.to_string(),
-                    rect: ch_rect,
-                    font_size_pt: font_size,
-                    angle_deg,
-                    last_right: ch_rect.right,
-                    baseline_y: ch_rect.bottom,
-                });
-            }
-        }
+        push_non_ws_char(&mut spans, &mut active, &ch, uc, filter_rect);
     }
     if let Some(done) = active.take().and_then(|r| r.into_span(filter_rect)) {
         spans.push(done);
@@ -177,24 +363,6 @@ pub fn extract_table_tsv(page: &PdfPage<'_>, rect: Option<PdfRect>) -> ZunResult
     Ok(cluster_spans_to_tsv(&spans))
 }
 
-fn clean_snippet(raw: &str, max_chars: usize) -> String {
-    let collapsed: String = raw
-        .split(['\r', '\n', '\t'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut out = String::new();
-    for (idx, ch) in collapsed.chars().enumerate() {
-        if idx >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    out
-}
-
 /// Search a single page and return matches with snippet and segment rects.
 pub fn search_page_matches(
     page: &PdfPage<'_>,
@@ -203,43 +371,12 @@ pub fn search_page_matches(
     match_case: bool,
     max_matches: usize,
 ) -> ZunResult<Vec<SearchMatch>> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() || max_matches == 0 {
-        return Ok(Vec::new());
-    }
-    let text_page = page
-        .text()
-        .map_err(|err| ZunError::PdfOpen(format!("Text load failure: {err}")))?;
-    let options = PdfSearchOptions::new().match_case(match_case);
-    let search = text_page
-        .search(trimmed, &options)
-        .map_err(|err| ZunError::PdfOpen(format!("Search failure: {err}")))?;
-
-    let mut matches = Vec::new();
-    for hit_segments in search.iter(PdfSearchDirection::SearchForward) {
-        if matches.len() >= max_matches {
-            break;
-        }
-        let mut rects = Vec::new();
-        let mut snippet_parts = Vec::new();
-        for seg in hit_segments.iter() {
-            rects.push(to_core_rect(seg.bounds()));
-            let txt = seg.text();
-            if !txt.trim().is_empty() {
-                snippet_parts.push(txt);
-            }
-        }
-        let snippet_raw = if snippet_parts.is_empty() {
-            trimmed.to_string()
-        } else {
-            snippet_parts.join(" ")
-        };
-        matches.push(SearchMatch {
-            page_index,
-            snippet: clean_snippet(&snippet_raw, 80),
-            rects,
-        });
-    }
+    let options = SearchOptions {
+        match_case,
+        match_diacritics: true,
+        max_matches,
+    };
+    let (matches, _) = crate::search::search_page_unicode(page, page_index, query, &options)?;
     Ok(matches)
 }
 

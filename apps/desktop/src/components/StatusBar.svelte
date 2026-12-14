@@ -2,11 +2,19 @@
   import { ShieldCheck } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
   import { studio } from '../lib/store.svelte';
+  import { computeDocScalePct } from '../lib/viewport_nav';
 
   let pageDraft = $state('1');
+  let pageJumpEl = $state<HTMLInputElement | null>(null);
+
+  const scalePct = $derived(
+    studio.activeDoc
+      ? computeDocScalePct(studio.activeDoc, studio.sideRailOpen, studio.activeLens)
+      : 100,
+  );
 
   $effect(() => {
-    if (studio.activeDoc) {
+    if (studio.activeDoc && (!pageJumpEl || document.activeElement !== pageJumpEl)) {
       pageDraft = String(studio.activeDoc.currentPage + 1);
     }
   });
@@ -47,6 +55,7 @@
       >
         <label class="meta-text" for="status-page-jump">{i18n.msg.pageLabel}</label>
         <input
+          bind:this={pageJumpEl}
           id="status-page-jump"
           type="text"
           inputmode="numeric"
@@ -61,7 +70,7 @@
       </form>
       <span class="dot-sep" aria-hidden="true">·</span>
       <span class="meta-text tabular-nums">
-        {Math.round(studio.activeDoc.zoom * 100)}%
+        {scalePct}%
       </span>
       <span class="dot-sep" aria-hidden="true">·</span>
       <span class="meta-text tabular-nums">
@@ -81,11 +90,15 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 10px;
+    overflow-x: auto;
+    scrollbar-width: none;
     background-color: var(--bg-chrome);
     border-top: 1px solid var(--border);
     font-size: 12px;
     color: var(--ink-muted);
   }
+  .status-bar::-webkit-scrollbar { display: none; }
 
   .status-left,
   .status-right {
@@ -129,7 +142,7 @@
   }
 
   .page-jump-input {
-    width: 42px;
+    width: 52px;
     height: 24px;
     padding: 0 4px;
     border: 1px solid var(--border-control);

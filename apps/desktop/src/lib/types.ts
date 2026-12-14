@@ -1,6 +1,6 @@
 export type ThemeMode = 'light' | 'sepia' | 'dark';
-export type ViewMode = 'fit-width' | 'fit-page' | 'two-page';
-export type OfficeLens = 'read' | 'annotate' | 'organize' | 'sign';
+export type ViewMode = 'fit-width' | 'fit-page' | 'two-page' | 'actual';
+export type OfficeLens = 'read' | 'edit' | 'annotate' | 'organize' | 'sign';
 export type SideRailTab = 'thumbs' | 'toc' | 'search' | 'layers';
 export type PrintScaleMode = 'Actual' | 'FitToPage' | 'ShrinkToA4' | 'PosterA3To2A4';
 export type PrintNUp = 'One' | 'Two' | 'Four';
@@ -69,12 +69,81 @@ export interface TextSpan {
   rect: PdfRect;
   font_size_pt: number;
   angle_deg: number;
+  char_boxes?: PdfRect[];
 }
 
 export interface SearchMatch {
   page_index: number;
   snippet: string;
   rects: PdfRect[];
+}
+
+export interface SearchDocumentResponse {
+  matches: SearchMatch[];
+  truncated: boolean;
+  total_doc_chars: number;
+  unicode_map_error_ratio: number;
+  has_legacy_encoding: boolean;
+}
+
+export interface PdfLinkRegion {
+  rect: PdfRect;
+  dest_page: number | null;
+  uri: string | null;
+}
+
+export type EditBackdropKind = 'VectorDigital' | 'PreOcredScan' | 'RawScan';
+
+export interface EditableTextBlock {
+  block_id: string;
+  page_index: number;
+  rect: PdfRect;
+  max_right_pt: number;
+  max_bottom_pt: number;
+  text: string;
+  font_family: string;
+  font_size_pt: number;
+  line_height_pt: number;
+  is_bold: boolean;
+  is_italic: boolean;
+  is_serif: boolean;
+  is_monospace: boolean;
+  text_color_rgb: [number, number, number];
+  sampled_bg_rgb: [number, number, number];
+  angle_deg: number;
+  backdrop: EditBackdropKind;
+  source_object_indices: number[];
+}
+
+export interface TextEditCommit {
+  page_index: number;
+  orig_rect: PdfRect;
+  max_right_pt: number;
+  max_bottom_pt: number;
+  new_text: string;
+  font_family: string | null;
+  font_size_pt: number;
+  is_bold: boolean;
+  is_italic: boolean;
+  is_serif: boolean;
+  is_monospace: boolean;
+  text_color_rgb: [number, number, number];
+  angle_deg: number;
+  preserve_sampled_ink: boolean;
+  backdrop: EditBackdropKind;
+  source_object_indices: number[];
+}
+
+export interface DocMutationStatus {
+  is_dirty: boolean;
+  can_undo: boolean;
+  can_redo: boolean;
+  page_count: number;
+}
+
+export interface EditMutationPayload {
+  status: DocMutationStatus;
+  metrics: PageMetrics[];
 }
 
 export interface PrinterInfo {
@@ -133,6 +202,17 @@ export interface DocumentTabState {
   versionBump: number;
   password: string | null;
   pendingRedactions: QueuedRedaction[];
+  signaturesCount: number;
+  isDirty: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
+  savedScrollTop: number;
+  savedScrollLeft: number;
+  searchMatchDiacritics: boolean;
+  searchTruncated: boolean;
+  searchTotalDocChars: number;
+  searchUnicodeErrorRatio: number;
+  searchHasLegacyEncoding: boolean;
 }
 
 export interface QueuedRedaction extends RedactionRegion {
@@ -451,4 +531,10 @@ export interface RecoveryDraft {
   tabs: RecoveryTabSnapshot[];
   active_path: string | null;
   theme: string;
+}
+
+export interface UnsavedPromptState {
+  tabId: string;
+  mode: 'close-tab' | 'signed-save';
+  closeWindowAfter?: boolean;
 }

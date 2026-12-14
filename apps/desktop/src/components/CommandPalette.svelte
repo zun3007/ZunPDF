@@ -20,69 +20,20 @@
   let pressedOutside = false;
 
   const actions = $derived.by((): PaletteAction[] => [
-    {
-      id: 'open',
-      label: i18n.msg.openFile,
-      shortcut: 'Ctrl+O',
-      run: () => void studio.openDialogAndFiles(),
-    },
-    {
-      id: 'print',
-      label: i18n.msg.print,
-      shortcut: 'Ctrl+P',
-      requiresDoc: true,
-      run: () => (studio.printDialogOpen = true),
-    },
-    {
-      id: 'rotate',
-      label: i18n.msg.rotateView,
-      shortcut: 'R',
-      requiresDoc: true,
-      run: () => studio.rotateView90(),
-    },
-    {
-      id: 'split',
-      label: i18n.msg.splitView,
-      shortcut: 'Alt+Click',
-      requiresDoc: true,
-      run: () => studio.toggleSplitView(),
-    },
-    {
-      id: 'rail',
-      label: i18n.msg.toggleRail,
-      requiresDoc: true,
-      run: () => (studio.sideRailOpen = !studio.sideRailOpen),
-    },
-    {
-      id: 'compress',
-      label: i18n.msg.toolCompress,
-      requiresDoc: true,
-      run: () => (studio.compressModalOpen = true),
-    },
-    {
-      id: 'redact',
-      label: i18n.msg.redactTitle,
-      requiresDoc: true,
-      run: () => studio.setLens('annotate'),
-    },
-    {
-      id: 'organize',
-      label: i18n.msg.lensOrganize,
-      requiresDoc: true,
-      run: () => studio.setLens('organize'),
-    },
-    {
-      id: 'sign',
-      label: i18n.msg.lensSign,
-      requiresDoc: true,
-      run: () => studio.setLens('sign'),
-    },
-    {
-      id: 'compare',
-      label: i18n.msg.toolCompare,
-      requiresDoc: true,
-      run: () => studio.openCompareWorkspace(),
-    },
+    { id: 'open', label: i18n.msg.openFile, shortcut: 'Ctrl+O', run: () => void studio.openDialogAndFiles() },
+    { id: 'find-text', label: i18n.msg.findTextBtn, shortcut: 'Ctrl+F', requiresDoc: true, run: () => studio.triggerSearchFocus() },
+    { id: 'edit-text', label: i18n.msg.lensEdit, shortcut: 'Ctrl+E', requiresDoc: true, run: () => studio.setLens('edit') },
+    { id: 'save-doc', label: i18n.msg.saveBtn, shortcut: 'Ctrl+S', requiresDoc: true, run: () => void studio.saveActiveDoc() },
+    { id: 'undo', label: i18n.msg.undoBtn, shortcut: 'Ctrl+Z', requiresDoc: true, run: () => void studio.undoActiveDoc() },
+    { id: 'print', label: i18n.msg.print, shortcut: 'Ctrl+P', requiresDoc: true, run: () => (studio.printDialogOpen = true) },
+    { id: 'rotate', label: i18n.msg.rotateView, shortcut: 'R', requiresDoc: true, run: () => studio.rotateView90() },
+    { id: 'split', label: i18n.msg.splitView, shortcut: 'Alt+Click', requiresDoc: true, run: () => studio.toggleSplitView() },
+    { id: 'rail', label: i18n.msg.toggleRail, requiresDoc: true, run: () => (studio.sideRailOpen = !studio.sideRailOpen) },
+    { id: 'compress', label: i18n.msg.toolCompress, requiresDoc: true, run: () => (studio.compressModalOpen = true) },
+    { id: 'redact', label: i18n.msg.redactTitle, requiresDoc: true, run: () => studio.setLens('annotate') },
+    { id: 'organize', label: i18n.msg.lensOrganize, requiresDoc: true, run: () => studio.setLens('organize') },
+    { id: 'sign', label: i18n.msg.lensSign, requiresDoc: true, run: () => studio.setLens('sign') },
+    { id: 'compare', label: i18n.msg.toolCompare, requiresDoc: true, run: () => studio.openCompareWorkspace() },
     {
       id: 'watermark',
       label: i18n.msg.toolWatermark,
@@ -118,12 +69,7 @@
         studio.toolsModalOpen = true;
       },
     },
-    {
-      id: 'ocr-pdf',
-      label: i18n.msg.ocrTitle,
-      requiresDoc: true,
-      run: () => (studio.ocrModalOpen = true),
-    },
+    { id: 'ocr-pdf', label: i18n.msg.ocrTitle, requiresDoc: true, run: () => (studio.ocrModalOpen = true) },
     {
       id: 'export-office',
       label: i18n.msg.toolExportOffice,
@@ -134,35 +80,12 @@
       },
     },
     ...(studio.aiEnabled
-      ? [
-          {
-            id: 'ai-assistant',
-            label: i18n.msg.aiTitle,
-            requiresDoc: true,
-            run: () => studio.toggleAiDrawer(),
-          },
-        ]
+      ? [{ id: 'ai-assistant', label: i18n.msg.aiTitle, requiresDoc: true, run: () => studio.toggleAiDrawer() }]
       : []),
-    {
-      id: 'settings-addons',
-      label: i18n.msg.settingsTitle,
-      run: () => (studio.settingsModalOpen = true),
-    },
-    {
-      id: 'theme-light',
-      label: i18n.msg.themeLight,
-      run: () => studio.setTheme('light'),
-    },
-    {
-      id: 'theme-sepia',
-      label: i18n.msg.themeSepia,
-      run: () => studio.setTheme('sepia'),
-    },
-    {
-      id: 'theme-dark',
-      label: i18n.msg.themeDark,
-      run: () => studio.setTheme('dark'),
-    },
+    { id: 'settings-addons', label: i18n.msg.settingsTitle, run: () => (studio.settingsModalOpen = true) },
+    { id: 'theme-light', label: i18n.msg.themeLight, run: () => studio.setTheme('light') },
+    { id: 'theme-sepia', label: i18n.msg.themeSepia, run: () => studio.setTheme('sepia') },
+    { id: 'theme-dark', label: i18n.msg.themeDark, run: () => studio.setTheme('dark') },
   ]);
 
   const filtered = $derived.by(() => {
@@ -174,9 +97,7 @@
 
   $effect(() => {
     const _len = filtered.length;
-    if (activeIdx >= _len) {
-      activeIdx = Math.max(0, _len - 1);
-    }
+    if (activeIdx >= _len) activeIdx = Math.max(0, _len - 1);
   });
 
   $effect(() => {
@@ -209,6 +130,14 @@
     action.run();
   }
 
+  function runFallbackSearch(): void {
+    const q = query.trim();
+    if (!q || !studio.activeDoc) return;
+    closeModal();
+    studio.triggerSearchFocus();
+    void studio.runSearch(q);
+  }
+
   function isOutside(e: PointerEvent): boolean {
     if (!dialogEl) return false;
     const r = dialogEl.getBoundingClientRect();
@@ -223,9 +152,10 @@
       event.preventDefault();
       activeIdx = Math.max(0, activeIdx - 1);
     } else if (event.key === 'Enter') {
-      if (event.isComposing) return;
+      if (event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
-      execute(filtered[activeIdx]);
+      if (filtered.length > 0) execute(filtered[activeIdx]);
+      else runFallbackSearch();
     }
   }
 </script>
@@ -274,7 +204,17 @@
     class="palette-list"
   >
     {#if filtered.length === 0}
-      <p class="palette-empty">{i18n.msg.paletteEmpty}</p>
+      {#if studio.activeDoc && query.trim()}
+        <button type="button" class="palette-row highlighted fallback-btn" onclick={runFallbackSearch}>
+          <span class="fallback-copy">
+            <Search size={14} />
+            <span>{i18n.msg.paletteSearchFallback.replace('{query}', query.trim())}</span>
+          </span>
+          <kbd class="kbd-chip">Enter</kbd>
+        </button>
+      {:else}
+        <p class="palette-empty">{i18n.msg.paletteEmpty}</p>
+      {/if}
     {:else}
       {#each filtered as action, idx (action.id)}
         <button
@@ -297,99 +237,22 @@
 </dialog>
 
 <style>
-  .palette-dialog {
-    width: min(520px, 92vw);
-    overflow: hidden;
-  }
-
-  .sr-only {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-  }
-
-  .palette-search-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 12px 16px;
-    border-bottom: 1px solid var(--border);
-  }
-
-  .palette-search-row:focus-within {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 2px var(--accent-soft);
-  }
-
-  .palette-input {
-    flex: 1;
-    border: none;
-    outline: none;
-    background: transparent;
-    color: var(--ink);
-    font-size: 13.5px;
-  }
-
+  .palette-dialog { width: min(520px, 92vw); overflow: hidden; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .palette-search-row { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+  .palette-search-row:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .palette-input { flex: 1; border: none; outline: none; background: transparent; color: var(--ink); font-size: 13.5px; }
   .close-btn {
-    width: 28px;
-    height: 28px;
-    border: none;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--ink-muted);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
+    width: 28px; height: 28px; border: none; border-radius: 6px; background: transparent;
+    color: var(--ink-muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
   }
-
-  .palette-list {
-    max-height: 320px;
-    overflow-y: auto;
-    padding: 8px;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-
-  .palette-empty {
-    margin: 0;
-    padding: 14px 12px;
-    text-align: center;
-    font-size: 12.5px;
-    color: var(--ink-muted);
-  }
-
+  .palette-list { max-height: 320px; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+  .palette-empty { margin: 0; padding: 14px 12px; text-align: center; font-size: 12.5px; color: var(--ink-muted); }
   .palette-row {
-    height: 36px;
-    padding: 0 12px;
-    border: none;
-    border-radius: 8px;
-    background: transparent;
-    color: var(--ink);
-    font-size: 13px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    cursor: pointer;
-    text-align: left;
+    height: 36px; padding: 0 12px; border: none; border-radius: 8px; background: transparent; color: var(--ink);
+    font-size: 13px; display: flex; align-items: center; justify-content: space-between; cursor: pointer; text-align: left;
   }
-
-  .palette-row:hover,
-  .palette-row.highlighted {
-    background-color: var(--accent-soft);
-    color: var(--accent);
-    font-weight: 600;
-  }
-
-  .kbd-chip {
-    font-size: 11px;
-    padding: 2px 8px;
-    border-radius: 4px;
-    background-color: var(--bg-desk);
-    border: 1px solid var(--border);
-    color: var(--ink-muted);
-  }
+  .palette-row:hover, .palette-row.highlighted { background-color: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .fallback-copy { display: inline-flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .kbd-chip { font-size: 11px; padding: 2px 8px; border-radius: 4px; background-color: var(--bg-desk); border: 1px solid var(--border); color: var(--ink-muted); }
 </style>

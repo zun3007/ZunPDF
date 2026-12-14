@@ -14,6 +14,7 @@ use zunpdf_core::{
     SearchMatch, TextSpan, TocEntry, ZunError, ZunResult,
 };
 
+use crate::actor_edit::EditTask;
 use crate::actor_ops::OfficeTask;
 use crate::actor_state::ActorState;
 pub use crate::actor_state::{OpenedFullSummary, OpenedSummary};
@@ -164,6 +165,7 @@ pub(crate) enum ActorTask {
         reply: mpsc::SyncSender<TileCacheStats>,
     },
     Office(OfficeTask),
+    Edit(EditTask),
     Shutdown,
 }
 

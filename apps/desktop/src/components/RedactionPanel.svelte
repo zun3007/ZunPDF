@@ -37,7 +37,7 @@
       studio.clearPendingRedactions();
       confirmed = false;
       if (!outPath.startsWith('preview://')) {
-        await studio.reloadTabsForPath(outPath, doc.password);
+        await studio.openOrReloadPath(outPath, doc.password);
       }
       studio.showToast(i18n.msg.redactVerifiedBanner);
     } catch (err) {

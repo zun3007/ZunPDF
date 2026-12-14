@@ -1,6 +1,7 @@
 //! Layer 0 foundational traits, geometry, safety guards, and models for `ZunPDF`.
 
 pub mod coords;
+pub mod edit_models;
 pub mod error;
 pub mod layout;
 pub mod models;
@@ -11,6 +12,10 @@ pub mod print_layout;
 pub mod safety;
 
 pub use coords::{PageRotation, PageTransform, PdfRect, Point2D, PxRect};
+pub use edit_models::{
+    DocMutationStatus, EditBackdropKind, EditableTextBlock, PdfLinkRegion, SearchDocumentResponse,
+    SearchOptions, TextEditCommit,
+};
 pub use error::{ZunError, ZunResult};
 pub use layout::{PrefixSumLayout, SpatialBookmark, compute_union_coverage, detect_strip_slicing};
 pub use models::{
@@ -20,7 +25,7 @@ pub use models::{
 };
 pub use net_fs::{
     atomic_replace_file, is_blocked_ip, next_temp_seq, resolve_verified_socket_addr,
-    resolve_verified_socket_addrs, validate_safe_url_str,
+    resolve_verified_socket_addrs, validate_local_or_unc_file_path, validate_safe_url_str,
 };
 pub use office_models::{
     CompareReport, CompressOptions, CompressPreset, CompressReport, PageDiffSummary,

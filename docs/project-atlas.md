@@ -1,37 +1,39 @@
 # Living Project Atlas & Shared Mental Model — `ZunPDF`
 
 ## 1. Shared Mental Model 4-Chunk Sync (<= 10-Second Read)
-1. **Business Intent:** **Primary Goal:** Deliver verified bounded-horizon increments (Verified scenarios: 0, Open: 2, Spec-to-Code MCI: PASS)
-2. **Causal Data Flow (`UI -> API -> Data`):** fetch_pdfium.py -> fetch_samples.py -> fetch_samples_state | fetch_samples.py -> fetch_pdfium.py -> fetch_pdfium_state
-3. **Untouched Blast-Radius Shield:** 100% untouched sibling modules: .env.example, apps/desktop/src/i18n/index.svelte.ts, apps/desktop/src/lib/canvas_action.ts, apps/desktop/src/lib/ipc.ts, apps/desktop/src/lib/ipc_office.ts, apps/desktop/src/lib/ipc_phase3.ts
-4. **Boundary Risks & 10s Spot-Check:** Orphaned Read entities: 0 (none) | Complexity hotspots (cc>=15): 0 | 10s Spot-Check: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`
+1. **Business Intent:** **Primary Goal:** Deliver verified bounded-horizon increments (Verified scenarios: 0, Open: 2, Spec-to-Code MCI: FAIL (1 MCI))
+2. **Causal Data Flow (`UI -> API -> Data`):** AiAssistantDrawer.svelte -> AiAssistantDrawer.svelte -> AiAssistantDrawer_state | AnnotatePanel.svelte -> AnnotatePanel.svelte -> AnnotatePanel_state | CommandPalette.svelte -> CommandPalette.svelte -> CommandPalette_state
+3. **Untouched Blast-Radius Shield:** 100% untouched sibling modules: .env.example, apps/desktop/src/i18n/index.svelte.ts, apps/desktop/src/lib/a11y.ts, apps/desktop/src/lib/canvas_action.ts, apps/desktop/src/lib/ipc_office.ts, apps/desktop/src/lib/ipc_phase3.ts
+4. **Boundary Risks & 10s Spot-Check:** Orphaned Read entities: 0 (none) | Complexity hotspots (cc>=15): 4 | 10s Spot-Check: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`
 - **Snapshot Delta:** No prior baseline snapshot.
 
 ## 2. Review Spotlight (Top-3 Verification Questions)
-1. **[UNTESTED_HIGH_IMPACT_SYMBOL] `scripts/fetch_samples.py:write_catalog_markdown (L666)`** — What verifies 'write_catalog_markdown' (CC=45, 1 caller(s), risk=90) when given malformed or boundary inputs?
-2. **[UNTESTED_HIGH_IMPACT_SYMBOL] `scripts/fetch_samples.py:profile_pdf_direct (L499)`** — What verifies 'profile_pdf_direct' (CC=15, 2 caller(s), risk=45) when given malformed or boundary inputs?
-3. **[UNTESTED_HIGH_IMPACT_SYMBOL] `scripts/fetch_samples.py:_summarize_pages (L441)`** — What verifies '_summarize_pages' (CC=18, 1 caller(s), risk=36) when given malformed or boundary inputs?
+1. **[UNTESTED_HIGH_IMPACT_SYMBOL] `apps/desktop/src/lib/text_selection.ts:extractSelectedText (L214)`** — What verifies 'extractSelectedText' (CC=19, 2 caller(s), risk=171) when given malformed or boundary inputs?
+2. **[UNTESTED_HIGH_IMPACT_SYMBOL] `apps/desktop/src/lib/text_selection.ts:computeSelectionRects (L261)`** — What verifies 'computeSelectionRects' (CC=15, 1 caller(s), risk=90) when given malformed or boundary inputs?
+3. **[UNTESTED_HIGH_IMPACT_SYMBOL] `apps/desktop/src/lib/text_selection.ts:spanCharBoxes (L38)`** — What verifies 'spanCharBoxes' (CC=10, 2 caller(s), risk=90) when given malformed or boundary inputs?
 
 ## 3. End-to-End Business & User Flows (`User Journey -> UI -> API -> Data`)
 ```mermaid
 flowchart LR
-    U1["UI: fetch_pdfium.py"] --> A1["Engine/API: fetch_samples.py"] --> D1["Data: fetch_samples_state (CLOSED_SSOT)"]
-    U2["UI: fetch_samples.py"] --> A2["Engine/API: fetch_pdfium.py"] --> D2["Data: fetch_pdfium_state (CLOSED_SSOT)"]
+    U1["UI: AiAssistantDrawer.svelte"] --> A1["Engine/API: AiAssistantDrawer.svelte"] --> D1["Data: AiAssistantDrawer_state (CLOSED_SSOT)"]
+    U2["UI: AnnotatePanel.svelte"] --> A2["Engine/API: AnnotatePanel.svelte"] --> D2["Data: AnnotatePanel_state (CLOSED_SSOT)"]
 ```
 
 | Flow ID | UI Surface / Entry | API / Domain Service | Data Entity / Table | Lifecycle Status |
 |---|---|---|---|---|
-| `FLOW-01` | `scripts/fetch_pdfium.py` | `scripts/fetch_samples.py` | `fetch_samples_state` | **CLOSED_SSOT** |
-| `FLOW-02` | `scripts/fetch_samples.py` | `scripts/fetch_pdfium.py` | `fetch_pdfium_state` | **CLOSED_SSOT** |
+| `FLOW-01` | `apps/desktop/src/components/AiAssistantDrawer.svelte` | `apps/desktop/src/components/AiAssistantDrawer.svelte` | `AiAssistantDrawer_state` | **CLOSED_SSOT** |
+| `FLOW-02` | `apps/desktop/src/components/AnnotatePanel.svelte` | `apps/desktop/src/components/AnnotatePanel.svelte` | `AnnotatePanel_state` | **CLOSED_SSOT** |
+| `FLOW-03` | `apps/desktop/src/components/CommandPalette.svelte` | `apps/desktop/src/components/CommandPalette.svelte` | `CommandPalette_state` | **CLOSED_SSOT** |
+| `FLOW-04` | `apps/desktop/src/components/CompressModal.svelte` | `apps/desktop/src/components/CompressModal.svelte` | `CompressModal_state` | **CLOSED_SSOT** |
 
 ## 4. 5-Layer Architecture Delta & Blast-Radius Map
 ```mermaid
 flowchart LR
-    S1["MODIFIED: commands_phase3.rs (Domain Engine)"]
-    S2["MODIFIED: client.rs (Domain Engine)"]
-    S3["MODIFIED: lib.rs (Domain Engine)"]
-    S4["MODIFIED: lib.rs (Domain Engine)"]
-    S5["MODIFIED: net_fs.rs (Domain Engine)"]
+    S1["MODIFIED: Cargo.toml (Foundation)"]
+    S2["MODIFIED: package.json (Foundation)"]
+    S3["MODIFIED: Cargo.toml (Foundation)"]
+    S4["MODIFIED: tauri.conf.json (Foundation)"]
+    S5["MODIFIED: en.json (Foundation)"]
     S1 --> S2
     S2 --> S3
     S3 --> S4
@@ -39,51 +41,51 @@ flowchart LR
     U0["UNTOUCHED: .env.example, index.svelte.ts (100% Intact)"]
 ```
 
-- **[MODIFIED] [apps/desktop/src-tauri/src/commands_phase3.rs](../apps/desktop/src-tauri/src/commands_phase3.rs)** (*Domain Engine*, max CC=0): `validate_ipc_file_path` (L22, CC:0, callers:0), `verify_signatures_cmd` (L46, CC:0, callers:0), `list_signing_certs_cmd` (L52, CC:0, callers:0), `sign_pdf_digital_cmd` (L59, CC:0, callers:0)
-- **[MODIFIED] [crates/zunpdf-ai/src/client.rs](../crates/zunpdf-ai/src/client.rs)** (*Domain Engine*, max CC=0): `default_base_url` (L18, CC:0, callers:0), `map_adapter_kind` (L31, CC:0, callers:0), `list_provider_models` (L45, CC:0, callers:0), `execute_ai_chat` (L120, CC:0, callers:0)
-- **[MODIFIED] [crates/zunpdf-ai/src/lib.rs](../crates/zunpdf-ai/src/lib.rs)** (*Domain Engine*, max CC=0): `list_provider_models_blocking` (L15, CC:0, callers:0), `execute_ai_chat_blocking` (L24, CC:0, callers:0), `masks_vietnamese_cccd_phone_email_mst_stk_and_custom_terms` (L40, CC:0, callers:0), `validates_urls_parses_openapi_spec_and_sse_deltas` (L57, CC:0, callers:0)
-- **[MODIFIED] [crates/zunpdf-ai/src/openapi.rs](../crates/zunpdf-ai/src/openapi.rs)** (*Api Wiring*, max CC=0): `OpenApiEndpointSpec` (L14, CC:0, callers:0), `validate_endpoint_url` (L21, CC:0, callers:0), `build_safe_http_client` (L28, CC:0, callers:0), `parse_openapi_spec` (L51, CC:0, callers:0)
+- **[MODIFIED] [apps/desktop/src/lib/preview_mock.ts](../apps/desktop/src/lib/preview_mock.ts)** (*Surface Ui*, max CC=7): `previewSearch` (L363, CC:7, callers:1), `previewRenderPageBitmap` (L330, CC:6, callers:1), `renderCadCanvas` (L244, CC:5, callers:1), `previewApplyInlineTextEdit` (L478, CC:3, callers:1)
+- **[ADDED] [apps/desktop/src/lib/text_selection.ts](../apps/desktop/src/lib/text_selection.ts)** (*Domain Engine*, max CC=19): `extractSelectedText` (L214, CC:19, callers:2), `computeSelectionRects` (L261, CC:15, callers:1), `findBestSpanIndex` (L76, CC:13, callers:1), `hitTestTextPoint` (L109, CC:11, callers:1)
+- **[MODIFIED] [apps/desktop/src/lib/store.svelte.ts](../apps/desktop/src/lib/store.svelte.ts)** (*Api Wiring*, max CC=91): `StudioStore.readStored` (L86, CC:0, callers:1), `StudioStore.readStored` (L96, CC:0, callers:1), `StudioStore.registerInlineEditFlusher` (L120, CC:0, callers:1), `StudioStore.guardWindowClose` (L138, CC:0, callers:1)
+- **[MODIFIED] [apps/desktop/src/lib/viewport_math.ts](../apps/desktop/src/lib/viewport_math.ts)** (*Surface Ui*, max CC=24): `computePageDisplaySize` (L73, CC:6, callers:2), `nativeRotationDeg` (L10, CC:3, callers:3), `projectPdfRectToNormalized` (L108, CC:3, callers:1), `normalizedBoxToPdfRect` (L132, CC:3, callers:1)
+- **[ADDED] [apps/desktop/src/lib/ipc_edit.ts](../apps/desktop/src/lib/ipc_edit.ts)** (*Domain Engine*, max CC=2): `useTauriDoc` (L28, CC:1, callers:15), `extractPageLinks` (L49, CC:1, callers:1), `detectScannedPages` (L203, CC:2, callers:0), `searchDocumentV2` (L32, CC:1, callers:0)
+- **[MODIFIED] [apps/desktop/src/lib/ipc.ts](../apps/desktop/src/lib/ipc.ts)** (*Domain Engine*, max CC=8): `decodeRgbaIpcPacket` (L52, CC:8, callers:2), `normalizeBinaryBuffer` (L38, CC:3, callers:1), `pickPdfFilesDialog` (L229, CC:3, callers:1), `openDocument` (L83, CC:2, callers:2)
+- **[ADDED] [apps/desktop/src/lib/doc_mutations.ts](../apps/desktop/src/lib/doc_mutations.ts)** (*Domain Engine*, max CC=12): `writeStored` (L26, CC:1, callers:2), `writeStoredJson` (L47, CC:1, callers:2), `basenameFromPath` (L71, CC:1, callers:1), `omitTabRecord` (L160, CC:1, callers:1)
+- **[MODIFIED] [apps/desktop/src/lib/organize_dnd.ts](../apps/desktop/src/lib/organize_dnd.ts)** (*Domain Engine*, max CC=5): `selectCardRange` (L96, CC:0, callers:1), `nextSelectionAfterClick` (L113, CC:5, callers:0), `findCardUidUnderPointer` (L48, CC:4, callers:0), `loadTabOrganizeCards` (L19, CC:2, callers:0)
+- **[ADDED] [apps/desktop/src/lib/viewport_nav.ts](../apps/desktop/src/lib/viewport_nav.ts)** (*Surface Ui*, max CC=11): `handleViewportNavKey` (L177, CC:11, callers:0), `getPageSearchRects` (L219, CC:11, callers:0), `buildViewportLayout` (L58, CC:9, callers:0), `loadPageLinksCached` (L149, CC:6, callers:0)
+- **[MODIFIED] [apps/desktop/src/lib/types.ts](../apps/desktop/src/lib/types.ts)** (*Foundation*, max CC=0): `ThemeMode` (L1, CC:0, callers:0), `ViewMode` (L2, CC:0, callers:0), `OfficeLens` (L3, CC:0, callers:0), `SideRailTab` (L4, CC:0, callers:0)
+- **[ADDED] [apps/desktop/src-tauri/src/commands_edit.rs](../apps/desktop/src-tauri/src/commands_edit.rs)** (*Domain Engine*, max CC=0): `EditMutationPayload` (L28, CC:0, callers:0), `TempFileGuard` (L33, CC:0, callers:0), `Drop` (L34, CC:0, callers:0), `drop` (L35, CC:0, callers:0)
+- **[MODIFIED] [apps/desktop/src-tauri/src/commands_office.rs](../apps/desktop/src-tauri/src/commands_office.rs)** (*Domain Engine*, max CC=0): `compress_document` (L20, CC:0, callers:0), `redact_document` (L36, CC:0, callers:0), `organize_document` (L52, CC:0, callers:0), `images_to_pdf_cmd` (L69, CC:0, callers:0)
+- **[MODIFIED] [apps/desktop/src-tauri/src/commands_phase3.rs](../apps/desktop/src-tauri/src/commands_phase3.rs)** (*Domain Engine*, max CC=0): `validate_ipc_file_path` (L25, CC:0, callers:0), `validate_ipc_image_path` (L29, CC:0, callers:0), `verify_signatures_cmd` (L34, CC:0, callers:0), `list_signing_certs_cmd` (L40, CC:0, callers:0)
+- **[MODIFIED] [apps/desktop/src-tauri/src/lib.rs](../apps/desktop/src-tauri/src/lib.rs)** (*Domain Engine*, max CC=0): `extract_pdf_args` (L19, CC:0, callers:0), `handle_window_event` (L40, CC:0, callers:0), `build_tauri_app` (L53, CC:0, callers:0), `run` (L141, CC:0, callers:0)
+- **[ADDED] [crates/zunpdf-core/src/edit_models.rs](../crates/zunpdf-core/src/edit_models.rs)** (*Foundation*, max CC=0): `SearchOptions` (L10, CC:0, callers:0), `Default` (L16, CC:0, callers:0), `default` (L17, CC:0, callers:0), `SearchDocumentResponse` (L28, CC:0, callers:0)
 - **[MODIFIED] [crates/zunpdf-core/src/lib.rs](../crates/zunpdf-core/src/lib.rs)** (*Domain Engine*, max CC=0): module-level
-- **[MODIFIED] [crates/zunpdf-core/src/net_fs.rs](../crates/zunpdf-core/src/net_fs.rs)** (*Domain Engine*, max CC=0): `is_blocked_ip` (L11, CC:0, callers:0), `is_blocked_ipv4` (L27, CC:0, callers:0), `is_ipv6_ula` (L42, CC:0, callers:0), `is_ipv6_unicast_link_local` (L46, CC:0, callers:0)
-- **[MODIFIED] [crates/zunpdf-ocr/src/addon.rs](../crates/zunpdf-ocr/src/addon.rs)** (*Domain Engine*, max CC=0): `AddonDownloadManifest` (L23, CC:0, callers:0), `AddonRemoteFile` (L28, CC:0, callers:0), `resolve_addons_root` (L36, CC:0, callers:0), `resolve_ort_library_path` (L57, CC:0, callers:0)
-- **[MODIFIED] [crates/zunpdf-ocr/src/lib.rs](../crates/zunpdf-ocr/src/lib.rs)** (*Domain Engine*, max CC=0): `detect_scanned_pages` (L31, CC:0, callers:0), `run_ocr_page` (L52, CC:0, callers:0), `run_ocr_document` (L150, CC:0, callers:0), `scan_heuristic_detects_strip_sliced_cad_and_skips_digital_text` (L209, CC:0, callers:0)
-- **[MODIFIED] [crates/zunpdf-ocr/src/preprocess.rs](../crates/zunpdf-ocr/src/preprocess.rs)** (*Domain Engine*, max CC=0): `TileWindow` (L9, CC:0, callers:0), `page_needs_ocr` (L18, CC:0, callers:0), `projection_variances` (L40, CC:0, callers:0), `slice_variance` (L90, CC:0, callers:0)
-- **[MODIFIED] [crates/zunpdf-ocr/src/runtime.rs](../crates/zunpdf-ocr/src/runtime.rs)** (*Domain Engine*, max CC=0): `ensure_ort_initialized` (L21, CC:0, callers:0), `ctc_greedy_decode` (L45, CC:0, callers:0), `load_ctc_dict` (L85, CC:0, callers:0), `image_to_nchw_tensor` (L93, CC:0, callers:0)
-- **[MODIFIED] [crates/zunpdf-render-pdfium/src/render.rs](../crates/zunpdf-render-pdfium/src/render.rs)** (*Domain Engine*, max CC=0): `PdfRectPdfium` (L12, CC:0, callers:0), `rect_from_pdfium` (L14, CC:0, callers:0), `rotation_from_pdfium` (L23, CC:0, callers:0), `clamp_render_dimensions` (L32, CC:0, callers:0)
-- **[MODIFIED] [crates/zunpdf-sign/src/pkcs11.rs](../crates/zunpdf-sign/src/pkcs11.rs)** (*Domain Engine*, max CC=0): `validate_pkcs11_module_path` (L49, CC:0, callers:0), `trusted_driver_roots` (L86, CC:0, callers:0), `probe_pkcs11_modules` (L115, CC:0, callers:0), `open_pkcs11_ctx` (L153, CC:0, callers:0)
-- **[MODIFIED] [crates/zunpdf-sign/src/pkcs12.rs](../crates/zunpdf-sign/src/pkcs12.rs)** (*Domain Engine*, max CC=0): `AtomicTmp` (L19, CC:0, callers:0), `Drop` (L24, CC:0, callers:0), `drop` (L25, CC:0, callers:0), `write_bytes_atomic` (L32, CC:0, callers:0)
-- **[MODIFIED] [crates/zunpdf-sign/src/windows_cng.rs](../crates/zunpdf-sign/src/windows_cng.rs)** (*Domain Engine*, max CC=0): `CertStoreGuard` (L26, CC:0, callers:0), `Drop` (L28, CC:0, callers:0), `drop` (L29, CC:0, callers:0), `CertCtxHolder` (L37, CC:0, callers:0)
-- **[MODIFIED] [crates/zunpdf-struct/src/export_office.rs](../crates/zunpdf-struct/src/export_office.rs)** (*Domain Engine*, max CC=0): `AtomicTempGuard` (L15, CC:0, callers:0), `Drop` (L20, CC:0, callers:0), `drop` (L21, CC:0, callers:0), `temp_sibling_path` (L28, CC:0, callers:0)
-- **[UNTOUCHED] [apps/desktop/src/lib/store.svelte.ts](../apps/desktop/src/lib/store.svelte.ts)** (*Api Wiring*, max CC=96): `StudioStore.readStored` (L61, CC:0, callers:1), `StudioStore.readStored` (L70, CC:0, callers:1), `StudioStore.addSavedStamp` (L107, CC:0, callers:1), `StudioStore.removeSavedStamp` (L119, CC:0, callers:1)
+- **[MODIFIED] [crates/zunpdf-core/src/models.rs](../crates/zunpdf-core/src/models.rs)** (*Foundation*, max CC=0): `DocumentId` (L10, CC:0, callers:0), `TileKey` (L14, CC:0, callers:0), `RenderPriority` (L27, CC:0, callers:0), `RgbaFrame` (L36, CC:0, callers:0)
+- **[MODIFIED] [crates/zunpdf-core/src/net_fs.rs](../crates/zunpdf-core/src/net_fs.rs)** (*Domain Engine*, max CC=0): `next_temp_seq` (L13, CC:0, callers:0), `is_blocked_ip` (L20, CC:0, callers:0), `is_blocked_ipv4` (L65, CC:0, callers:0), `is_ipv6_ula` (L80, CC:0, callers:0)
+- **[MODIFIED] [crates/zunpdf-core/src/print_layout.rs](../crates/zunpdf-core/src/print_layout.rs)** (*Domain Engine*, max CC=0): `parse_one_based_page` (L8, CC:0, callers:0), `push_unique_index` (L21, CC:0, callers:0), `filter_subset` (L27, CC:0, callers:0), `parse_page_ranges` (L36, CC:0, callers:0)
+- **[MODIFIED] [crates/zunpdf-ocr/src/lib.rs](../crates/zunpdf-ocr/src/lib.rs)** (*Domain Engine*, max CC=0): `detect_scanned_pages_open_doc` (L35, CC:0, callers:0), `detect_scanned_pages` (L53, CC:0, callers:0), `ocr_target_box` (L65, CC:0, callers:0), `effective_ocr_rot` (L71, CC:0, callers:0)
+- **[MODIFIED] [crates/zunpdf-ocr/src/preprocess.rs](../crates/zunpdf-ocr/src/preprocess.rs)** (*Domain Engine*, max CC=0): `TileWindow` (L9, CC:0, callers:0), `page_needs_ocr` (L18, CC:0, callers:0), `projection_variances` (L42, CC:0, callers:0), `slice_variance` (L92, CC:0, callers:0)
+- **[MODIFIED] [crates/zunpdf-ocr/tests/small_text_accuracy.rs](../crates/zunpdf-ocr/tests/small_text_accuracy.rs)** (*Verification*, max CC=0): `det_bgr_channels_unclip_micro_boxes_and_reading_order_work` (L15, CC:0, callers:0), `tr3_embedded_bbox_stays_anchored_on_right_half_of_page` (L75, CC:0, callers:0), `RestoreAddonsEnv` (L124, CC:0, callers:0), `Drop` (L125, CC:0, callers:0)
+- **[MODIFIED] [crates/zunpdf-render-pdfium/src/actor.rs](../crates/zunpdf-render-pdfium/src/actor.rs)** (*Domain Engine*, max CC=0): `PrioritizedJob` (L24, CC:0, callers:0), `PartialEq` (L32, CC:0, callers:0), `eq` (L33, CC:0, callers:0), `Eq` (L38, CC:0, callers:0)
+- **[ADDED] [crates/zunpdf-render-pdfium/src/actor_edit.rs](../crates/zunpdf-render-pdfium/src/actor_edit.rs)** (*Domain Engine*, max CC=0): `Reply` (L23, CC:0, callers:0), `DocBytesPayload` (L24, CC:0, callers:0), `MutationReply` (L25, CC:0, callers:0), `EditTask` (L27, CC:0, callers:0)
+- **[MODIFIED] [crates/zunpdf-render-pdfium/src/actor_state.rs](../crates/zunpdf-render-pdfium/src/actor_state.rs)** (*Domain Engine*, max CC=0): `OpenedSummary` (L28, CC:0, callers:0), `OpenedFullSummary` (L35, CC:0, callers:0), `DocEntry` (L41, CC:0, callers:0), `DocEntry` (L54, CC:0, callers:0)
+- **[ADDED] [crates/zunpdf-render-pdfium/src/edit_engine.rs](../crates/zunpdf-render-pdfium/src/edit_engine.rs)** (*Domain Engine*, max CC=0): `PdfiumColor` (L26, CC:0, callers:0), `TextLineStyle` (L28, CC:0, callers:0), `ScanCtx` (L36, CC:0, callers:0), `find_scan_image` (L47, CC:0, callers:0)
+- **[ADDED] [crates/zunpdf-render-pdfium/src/edit_layout.rs](../crates/zunpdf-render-pdfium/src/edit_layout.rs)** (*Domain Engine*, max CC=0): `ObjTextPiece` (L10, CC:0, callers:0), `rect_along_span` (L25, CC:0, callers:0), `angle_diff_deg` (L41, CC:0, callers:0), `LineCluster` (L46, CC:0, callers:0)
+- **[ADDED] [crates/zunpdf-render-pdfium/src/font_match.rs](../crates/zunpdf-render-pdfium/src/font_match.rs)** (*Domain Engine*, max CC=0): `FontMatchSpec` (L10, CC:0, callers:0), `WinQuad` (L19, CC:0, callers:0), `WinQuad` (L21, CC:0, callers:0), `strip_subset_prefix` (L66, CC:0, callers:0)
+- **[ADDED] [crates/zunpdf-render-pdfium/src/legacy_vn.rs](../crates/zunpdf-render-pdfium/src/legacy_vn.rs)** (*Domain Engine*, max CC=0): `LegacyVnEncoding` (L5, CC:0, callers:0), `strip_subset_prefix` (L12, CC:0, callers:0), `detect_legacy_vn_font` (L23, CC:0, callers:0), `is_legacy_vn_font` (L44, CC:0, callers:0)
+- **[MODIFIED] [crates/zunpdf-render-pdfium/src/lib.rs](../crates/zunpdf-render-pdfium/src/lib.rs)** (*Domain Engine*, max CC=0): `workspace_sample` (L68, CC:0, callers:0), `actor_renders_vietnamese_encrypted_rotated_and_pharmedic_samples` (L82, CC:0, callers:0), `search_table_tsv_split_poster_a3_and_ocg_patch_work_end_to_end` (L140, CC:0, callers:0), `print_modes_booklet_nup_grayscale_shrink_a4_and_subset_work` (L199, CC:0, callers:0)
+- **[ADDED] [crates/zunpdf-render-pdfium/src/scan_inpaint.rs](../crates/zunpdf-render-pdfium/src/scan_inpaint.rs)** (*Domain Engine*, max CC=0): `RasterTextStyle` (L9, CC:0, callers:0), `image_px_to_pdf_point` (L20, CC:0, callers:0), `pdf_rect_to_image_px_box` (L37, CC:0, callers:0), `luma_rgb` (L79, CC:0, callers:0)
+- **[ADDED] [crates/zunpdf-render-pdfium/src/search.rs](../crates/zunpdf-render-pdfium/src/search.rs)** (*Domain Engine*, max CC=0): `SearchPageStats` (L17, CC:0, callers:0), `SearchPageStats` (L23, CC:0, callers:0), `unicode_map_error_ratio` (L26, CC:0, callers:0), `RawIndexedChar` (L36, CC:0, callers:0)
+- **[MODIFIED] [crates/zunpdf-render-pdfium/src/text.rs](../crates/zunpdf-render-pdfium/src/text.rs)** (*Domain Engine*, max CC=0): `PdfiumRect` (L18, CC:0, callers:0), `to_core_rect` (L20, CC:0, callers:0), `union_rects` (L29, CC:0, callers:0), `rects_overlap_or_center_inside` (L42, CC:0, callers:0)
+- **[ADDED] [crates/zunpdf-render-pdfium/tests/v050_edit_qa_regressions.rs](../crates/zunpdf-render-pdfium/tests/v050_edit_qa_regressions.rs)** (*Verification*, max CC=0): `commit_from_block` (L15, CC:0, callers:0), `build_scan_pdf` (L36, CC:0, callers:0), `qa_wave5_rotated_vector_and_rawscan_fallback` (L127, CC:0, callers:0), `qa_wave5_explicit_black_vs_sampled_scan_ink` (L204, CC:0, callers:0)
+- **[ADDED] [crates/zunpdf-render-pdfium/tests/v050_edit_search_selection.rs](../crates/zunpdf-render-pdfium/tests/v050_edit_search_selection.rs)** (*Verification*, max CC=0): `workspace_sample` (L20, CC:0, callers:0), `scratch_proof_path` (L33, CC:0, callers:0), `commit_from_block` (L39, CC:0, callers:0), `build_sample_vector_pdf` (L60, CC:0, callers:0)
 - **[UNTOUCHED] [scripts/fetch_samples.py](../scripts/fetch_samples.py)** (*Domain Engine*, max CC=45): `write_catalog_markdown` (L666, CC:45, callers:1), `profile_pdf_direct` (L499, CC:15, callers:2), `profile_pdf_safe` (L598, CC:10, callers:1), `SampleSpec` (L33, CC:0, callers:2)
-- **[UNTOUCHED] [apps/desktop/src/lib/preview_mock.ts](../apps/desktop/src/lib/preview_mock.ts)** (*Surface Ui*, max CC=7): `previewSearch` (L320, CC:7, callers:1), `previewRenderPageBitmap` (L287, CC:6, callers:1), `renderCadCanvas` (L201, CC:5, callers:1), `previewToggleLayer` (L336, CC:2, callers:1)
-- **[UNTOUCHED] [apps/desktop/src/lib/ipc.ts](../apps/desktop/src/lib/ipc.ts)** (*Domain Engine*, max CC=8): `decodeRgbaIpcPacket` (L32, CC:8, callers:2), `pickPdfFilesDialog` (L174, CC:3, callers:1), `openDocument` (L62, CC:2, callers:2), `closeDocument` (L71, CC:2, callers:2)
 - **[UNTOUCHED] [scripts/fetch_pdfium.py](../scripts/fetch_pdfium.py)** (*Domain Engine*, max CC=8): `fetch_pdfium` (L84, CC:8, callers:1), `_resolve_asset_digest` (L49, CC:8, callers:1), `_detect_platform_slug` (L20, CC:4, callers:1), `_resolve_latest_tag` (L35, CC:2, callers:1)
-- **[UNTOUCHED] [apps/desktop/src/lib/ipc_office.ts](../apps/desktop/src/lib/ipc_office.ts)** (*Domain Engine*, max CC=16): `readFileAsDataUrl` (L329, CC:0, callers:1), `loadHtmlImage` (L338, CC:0, callers:1), `cleanImageWhiteBackgroundDataUrl` (L275, CC:16, callers:0), `renderCompareDiffBitmap` (L236, CC:3, callers:0)
+- **[UNTOUCHED] [apps/desktop/src/lib/a11y.ts](../apps/desktop/src/lib/a11y.ts)** (*Domain Engine*, max CC=19): `handleKeydown` (L54, CC:12, callers:1), `getFocusable` (L15, CC:1, callers:2), `rovingTabs` (L114, CC:19, callers:0), `activate` (L27, CC:7, callers:0)
+- **[UNTOUCHED] [apps/desktop/src/lib/ipc_office.ts](../apps/desktop/src/lib/ipc_office.ts)** (*Domain Engine*, max CC=16): `readFileAsDataUrl` (L338, CC:0, callers:1), `loadHtmlImage` (L347, CC:0, callers:1), `cleanImageWhiteBackgroundDataUrl` (L284, CC:16, callers:0), `pickImageFilesDialog` (L30, CC:3, callers:0)
 - **[UNTOUCHED] [apps/desktop/src/i18n/index.svelte.ts](../apps/desktop/src/i18n/index.svelte.ts)** (*Domain Engine*, max CC=11): `I18nState.setLocale` (L29, CC:0, callers:1), `I18nState.format` (L43, CC:0, callers:1), `I18nState` (L9, CC:11, callers:0), `Locale` (L4, CC:0, callers:0)
-- **[UNTOUCHED] [apps/desktop/src/lib/canvas_action.ts](../apps/desktop/src/lib/canvas_action.ts)** (*Domain Engine*, max CC=11): `paint` (L29, CC:11, callers:0), `sameParams` (L12, CC:5, callers:0), `PageCanvasParams` (L3, CC:0, callers:0), `pageCanvasAction` (L23, CC:0, callers:0)
+- **[UNTOUCHED] [apps/desktop/src/lib/canvas_action.ts](../apps/desktop/src/lib/canvas_action.ts)** (*Domain Engine*, max CC=19): `paint` (L30, CC:19, callers:0), `sameParams` (L13, CC:5, callers:0), `PageCanvasParams` (L4, CC:0, callers:0), `pageCanvasAction` (L24, CC:0, callers:0)
 - **[UNTOUCHED] [apps/desktop/src/lib/ipc_phase3.ts](../apps/desktop/src/lib/ipc_phase3.ts)** (*Domain Engine*, max CC=4): `checkForAppUpdate` (L239, CC:4, callers:0), `signPdfDigital` (L96, CC:3, callers:0), `verifyPdfSignatures` (L48, CC:2, callers:0), `detectScannedPages` (L112, CC:2, callers:0)
 - **[UNTOUCHED] [.env.example](../.env.example)** (*Foundation*, max CC=0): `ENV_CONTRACT` (L1, CC:0, callers:0)
-- **[UNTOUCHED] [apps/desktop/src/lib/types.ts](../apps/desktop/src/lib/types.ts)** (*Foundation*, max CC=0): `ThemeMode` (L1, CC:0, callers:0), `OfficeLens` (L2, CC:0, callers:0), `SideRailTab` (L3, CC:0, callers:0), `PrintScaleMode` (L4, CC:0, callers:0)
 - **[UNTOUCHED] [apps/desktop/src/main.ts](../apps/desktop/src/main.ts)** (*Domain Engine*, max CC=0): module-level
 - **[UNTOUCHED] [apps/desktop/src-tauri/build.rs](../apps/desktop/src-tauri/build.rs)** (*Domain Engine*, max CC=0): `main` (L1, CC:0, callers:0)
-- **[UNTOUCHED] [apps/desktop/src-tauri/src/commands.rs](../apps/desktop/src-tauri/src/commands.rs)** (*Domain Engine*, max CC=0): `OpenDocumentPayload` (L22, CC:0, callers:0), `RecoveryTabSnapshot` (L37, CC:0, callers:0), `RecoveryDraft` (L46, CC:0, callers:0), `lock_err` (L52, CC:0, callers:0)
-- **[UNTOUCHED] [apps/desktop/src-tauri/src/commands_office.rs](../apps/desktop/src-tauri/src/commands_office.rs)** (*Domain Engine*, max CC=0): `compress_document` (L19, CC:0, callers:0), `redact_document` (L38, CC:0, callers:0), `organize_document` (L57, CC:0, callers:0), `images_to_pdf_cmd` (L71, CC:0, callers:0)
-- **[UNTOUCHED] [apps/desktop/src-tauri/src/lib.rs](../apps/desktop/src-tauri/src/lib.rs)** (*Domain Engine*, max CC=0): `extract_pdf_args` (L17, CC:0, callers:0), `run` (L39, CC:0, callers:0), `extract_pdf_args_filters_flags_and_missing_files` (L151, CC:0, callers:0), `recovery_draft_round_trips_json` (L173, CC:0, callers:0)
-- **[UNTOUCHED] [apps/desktop/src-tauri/src/main.rs](../apps/desktop/src-tauri/src/main.rs)** (*Domain Engine*, max CC=0): `main` (L3, CC:0, callers:0)
-- **[UNTOUCHED] [apps/desktop/src-tauri/src/state.rs](../apps/desktop/src-tauri/src/state.rs)** (*Domain Engine*, max CC=0): `OpenDocMeta` (L11, CC:0, callers:0), `AppState` (L18, CC:0, callers:0), `AppState` (L26, CC:0, callers:0), `new` (L27, CC:0, callers:0)
-- **[UNTOUCHED] [apps/desktop/src-tauri/src/tray.rs](../apps/desktop/src-tauri/src/tray.rs)** (*Domain Engine*, max CC=0): `show_and_focus_main` (L12, CC:0, callers:0), `setup_tray` (L20, CC:0, callers:0)
-- **[UNTOUCHED] [apps/desktop/svelte.config.js](../apps/desktop/svelte.config.js)** (*Foundation*, max CC=0): module-level
-- **[UNTOUCHED] [apps/desktop/vite.config.ts](../apps/desktop/vite.config.ts)** (*Foundation*, max CC=0): module-level
-- **[UNTOUCHED] [crates/zunpdf-ai/src/pii.rs](../crates/zunpdf-ai/src/pii.rs)** (*Domain Engine*, max CC=0): `ReplacementRule` (L8, CC:0, callers:0), `is_ascii_boundary` (L13, CC:0, callers:0), `find_email_spans` (L17, CC:0, callers:0), `find_vn_phone_spans` (L50, CC:0, callers:0)
-- **[UNTOUCHED] [crates/zunpdf-cli/src/commands.rs](../crates/zunpdf-cli/src/commands.rs)** (*Domain Engine*, max CC=0): `InfoReport` (L15, CC:0, callers:0), `spawn_actor` (L30, CC:0, callers:0), `print_json` (L34, CC:0, callers:0), `BenchOut` (L42, CC:0, callers:0)
-- **[UNTOUCHED] [crates/zunpdf-cli/src/commands_office.rs](../crates/zunpdf-cli/src/commands_office.rs)** (*Domain Engine*, max CC=0): `spawn_actor` (L14, CC:0, callers:0), `print_json` (L18, CC:0, callers:0), `run_compress` (L26, CC:0, callers:0), `parse_redact_rect_spec` (L56, CC:0, callers:0)
-- **[UNTOUCHED] [crates/zunpdf-cli/src/commands_phase3.rs](../crates/zunpdf-cli/src/commands_phase3.rs)** (*Domain Engine*, max CC=0): `spawn_actor` (L16, CC:0, callers:0), `print_json` (L20, CC:0, callers:0), `run_verify_sig` (L28, CC:0, callers:0), `run_sign` (L55, CC:0, callers:0)
-- **[UNTOUCHED] [crates/zunpdf-cli/src/main.rs](../crates/zunpdf-cli/src/main.rs)** (*Domain Engine*, max CC=0): `Cli` (L23, CC:0, callers:0), `ScaleArg` (L29, CC:0, callers:0), `From` (L36, CC:0, callers:0), `from` (L37, CC:0, callers:0)
-- **[UNTOUCHED] [crates/zunpdf-core/src/coords.rs](../crates/zunpdf-core/src/coords.rs)** (*Domain Engine*, max CC=0): `PdfRect` (L7, CC:0, callers:0), `PdfRect` (L14, CC:0, callers:0), `new` (L17, CC:0, callers:0), `width` (L28, CC:0, callers:0)
-- **[UNTOUCHED] [crates/zunpdf-core/src/error.rs](../crates/zunpdf-core/src/error.rs)** (*Domain Engine*, max CC=0): `ZunError` (L7, CC:0, callers:0), `ZunResult` (L46, CC:0, callers:0)
-- **[UNTOUCHED] [crates/zunpdf-core/src/layout.rs](../crates/zunpdf-core/src/layout.rs)** (*Domain Engine*, max CC=0): `PrefixSumLayout` (L9, CC:0, callers:0), `PrefixSumLayout` (L14, CC:0, callers:0), `new` (L17, CC:0, callers:0), `total_height` (L36, CC:0, callers:0)
-- **[UNTOUCHED] [crates/zunpdf-core/src/models.rs](../crates/zunpdf-core/src/models.rs)** (*Foundation*, max CC=0): `DocumentId` (L10, CC:0, callers:0), `TileKey` (L14, CC:0, callers:0), `RenderPriority` (L27, CC:0, callers:0), `RgbaFrame` (L35, CC:0, callers:0)
 
 ## 5. Decision Ledger & Falsified Dead-End Hypotheses
 ### Architectural Decisions
@@ -100,5 +102,5 @@ flowchart LR
 - **Atomic File Writes & SSIM Guardrail (`Phase 2`):** Office mutators serialize via sibling `.<name>.<pid>.<nanos>.zunpdf.tmp` guarded by RAII `TempFileGuard`, drop open `PdfDocument` handles before `rename` (preventing Windows sharing violations when `input == output`), and enforce worst-patch windowed SSIM (`180 DPI` ref, `64 MB` tile cap) before committing compressed outputs.
 
 ### Falsified Dead-Ends (Do Not Repeat)
-- Never use `max_img_coverage` alone for scan detection — strip-sliced PDF24 CAD exports (`PHARMEDIC-261205.pdf`) yield `3.79%` per strip vs `96.39%` 2D union (`union_img_coverage`).
-- Never use `createImageBitmap(new Blob([rawRgba]))` for IPC frames — send 12-byte `(w, h, stride)` header + `FPDF_REVERSE_BYTE_ORDER` RGBA into `ImageData` / WebGL2 `texImage2D`.
+- Never use `addons-v1/dict_vi.txt` (`latin_PP-OCRv5`, 836 lines) for Vietnamese: 100% lacks `U+1E00..U+1EFF` extended vowels and lacks `' '` token at class `837`.
+- Never treat `asternet.onnx` output as `[0,1]` probs or `[B, T, C]`: it outputs `log_probs` shaped `[T, B, 227]` (`<= 0`, convert via `.exp()`) and requires `rgb_minus1_1` (`[-1, 1]`).

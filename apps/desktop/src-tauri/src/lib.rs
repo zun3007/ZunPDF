@@ -1,6 +1,7 @@
 //! Tauri v2 application runtime: Single-Instance, System Tray standby, and PDF IPC.
 
 mod commands;
+mod commands_edit;
 mod commands_office;
 mod commands_phase3;
 mod state;
@@ -49,15 +50,8 @@ fn handle_window_event(window: &tauri::Window, event: &WindowEvent) {
     }
 }
 
-/// Boot the Tauri desktop shell with single-instance file routing and tray standby.
-pub fn run() {
-    let initial_files = extract_pdf_args(std::env::args());
-    let app_state = AppState::new(initial_files).unwrap_or_else(|err| {
-        eprintln!("Failed to initialize ZunPDF runtime: {err}");
-        std::process::exit(1);
-    });
-
-    let app = tauri::Builder::default()
+fn build_tauri_app(app_state: AppState) -> tauri::Result<tauri::App> {
+    tauri::Builder::default()
         // MUST be registered FIRST so Explorer double-clicks route cleanly into the running tab bar.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             show_and_focus_main(app);
@@ -116,6 +110,21 @@ pub fn run() {
             commands_phase3::ai_preview_pii_cmd,
             commands_phase3::ai_list_models_cmd,
             commands_phase3::ai_run_chat_cmd,
+            commands_edit::search_document_v2,
+            commands_edit::extract_page_links_cmd,
+            commands_edit::inspect_editable_blocks_cmd,
+            commands_edit::ocr_page_editable_blocks_cmd,
+            commands_edit::apply_inline_text_edit_cmd,
+            commands_edit::stage_annotations_cmd,
+            commands_edit::stage_stamp_bytes_cmd,
+            commands_edit::stage_form_fields_cmd,
+            commands_edit::stage_organize_cmd,
+            commands_edit::list_doc_form_fields_cmd,
+            commands_edit::undo_document_cmd,
+            commands_edit::redo_document_cmd,
+            commands_edit::export_staged_organize_cmd,
+            commands_edit::export_staged_forms_cmd,
+            commands_edit::save_document_cmd,
         ])
         .setup(|app| {
             std::thread::spawn(|| {
@@ -125,9 +134,18 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(handle_window_event)
-        .build(tauri::generate_context!());
+        .build(tauri::generate_context!())
+}
 
-    match app {
+/// Boot the Tauri desktop shell with single-instance file routing and tray standby.
+pub fn run() {
+    let initial_files = extract_pdf_args(std::env::args());
+    let app_state = AppState::new(initial_files).unwrap_or_else(|err| {
+        eprintln!("Failed to initialize ZunPDF runtime: {err}");
+        std::process::exit(1);
+    });
+
+    match build_tauri_app(app_state) {
         Ok(built) => {
             built.run(|app_handle, event| {
                 if let RunEvent::ExitRequested { api, code, .. } = event {
@@ -197,5 +215,130 @@ mod tests {
         assert_eq!(decoded.tabs.len(), 1);
         assert_eq!(decoded.tabs[0].page_index, 2);
         assert_eq!(decoded.tabs[0].rotation, 90);
+    }
+
+    #[test]
+    fn wave3_stage_undo_redo_and_save_roundtrip_on_app_state() {
+        let dir = std::env::temp_dir();
+        let seq = zunpdf_core::next_temp_seq();
+        let src_pdf = dir.join(format!("zunpdf_w3_src_{seq}.pdf"));
+        let out_pdf = dir.join(format!("zunpdf_w3_out_{seq}.pdf"));
+        let pdf_bytes = zunpdf_struct::build_raster_pdf(&[zunpdf_struct::RasterPagePayload {
+            width_pt: 400.0,
+            height_pt: 300.0,
+            image: zunpdf_struct::EncodedPageImage::Jpeg {
+                width: 4,
+                height: 4,
+                jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            },
+        }])
+        .expect("build raster pdf");
+        std::fs::write(&src_pdf, &pdf_bytes).expect("write src");
+
+        let state = AppState::new(vec![]).expect("spawn app state");
+        let opened = state
+            .actor
+            .open_path(src_pdf.clone(), None)
+            .expect("open src");
+        state.docs.lock().expect("lock docs").insert(
+            opened.doc_id,
+            crate::state::OpenDocMeta {
+                path: src_pdf.clone(),
+                password: None,
+                ocg_overrides: std::collections::HashMap::new(),
+                layers: Vec::new(),
+                ocg_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+                ocg_seq: 0,
+            },
+        );
+
+        let staged = commands_edit::stage_op(&state, opened.doc_id.0, "test_annot", |a, i, o| {
+            a.apply_annotations(
+                i,
+                None,
+                vec![zunpdf_core::AnnotationSpec {
+                    page_index: 0,
+                    kind: zunpdf_core::AnnotationKind::Highlight,
+                    rect: [20.0, 20.0, 120.0, 40.0],
+                    color_rgb: [255, 235, 59],
+                    opacity: 0.5,
+                    contents: "Wave3".to_string(),
+                    author: "QA".to_string(),
+                }],
+                o,
+            )
+        })
+        .expect("stage annot");
+        assert!(staged.status.is_dirty);
+        assert!(staged.status.can_undo);
+        assert!(!staged.status.can_redo);
+
+        let undone = state.actor.undo_document(opened.doc_id).expect("undo");
+        assert!(!undone.0.is_dirty);
+        assert!(undone.0.can_redo);
+
+        let redone = state.actor.redo_document(opened.doc_id).expect("redo");
+        assert!(redone.0.is_dirty);
+        assert!(redone.0.can_undo);
+
+        let saved = commands_edit::save_document_inner(
+            &state,
+            opened.doc_id.0,
+            Some(out_pdf.to_string_lossy().into_owned()),
+        )
+        .expect("save_as");
+        assert!(!saved.is_dirty);
+        assert!(out_pdf.is_file());
+        let saved_meta_path = state
+            .docs
+            .lock()
+            .expect("lock docs")
+            .get(&opened.doc_id)
+            .map(|m| m.path.clone());
+        assert_eq!(saved_meta_path, Some(out_pdf.clone()));
+
+        let _ = state.actor.close_doc(opened.doc_id);
+        let _ = std::fs::remove_file(&src_pdf);
+        let _ = std::fs::remove_file(&out_pdf);
+    }
+
+    #[test]
+    fn wave3_rotated_ocr_font_size_and_validation_guards_hold() {
+        let box_pt = zunpdf_core::PdfRect::new(0.0, 0.0, 595.0, 842.0);
+        let tx90 = zunpdf_core::PageTransform::new(
+            box_pt,
+            box_pt,
+            zunpdf_core::PageRotation::Deg90,
+            1.0,
+            72.0,
+        );
+        let rgba = image::RgbaImage::new(8, 8);
+        let blk = commands_edit::ocr_block_to_editable(
+            0,
+            0,
+            zunpdf_core::OcrTextBlock {
+                text: "Xoay 90".to_string(),
+                bbox_pt: [100.0, 100.0, 114.0, 320.0],
+                confidence: 0.95,
+            },
+            &rgba,
+            tx90,
+            box_pt,
+        );
+        assert!(
+            blk.font_size_pt < 20.0,
+            "Deg90 font_size_pt should derive from rect.width() (~10.9pt), got {}",
+            blk.font_size_pt
+        );
+
+        assert!(commands_edit::validate_stamp_rect([f32::NAN, 0.0, 10.0, 10.0]).is_err());
+        assert!(
+            commands_edit::validate_organize_ops(vec![zunpdf_core::PageOpSpec {
+                source_path: Some(r"\\.\PhysicalDrive0\bad.pdf".to_string()),
+                source_page_index: 0,
+                rotate_delta: 0,
+            }])
+            .is_err()
+        );
     }
 }

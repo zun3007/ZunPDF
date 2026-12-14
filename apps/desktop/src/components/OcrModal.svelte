@@ -13,7 +13,7 @@
   let deskew = $state(true);
   let running = $state(false);
   let installingPack = $state(false);
-  let ocrPackReady = $state(true);
+  let ocrPackReady = $state(false);
   let errorMsg = $state<string | null>(null);
   let report = $state<OcrDocumentReport | null>(null);
 
@@ -33,7 +33,7 @@
           ocrPackReady = Boolean(pack?.installed);
         })
         .catch(() => {
-          ocrPackReady = true;
+          ocrPackReady = false;
         });
     } else if (!studio.ocrModalOpen && dialogEl.open) {
       dialogEl.close();

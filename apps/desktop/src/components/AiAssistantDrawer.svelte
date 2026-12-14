@@ -61,18 +61,20 @@
 
   async function extractCurrentDocContext(): Promise<{ text: string; notice: string }> {
     if (!doc) return { text: '', notice: '' };
-    const maxPages = Math.min(doc.pageCount, 8);
+    const windowSize = Math.min(doc.pageCount, 8);
+    const startPage = Math.max(0, Math.min(doc.pageCount - windowSize, doc.currentPage - Math.floor(windowSize / 2)));
+    const endPage = Math.min(doc.pageCount, startPage + windowSize);
     const chunks: string[] = [];
     let pagesIncluded = 0;
     let totalLen = 0;
-    for (let p = 0; p < maxPages; p += 1) {
+    for (let p = startPage; p < endPage; p += 1) {
       const spans = await extractTextSpans(doc.docId, p);
       if (spans.length > 0) {
         const txt = spans.map((s) => s.text).join(' ');
         chunks.push(txt);
         totalLen += txt.length;
       }
-      pagesIncluded = p + 1;
+      pagesIncluded += 1;
       if (totalLen >= 12000) break;
     }
     const raw = chunks.join('\n\n');

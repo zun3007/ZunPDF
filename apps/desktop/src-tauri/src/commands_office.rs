@@ -58,9 +58,10 @@ pub fn organize_document(
 ) -> Result<u32, String> {
     let in_pb = validate_ipc_file_path(&input, &["pdf"])?;
     let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
+    let valid_ops = crate::commands_edit::validate_organize_ops(ops)?;
     state
         .actor
-        .organize_file(in_pb, password, ops, out_pb)
+        .organize_file(in_pb, password, valid_ops, out_pb)
         .map_err(|e| e.to_string())
 }
 
@@ -220,6 +221,7 @@ pub fn fill_form_fields_cmd(
 
 #[tauri::command(async)]
 pub fn protect_document(
+    state: State<'_, AppState>,
     input: String,
     existing_password: Option<String>,
     options: ProtectOptions,
@@ -227,14 +229,21 @@ pub fn protect_document(
 ) -> Result<(), String> {
     let in_pb = validate_ipc_file_path(&input, &["pdf"])?;
     let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
+    let _ = state.actor.release_path_handles(out_pb.clone());
     encrypt_pdf_aes256(&in_pb, existing_password.as_deref(), &options, &out_pb)
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
-pub fn unlock_document(input: String, password: String, output: String) -> Result<(), String> {
+pub fn unlock_document(
+    state: State<'_, AppState>,
+    input: String,
+    password: String,
+    output: String,
+) -> Result<(), String> {
     let in_pb = validate_ipc_file_path(&input, &["pdf"])?;
     let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
+    let _ = state.actor.release_path_handles(out_pb.clone());
     decrypt_pdf_file(&in_pb, &password, &out_pb).map_err(|e| e.to_string())
 }
 

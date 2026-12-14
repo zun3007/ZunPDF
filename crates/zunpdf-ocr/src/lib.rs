@@ -31,6 +31,24 @@ pub use runtime::{
     image_to_det_nchw_tensor_array, infer_tile_onnx, prepare_rec_chunks, stitch_ocr_chunks,
 };
 
+/// Detect which 0-based pages inside an already-opened PDF require OCR (`scan` or `garbled CMap`).
+pub fn detect_scanned_pages_open_doc(
+    actor: &PdfiumActor,
+    doc_id: zunpdf_core::DocumentId,
+) -> ZunResult<Vec<u32>> {
+    let all_metrics = actor.all_page_metrics(doc_id)?;
+    let mut needing = Vec::new();
+    for meta in &all_metrics {
+        let text = actor
+            .extract_text(doc_id, meta.page_index)
+            .unwrap_or_default();
+        if page_needs_ocr(meta, &text) {
+            needing.push(meta.page_index);
+        }
+    }
+    Ok(needing)
+}
+
 /// Detect which 0-based pages inside a PDF require OCR (`scan` or `garbled CMap`).
 pub fn detect_scanned_pages(
     actor: &PdfiumActor,
@@ -39,18 +57,9 @@ pub fn detect_scanned_pages(
 ) -> ZunResult<Vec<u32>> {
     let opened = actor.open_path(input_path.to_path_buf(), password.map(str::to_string))?;
     let doc_id = opened.doc_id;
-    let mut needing = Vec::new();
-    for page_idx in 0..opened.page_count {
-        let Ok(meta) = actor.page_metrics(doc_id, page_idx) else {
-            continue;
-        };
-        let text = actor.extract_text(doc_id, page_idx).unwrap_or_default();
-        if page_needs_ocr(&meta, &text) {
-            needing.push(page_idx);
-        }
-    }
+    let result = detect_scanned_pages_open_doc(actor, doc_id);
     let _ = actor.close_doc(doc_id);
-    Ok(needing)
+    result
 }
 
 fn ocr_target_box(meta: &PageMetrics) -> PdfRect {
@@ -165,30 +174,40 @@ pub fn run_ocr_document(
     let opened = actor.open_path(input_path.to_path_buf(), password.map(str::to_string))?;
     let doc_id = opened.doc_id;
     let total_pages = opened.page_count;
-    let selected = parse_page_ranges(&options.page_ranges, total_pages, PrintPageSubset::All)?;
 
-    let mut page_reports = Vec::with_capacity(selected.len());
-    let mut blocks_by_page: HashMap<u32, Vec<OcrTextBlock>> = HashMap::new();
-    let mut ocr_session: Option<OcrRuntimeSession> = None;
-    let mut pages_tiled = 0_usize;
-    let mut total_blocks = 0_usize;
-    let mut total_chars = 0_usize;
+    let run_res = (|| -> ZunResult<_> {
+        let selected = parse_page_ranges(&options.page_ranges, total_pages, PrintPageSubset::All)?;
+        let mut page_reports = Vec::with_capacity(selected.len());
+        let mut blocks_by_page: HashMap<u32, Vec<OcrTextBlock>> = HashMap::new();
+        let mut ocr_session: Option<OcrRuntimeSession> = None;
+        let mut pages_tiled = 0_usize;
+        let mut total_blocks = 0_usize;
+        let mut total_chars = 0_usize;
 
-    for page_idx in &selected {
-        if let Some((report, merged, was_tiled)) =
-            run_ocr_page(actor, doc_id, *page_idx, options, &mut ocr_session)?
-        {
-            if was_tiled {
-                pages_tiled += 1;
+        for page_idx in &selected {
+            if let Some((report, merged, was_tiled)) =
+                run_ocr_page(actor, doc_id, *page_idx, options, &mut ocr_session)?
+            {
+                if was_tiled {
+                    pages_tiled += 1;
+                }
+                total_blocks += merged.len();
+                total_chars += merged.iter().map(|b| b.text.chars().count()).sum::<usize>();
+                blocks_by_page.insert(*page_idx, merged);
+                page_reports.push(report);
             }
-            total_blocks += merged.len();
-            total_chars += merged.iter().map(|b| b.text.chars().count()).sum::<usize>();
-            blocks_by_page.insert(*page_idx, merged);
-            page_reports.push(report);
         }
-    }
+        Ok((
+            page_reports,
+            blocks_by_page,
+            pages_tiled,
+            total_blocks,
+            total_chars,
+        ))
+    })();
 
     let _ = actor.close_doc(doc_id);
+    let (page_reports, blocks_by_page, pages_tiled, total_blocks, total_chars) = run_res?;
     let _embedded = embed_invisible_text_layer(input_path, password, &blocks_by_page, out_path)?;
 
     Ok(OcrDocumentReport {
@@ -232,6 +251,20 @@ mod tests {
             &digital_metrics,
             "Hợp đồng kinh tế số 2026/HĐKT giữa Công ty A và B"
         ));
+
+        let partial_scan_metrics = PageMetrics {
+            union_img_coverage: 0.25,
+            is_strip_sliced: false,
+            ..cad_metrics
+        };
+        assert!(page_needs_ocr(&partial_scan_metrics, "   "));
+
+        let small_logo_metrics = PageMetrics {
+            union_img_coverage: 0.15,
+            is_strip_sliced: false,
+            ..cad_metrics
+        };
+        assert!(!page_needs_ocr(&small_logo_metrics, ""));
     }
 
     #[test]
@@ -338,6 +371,12 @@ mod tests {
         assert_eq!(embedded, 1);
 
         let actor = PdfiumActor::spawn(SafetyPolicy::default(), None).expect("spawn actor");
+        let scan_open = actor.open_path(src.clone(), None).expect("open scan src");
+        let scanned_pages =
+            detect_scanned_pages_open_doc(&actor, scan_open.doc_id).expect("probe open scan doc");
+        assert_eq!(scanned_pages, vec![0]);
+        let _ = actor.close_doc(scan_open.doc_id);
+
         let opened = actor.open_path(out.clone(), None).expect("open tr3");
         let text = actor.extract_text(opened.doc_id, 0).expect("extract tr3");
         assert!(text.contains("Cộng hòa"), "missing Tr3 Vietnamese: {text}");

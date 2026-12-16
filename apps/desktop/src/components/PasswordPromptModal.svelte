@@ -90,6 +90,7 @@
           bind:this={pwInputEl}
           type="password"
           bind:value={pw}
+          disabled={busy}
           placeholder={i18n.msg.passwordDialogPlaceholder}
           autocomplete="current-password"
         />
@@ -124,5 +125,5 @@
   .btn-outline, .btn-primary { height: 32px; padding: 0 14px; border-radius: 8px; font-size: 12.5px; font-weight: 600; cursor: pointer; }
   .btn-outline { border: 1px solid var(--border-control); background: transparent; color: var(--ink); }
   .btn-primary { border: none; background: var(--accent); color: var(--accent-ink); }
-  .close-btn:disabled, .btn-outline:disabled, .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+  .pw-field input:disabled, .close-btn:disabled, .btn-outline:disabled, .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
 </style>

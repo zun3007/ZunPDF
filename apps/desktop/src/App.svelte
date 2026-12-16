@@ -42,6 +42,7 @@
       !studio.compressModalOpen &&
       !studio.toolsModalOpen &&
       !studio.ocrModalOpen &&
+      !studio.mergeModalOpen &&
       !studio.settingsModalOpen &&
       !studio.passwordPrompt &&
       !studio.compareModeOpen &&

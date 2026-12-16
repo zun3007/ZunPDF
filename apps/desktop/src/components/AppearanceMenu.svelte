@@ -34,11 +34,17 @@
       queueMicrotask(() => triggerEl?.focus({ preventScroll: true }));
     }
   }
+  function handleWrapFocusOut(event: FocusEvent): void {
+    if (!open || !wrapEl) return;
+    if (event.relatedTarget instanceof Node && !wrapEl.contains(event.relatedTarget)) {
+      open = false;
+    }
+  }
 </script>
 
 <svelte:window onpointerdown={handleWindowPointerDown} onkeydown={handleWindowKeydown} />
 
-<div class="popover-wrap" bind:this={wrapEl}>
+<div class="popover-wrap" bind:this={wrapEl} onfocusout={handleWrapFocusOut}>
   <button
     bind:this={triggerEl}
     type="button"
@@ -47,7 +53,7 @@
     onclick={() => (open = !open)}
     title={activeThemeLabel}
     aria-label={activeThemeLabel}
-    aria-haspopup="menu"
+    aria-haspopup="dialog"
     aria-expanded={open}
   >
     {#if studio.theme === 'dark'}
@@ -60,7 +66,7 @@
   </button>
 
   {#if open}
-    <div class="appearance-menu">
+    <div class="appearance-menu" role="dialog" aria-label={activeThemeLabel}>
       <div class="menu-group-label">{i18n.msg.themeLight} / {i18n.msg.themeDark}</div>
       <button
         type="button"

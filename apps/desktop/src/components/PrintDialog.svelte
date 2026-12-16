@@ -108,11 +108,14 @@
     return Math.max(1, Math.ceil((effectivePages * multiplier) / perSheet));
   });
 
-  function close(): void {
-    if (submitting) return;
+  function forceClose(): void {
     errorMsg = null;
     studio.printDialogOpen = false;
     if (dialogEl) dialogEl.returnValue = '';
+  }
+
+  function close(): void {
+    if (!submitting) forceClose();
   }
 
   function isOutside(e: PointerEvent): boolean {
@@ -142,7 +145,7 @@
       };
       const sheets = await printDocument(doc.docId, options);
       studio.showToast(`${i18n.msg.print}: ${sheets}`);
-      close();
+      forceClose();
     } catch (err) {
       errorMsg = String(err);
     } finally {
@@ -331,5 +334,5 @@
   .btn-accent, .btn-outline { height: 32px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
   .btn-accent { border: none; background-color: var(--accent); color: var(--accent-ink); }
   .btn-outline { border: 1px solid var(--border-control); background: transparent; color: var(--ink); }
-  .close-btn:disabled, .btn-outline:disabled, .btn-accent:disabled { opacity: 0.45; cursor: not-allowed; }
+  .field input:disabled, .field select:disabled, .close-btn:disabled, .btn-outline:disabled, .btn-accent:disabled { opacity: 0.45; cursor: not-allowed; }
 </style>

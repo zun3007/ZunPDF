@@ -77,7 +77,7 @@
           pageCount: pages,
         });
       }
-      if (added.length > 0) items = [...items, ...added];
+      if (studio.mergeModalOpen && added.length > 0) items = [...items, ...added];
     } catch (err) {
       errorMsg = String(err);
     } finally {
@@ -227,7 +227,7 @@
   .total-badge { font-size: 12px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
   .empty-msg { margin: 0; padding: 16px; border: 1px dashed var(--border-strong); border-radius: 8px; text-align: center; font-size: 12.5px; color: var(--ink-muted); }
   .merge-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-  .merge-row { display: flex; align-items: center; gap: 6px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-desk); font-size: 12.5px; cursor: grab; }
+  .merge-row { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-desk); font-size: 12.5px; cursor: grab; }
   .merge-row.dragging { opacity: 0.55; border-color: var(--accent); }
   .row-idx { font-weight: 600; color: var(--ink-muted); min-width: 18px; }
   .row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }

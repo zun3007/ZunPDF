@@ -30,8 +30,8 @@
     }
   });
 
-  function close(): void {
-    if (!running) studio.compressModalOpen = false;
+  function close(force = false): void {
+    if (force === true || !running) studio.compressModalOpen = false;
   }
 
   function isOutside(e: PointerEvent): boolean {
@@ -46,7 +46,7 @@
     try {
       if (await studio.runDocMutation(doc, () => stageCompress(doc.docId, { preset, strip_metadata: stripMetadata, min_ssim: 0.9 }))) {
         studio.showToast(i18n.msg.stagedToDraftToast);
-        close();
+        close(true);
       }
     } catch (err) { errorMsg = String(err); }
     finally { running = false; }

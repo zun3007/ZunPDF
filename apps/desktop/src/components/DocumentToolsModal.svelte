@@ -68,8 +68,8 @@
     }
   });
 
-  function close(): void {
-    if (running) return;
+  function close(force = false): void {
+    if (force !== true && running) return;
     resetPasswords();
     studio.toolsModalOpen = false;
   }
@@ -96,7 +96,7 @@
     try {
       if (!saveCopy) {
         if (await studio.runDocMutation(doc, () => stageWatermark(doc.docId, buildWmOpts()))) {
-          studio.showToast(i18n.msg.stagedToDraftToast); close();
+          studio.showToast(i18n.msg.stagedToDraftToast); close(true);
         }
         return;
       }
@@ -104,7 +104,7 @@
       if (!out) return;
       await applyWatermark(doc.path, buildWmOpts(), out, doc.password);
       if (!out.startsWith('preview://')) await studio.openOrReloadPath(out, doc.password);
-      close();
+      close(true);
     } catch (err) { errorMsg = String(err); }
     finally { running = false; }
   }
@@ -115,7 +115,7 @@
     try {
       if (!saveCopy) {
         if (await studio.runDocMutation(doc, () => stagePageNumbers(doc.docId, buildNumOpts()))) {
-          studio.showToast(i18n.msg.stagedToDraftToast); close();
+          studio.showToast(i18n.msg.stagedToDraftToast); close(true);
         }
         return;
       }
@@ -123,7 +123,7 @@
       if (!out) return;
       await applyPageNumbers(doc.path, buildNumOpts(), out, doc.password);
       if (!out.startsWith('preview://')) await studio.openOrReloadPath(out, doc.password);
-      close();
+      close(true);
     } catch (err) { errorMsg = String(err); }
     finally { running = false; }
   }
@@ -135,7 +135,7 @@
     try {
       if (secMode === 'protect' && !saveCopy) {
         if (await studio.runDocMutation(doc, () => stageProtectPdf(doc.docId, opts))) {
-          studio.showToast(i18n.msg.stagedToDraftToast); close();
+          studio.showToast(i18n.msg.stagedToDraftToast); close(true);
         }
         return;
       }
@@ -149,7 +149,7 @@
         if (!out.startsWith('preview://')) await studio.openOrReloadPath(out, null);
       }
       studio.showToast(secMode === 'protect' ? i18n.msg.secProtectedSuccess : i18n.msg.secUnlockedSuccess);
-      close();
+      close(true);
     } catch (err) { errorMsg = String(err); }
     finally { running = false; }
   }
@@ -163,7 +163,7 @@
     try {
       await imagesToPdf(pickedImages, out);
       if (!out.startsWith('preview://')) await studio.openOrReloadPath(out);
-      close();
+      close(true);
     } catch (err) {
       errorMsg = String(err);
     } finally {
@@ -191,7 +191,7 @@
       studio.showToast(
         i18n.msg.exportOfficeDone.replace('{count}', String(rep.page_or_sheet_count)),
       );
-      close();
+      close(true);
     } catch (err) {
       errorMsg = String(err);
     } finally {

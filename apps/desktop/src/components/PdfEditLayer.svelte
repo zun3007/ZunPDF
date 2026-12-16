@@ -380,7 +380,7 @@
 
     <div
       class="inline-editor-wrap"
-      style:left={`${pos.leftPct}%`} style:top={`${pos.topPct}%`}
+      style:left={`${pos.leftPct}%`} style:top={`${pos.topPct}%`} style:width={draftAlign === 'left' ? undefined : `${maxWidthPct}%`}
       style:min-width={`${pos.widthPct}%`} style:max-width={`${maxWidthPct}%`} style:min-height={`${pos.heightPct}%`}
     >
       <div

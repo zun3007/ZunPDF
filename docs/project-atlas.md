@@ -3,7 +3,7 @@
 ## 1. Shared Mental Model 4-Chunk Sync (<= 10-Second Read)
 1. **Business Intent:** **Primary Goal:** Deliver verified bounded-horizon increments (Verified scenarios: 6, Open: 0, Spec-to-Code MCI: FAIL (11 MCI))
 2. **Causal Data Flow (`UI -> API -> Data`):** AppearanceMenu.svelte -> AppearanceMenu.svelte -> AppearanceMenu_state | CompressModal.svelte -> CompressModal.svelte -> CompressModal_state | DocumentToolsModal.svelte -> DocumentToolsModal.svelte -> DocumentToolsModal_state
-3. **Untouched Blast-Radius Shield:** 100% untouched sibling modules: .env.example, apps/desktop/src/i18n/index.svelte.ts, apps/desktop/src/lib/a11y.ts, apps/desktop/src/lib/canvas_action.ts, apps/desktop/src/lib/edit_helpers.ts, apps/desktop/src/lib/ipc.ts
+3. **Untouched Blast-Radius Shield:** 100% untouched sibling modules: .env.example, apps/desktop/src/i18n/index.svelte.ts, apps/desktop/src/lib/a11y.ts, apps/desktop/src/lib/canvas_action.ts, apps/desktop/src/lib/doc_mutations.ts, apps/desktop/src/lib/edit_helpers.ts
 4. **Boundary Risks & 10s Spot-Check:** Orphaned Read entities: 0 (none) | Complexity hotspots (cc>=15): 0 | 10s Spot-Check: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`
 - **Snapshot Delta:** No prior baseline snapshot.
 
@@ -29,11 +29,11 @@ flowchart LR
 ## 4. 5-Layer Architecture Delta & Blast-Radius Map
 ```mermaid
 flowchart LR
-    S1["MODIFIED: en.json (Foundation)"]
-    S2["MODIFIED: vi.json (Foundation)"]
-    S3["MODIFIED: types.ts (Foundation)"]
-    S4["MODIFIED: edit_models.rs (Foundation)"]
-    S5["MODIFIED: README.md (Domain Engine)"]
+    S1["MODIFIED: DESIGN_TOKENS.md (Domain Engine)"]
+    S2["MODIFIED: App.svelte (Domain Engine)"]
+    S3["MODIFIED: edit_layout.rs (Domain Engine)"]
+    S4["MODIFIED: AppearanceMenu.svelte (Surface Ui)"]
+    S5["MODIFIED: CompressModal.svelte (Surface Ui)"]
     S1 --> S2
     S2 --> S3
     S3 --> S4
@@ -41,14 +41,7 @@ flowchart LR
     U0["UNTOUCHED: .env.example, index.svelte.ts (100% Intact)"]
 ```
 
-- **[MODIFIED] [apps/desktop/src/lib/doc_mutations.ts](../apps/desktop/src/lib/doc_mutations.ts)** (*Domain Engine*, max CC=12): `readStored` (L19, CC:2, callers:1), `writeStored` (L28, CC:1, callers:2), `writeStoredJson` (L49, CC:1, callers:3), `basenameFromPath` (L73, CC:1, callers:1)
-- **[MODIFIED] [apps/desktop/src/lib/types.ts](../apps/desktop/src/lib/types.ts)** (*Foundation*, max CC=0): `ThemeMode` (L1, CC:0, callers:0), `ViewMode` (L2, CC:0, callers:0), `OfficeLens` (L3, CC:0, callers:0), `SideRailTab` (L4, CC:0, callers:0)
-- **[MODIFIED] [crates/zunpdf-core/src/edit_models.rs](../crates/zunpdf-core/src/edit_models.rs)** (*Foundation*, max CC=0): `SearchOptions` (L10, CC:0, callers:0), `Default` (L16, CC:0, callers:0), `default` (L17, CC:0, callers:0), `SearchDocumentResponse` (L28, CC:0, callers:0)
-- **[MODIFIED] [crates/zunpdf-render-pdfium/src/edit_engine.rs](../crates/zunpdf-render-pdfium/src/edit_engine.rs)** (*Domain Engine*, max CC=0): `PdfiumColor` (L29, CC:0, callers:0), `TextLineStyle` (L31, CC:0, callers:0), `ScanCtx` (L39, CC:0, callers:0), `find_scan_image` (L50, CC:0, callers:0)
 - **[MODIFIED] [crates/zunpdf-render-pdfium/src/edit_layout.rs](../crates/zunpdf-render-pdfium/src/edit_layout.rs)** (*Domain Engine*, max CC=0): `ObjTextPiece` (L13, CC:0, callers:0), `rect_along_span` (L28, CC:0, callers:0), `angle_diff_deg` (L44, CC:0, callers:0), `LineCluster` (L49, CC:0, callers:0)
-- **[MODIFIED] [crates/zunpdf-render-pdfium/tests/v050_edit_qa_regressions.rs](../crates/zunpdf-render-pdfium/tests/v050_edit_qa_regressions.rs)** (*Verification*, max CC=0): `commit_from_block` (L15, CC:0, callers:0), `build_scan_pdf` (L37, CC:0, callers:0), `qa_wave5_rotated_vector_and_rawscan_fallback` (L128, CC:0, callers:0), `qa_wave5_explicit_black_vs_sampled_scan_ink` (L206, CC:0, callers:0)
-- **[MODIFIED] [crates/zunpdf-render-pdfium/tests/v050_edit_search_selection.rs](../crates/zunpdf-render-pdfium/tests/v050_edit_search_selection.rs)** (*Verification*, max CC=0): `workspace_sample` (L20, CC:0, callers:0), `scratch_proof_path` (L33, CC:0, callers:0), `commit_from_block` (L39, CC:0, callers:0), `build_sample_vector_pdf` (L61, CC:0, callers:0)
-- **[MODIFIED] [crates/zunpdf-render-pdfium/tests/v060_layout_geometry_and_live_ocr.rs](../crates/zunpdf-render-pdfium/tests/v060_layout_geometry_and_live_ocr.rs)** (*Verification*, max CC=0): `temp_dir` (L29, CC:0, callers:0), `add_stroke_line` (L35, CC:0, callers:0), `build_table_pdf_with_xobject` (L58, CC:0, callers:0), `build_scan_pdf` (L131, CC:0, callers:0)
 - **[MODIFIED] [crates/zunpdf-render-pdfium/tests/v060_qa_regressions.rs](../crates/zunpdf-render-pdfium/tests/v060_qa_regressions.rs)** (*Verification*, max CC=0): `temp_dir` (L20, CC:0, callers:0), `build_two_band_stamp_png` (L30, CC:0, callers:0), `staging_wal_is_aes256_encrypted_when_password_or_protect_options_set` (L50, CC:0, callers:0), `stamp_total_rotation_deg_lands_upright_for_view_rotations` (L111, CC:0, callers:0)
 - **[UNTOUCHED] [apps/desktop/src/lib/text_selection.ts](../apps/desktop/src/lib/text_selection.ts)** (*Domain Engine*, max CC=57): `hitTestConstrainedDragPoint` (L502, CC:57, callers:1), `buildTableGridSelection` (L579, CC:24, callers:1), `extractSelectedText` (L243, CC:20, callers:2), `computeSelectionRects` (L291, CC:20, callers:1)
 - **[UNTOUCHED] [apps/desktop/src/lib/preview_mock.ts](../apps/desktop/src/lib/preview_mock.ts)** (*Surface Ui*, max CC=7): `previewSearch` (L363, CC:7, callers:1), `previewRenderPageBitmap` (L330, CC:6, callers:1), `renderCadCanvas` (L244, CC:5, callers:1), `previewApplyInlineTextEdit` (L478, CC:3, callers:1)
@@ -56,6 +49,7 @@ flowchart LR
 - **[UNTOUCHED] [apps/desktop/src/lib/ipc_stage.ts](../apps/desktop/src/lib/ipc_stage.ts)** (*Domain Engine*, max CC=6): `extractAttachment` (L124, CC:6, callers:1), `discardDocWal` (L203, CC:3, callers:3), `sanitizeExternalUrl` (L289, CC:2, callers:1), `useTauriDoc` (L19, CC:1, callers:16)
 - **[UNTOUCHED] [apps/desktop/src/lib/viewport_math.ts](../apps/desktop/src/lib/viewport_math.ts)** (*Surface Ui*, max CC=24): `computePageDisplaySize` (L73, CC:6, callers:2), `nativeRotationDeg` (L10, CC:3, callers:4), `projectPdfRectToNormalized` (L108, CC:3, callers:4), `normalizedBoxToPdfRect` (L132, CC:3, callers:4)
 - **[UNTOUCHED] [scripts/fetch_samples.py](../scripts/fetch_samples.py)** (*Domain Engine*, max CC=45): `write_catalog_markdown` (L666, CC:45, callers:1), `profile_pdf_direct` (L499, CC:15, callers:2), `profile_pdf_safe` (L598, CC:10, callers:1), `SampleSpec` (L33, CC:0, callers:2)
+- **[UNTOUCHED] [apps/desktop/src/lib/doc_mutations.ts](../apps/desktop/src/lib/doc_mutations.ts)** (*Domain Engine*, max CC=12): `readStored` (L19, CC:2, callers:1), `writeStored` (L28, CC:1, callers:2), `writeStoredJson` (L49, CC:1, callers:3), `basenameFromPath` (L73, CC:1, callers:1)
 - **[UNTOUCHED] [apps/desktop/src/lib/ipc.ts](../apps/desktop/src/lib/ipc.ts)** (*Domain Engine*, max CC=8): `decodeRgbaIpcPacket` (L52, CC:8, callers:2), `normalizeBinaryBuffer` (L38, CC:3, callers:1), `pickPdfFilesDialog` (L229, CC:3, callers:1), `openDocument` (L83, CC:2, callers:2)
 - **[UNTOUCHED] [apps/desktop/src/lib/ipc_edit.ts](../apps/desktop/src/lib/ipc_edit.ts)** (*Domain Engine*, max CC=2): `useTauriDoc` (L28, CC:1, callers:15), `extractPageLinks` (L49, CC:1, callers:1), `exportStagedOrganize` (L143, CC:1, callers:1), `listDocFormFields` (L171, CC:1, callers:1)
 - **[UNTOUCHED] [apps/desktop/src/lib/studio_caches.svelte.ts](../apps/desktop/src/lib/studio_caches.svelte.ts)** (*Domain Engine*, max CC=12): `StudioCaches.clearTab` (L43, CC:0, callers:1), `StudioCaches.bumpOcrPage` (L49, CC:0, callers:1), `StudioCaches.getDocOcrProgress` (L54, CC:0, callers:1), `StudioCaches.setDocOcrProgress` (L63, CC:0, callers:1)
@@ -74,6 +68,7 @@ flowchart LR
 - **[UNTOUCHED] [apps/desktop/src/lib/edit_helpers.ts](../apps/desktop/src/lib/edit_helpers.ts)** (*Domain Engine*, max CC=4): `mergeFontChoices` (L16, CC:4, callers:0), `computeMaxBoundWidthPct` (L42, CC:4, callers:0), `widenBlockMaxRightPt` (L91, CC:3, callers:0), `TextAlignMode` (L5, CC:0, callers:0)
 - **[UNTOUCHED] [apps/desktop/src/lib/ipc_phase3.ts](../apps/desktop/src/lib/ipc_phase3.ts)** (*Domain Engine*, max CC=4): `checkForAppUpdate` (L242, CC:4, callers:0), `signPdfDigital` (L102, CC:3, callers:0), `verifyPdfSignatures` (L48, CC:2, callers:0), `detectScannedPages` (L118, CC:2, callers:0)
 - **[UNTOUCHED] [.env.example](../.env.example)** (*Foundation*, max CC=0): `ENV_CONTRACT` (L1, CC:0, callers:0)
+- **[UNTOUCHED] [apps/desktop/src/lib/types.ts](../apps/desktop/src/lib/types.ts)** (*Foundation*, max CC=0): `ThemeMode` (L1, CC:0, callers:0), `ViewMode` (L2, CC:0, callers:0), `OfficeLens` (L3, CC:0, callers:0), `SideRailTab` (L4, CC:0, callers:0)
 - **[UNTOUCHED] [apps/desktop/src/main.ts](../apps/desktop/src/main.ts)** (*Domain Engine*, max CC=0): module-level
 - **[UNTOUCHED] [apps/desktop/src-tauri/build.rs](../apps/desktop/src-tauri/build.rs)** (*Domain Engine*, max CC=0): `main` (L1, CC:0, callers:0)
 - **[UNTOUCHED] [apps/desktop/src-tauri/src/commands.rs](../apps/desktop/src-tauri/src/commands.rs)** (*Domain Engine*, max CC=0): `OpenDocumentPayload` (L25, CC:0, callers:0), `RecoveryTabSnapshot` (L40, CC:0, callers:0), `RecoveryDraft` (L49, CC:0, callers:0), `lock_err` (L55, CC:0, callers:0)
@@ -86,6 +81,11 @@ flowchart LR
 - **[UNTOUCHED] [apps/desktop/src-tauri/src/ocr_cache.rs](../apps/desktop/src-tauri/src/ocr_cache.rs)** (*Domain Engine*, max CC=0): `OcrAddonProgressEvent` (L17, CC:0, callers:0), `OcrPageReadyEvent` (L27, CC:0, callers:0), `SingleFlightState` (L35, CC:0, callers:0), `SingleFlightGuard` (L40, CC:0, callers:0)
 - **[UNTOUCHED] [apps/desktop/src-tauri/src/ocr_scheduler.rs](../apps/desktop/src-tauri/src/ocr_scheduler.rs)** (*Domain Engine*, max CC=0): `JobQueueState` (L26, CC:0, callers:0), `DocOcrJob` (L31, CC:0, callers:0), `OcrScheduler` (L40, CC:0, callers:0), `OcrScheduler` (L48, CC:0, callers:0)
 - **[UNTOUCHED] [apps/desktop/src-tauri/src/state.rs](../apps/desktop/src-tauri/src/state.rs)** (*Domain Engine*, max CC=0): `OpenDocMeta` (L13, CC:0, callers:0), `AppState` (L22, CC:0, callers:0), `AppState` (L31, CC:0, callers:0), `new` (L32, CC:0, callers:0)
+- **[UNTOUCHED] [apps/desktop/src-tauri/src/tray.rs](../apps/desktop/src-tauri/src/tray.rs)** (*Domain Engine*, max CC=0): `show_and_focus_main` (L12, CC:0, callers:0), `handle_tray_menu_event` (L20, CC:0, callers:0), `setup_tray` (L53, CC:0, callers:0)
+- **[UNTOUCHED] [apps/desktop/src-tauri/src/wave5_tests.rs](../apps/desktop/src-tauri/src/wave5_tests.rs)** (*Domain Engine*, max CC=0): `sample_cached_page` (L28, CC:0, callers:0), `ocr_cache_lru_evicts_oldest_over_limit_and_hits_fast` (L53, CC:0, callers:0), `ocr_scheduler_priority_queue_reprioritize_cancel_and_single_flight` (L101, CC:0, callers:0), `win_default_app_portable_detection_and_user_choice_parsing` (L177, CC:0, callers:0)
+- **[UNTOUCHED] [apps/desktop/src-tauri/src/win_default_app.rs](../apps/desktop/src-tauri/src/win_default_app.rs)** (*Domain Engine*, max CC=0): `build_open_command` (L7, CC:0, callers:0), `build_icon_value` (L13, CC:0, callers:0), `build_app_paths_key` (L19, CC:0, callers:0), `is_legacy_zunpdf_command` (L25, CC:0, callers:0)
+- **[UNTOUCHED] [apps/desktop/svelte.config.js](../apps/desktop/svelte.config.js)** (*Foundation*, max CC=0): module-level
+- **[UNTOUCHED] [apps/desktop/vite.config.ts](../apps/desktop/vite.config.ts)** (*Foundation*, max CC=0): module-level
 
 ## 5. Decision Ledger & Falsified Dead-End Hypotheses
 ### Architectural Decisions

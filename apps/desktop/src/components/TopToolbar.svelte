@@ -341,7 +341,7 @@
 <style>
   .toolbar {
     height: 48px; min-height: 48px; width: 100%; max-width: 100%; display: flex; align-items: center; justify-content: space-between;
-    gap: 6px; padding: 0 8px; background-color: var(--bg-chrome); border-bottom: 1px solid var(--border); box-sizing: border-box;
+    gap: 8px; padding: 0 8px; background-color: var(--bg-chrome); border-bottom: 1px solid var(--border); box-sizing: border-box;
   }
   .toolbar-left, .toolbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
   .brand-chip { display: inline-flex; align-items: center; padding: 0 8px; height: 32px; color: var(--accent); font-size: 13.5px; font-weight: 700; }
@@ -359,6 +359,7 @@
     font-size: 12px; cursor: pointer; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
   }
   .palette-trigger :global(svg) { flex-shrink: 0; }
+  .palette-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .palette-trigger:hover { border-color: var(--border-strong); color: var(--ink); }
   .icon-btn {
     position: relative; width: 28px; height: 28px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center;
@@ -388,12 +389,14 @@
     border: 1px solid var(--border); background-color: var(--bg-chrome); box-shadow: var(--shadow-float); z-index: 40; display: flex; flex-direction: column; gap: 2px;
   }
   .tools-popover button { height: 32px; padding: 0 10px; border: none; border-radius: 6px; background: transparent; color: var(--ink); font-size: 12.5px; text-align: left; cursor: pointer; }
-  .tools-popover button:hover, .tools-popover button:focus-visible { background-color: var(--accent-soft); color: var(--accent); outline: 2px solid var(--accent); outline-offset: -2px; }
+  .tools-popover button:hover { background-color: var(--accent-soft); color: var(--accent); }
+  .tools-popover button:focus-visible { background-color: var(--accent-soft); color: var(--accent); outline: 2px solid var(--accent); outline-offset: -2px; }
   .zoom-drop-btn { width: 24px; min-width: 24px; }
   .zoom-popover { width: 152px; }
   .deskew-pill { height: 28px; padding: 0 9px; border: 1px solid var(--accent); border-radius: 7px; background: var(--accent-soft); color: var(--accent); font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
   .zoom-fit-narrow { display: none; }
-  @media (max-width: 1550px) { .deskew-pill { display: none; } }
+  @media (max-width: 1580px) { .deskew-pill { display: none; } }
+  @media (max-width: 1480px) { .save-as-top-btn { display: none; } }
   @media (max-width: 1445px) {
     .toolbar-center { min-width: 36px; }
   }

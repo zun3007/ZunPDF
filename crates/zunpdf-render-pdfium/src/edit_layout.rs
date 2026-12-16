@@ -454,15 +454,18 @@ pub(crate) fn layout_wrapped_text(
             commit.orig_rect.width().max(commit.font_size_pt * 1.25),
         )
     } else {
+        let span_w = if rad.cos() < 0.0 {
+            commit.orig_rect.width()
+        } else {
+            (commit.max_right_pt - commit.orig_rect.left).max(
+                commit
+                    .orig_rect
+                    .width()
+                    .min(commit.max_right_pt - commit.orig_rect.left),
+            )
+        };
         (
-            (commit.max_right_pt - commit.orig_rect.left)
-                .max(
-                    commit
-                        .orig_rect
-                        .width()
-                        .min(commit.max_right_pt - commit.orig_rect.left),
-                )
-                .max(12.0),
+            span_w.max(12.0),
             (commit.orig_rect.top - commit.max_bottom_pt)
                 .max(commit.orig_rect.height())
                 .max(commit.font_size_pt * 1.25),
@@ -562,6 +565,8 @@ pub(crate) fn alignment_box_span(commit: &TextEditCommit) -> f32 {
         } else {
             commit.orig_rect.height()
         }
+    } else if rad.cos() < 0.0 {
+        commit.orig_rect.width()
     } else {
         (commit.orig_rect.right.max(commit.max_right_pt) - commit.orig_rect.left).max(0.0)
     }

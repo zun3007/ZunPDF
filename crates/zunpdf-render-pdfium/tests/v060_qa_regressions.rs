@@ -379,3 +379,83 @@ fn inline_text_align_center_and_right_shift_digital_glyph_left() {
     let _ = actor.close_doc(opened.doc_id);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn inline_text_align_180_deg_stays_inside_orig_rect() {
+    let _guard = PDFIUM_QA_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = temp_dir("text_align_180");
+    let src_pdf = dir.join("align180.pdf");
+    let Ok(pdfium) = bind_pdfium() else {
+        return;
+    };
+    {
+        let mut doc = pdfium.create_new_pdf().expect("create pdf");
+        let font = doc.fonts_mut().helvetica();
+        let mut page = doc
+            .pages_mut()
+            .create_page_at_start(PdfPagePaperSize::a4())
+            .expect("p0");
+        let mut t = PdfPageTextObject::new(&doc, "Rotated 180 Title", font, PdfPoints::new(12.0))
+            .expect("text");
+        t.rotate_counter_clockwise_degrees(180.0).expect("rot");
+        t.translate(PdfPoints::new(300.0), PdfPoints::new(500.0))
+            .expect("tr");
+        page.objects_mut().add_text_object(t).expect("add text");
+        page.regenerate_content().expect("regen");
+        doc.save_to_file(&src_pdf).expect("save");
+    }
+
+    let actor = PdfiumActor::spawn(SafetyPolicy::default(), None).expect("actor");
+    let opened = actor.open_path(src_pdf, None).expect("open");
+    let initial = actor
+        .inspect_editable_blocks(opened.doc_id, 0)
+        .expect("inspect 180");
+    let orig = initial.first().expect("180 block");
+    assert!(
+        orig.max_right_pt > orig.rect.right + 50.0,
+        "test requires wide max_right_pt"
+    );
+
+    let _ = actor
+        .apply_inline_text_edit(
+            opened.doc_id,
+            TextEditCommit {
+                page_index: 0,
+                orig_rect: orig.rect,
+                max_right_pt: orig.max_right_pt,
+                max_bottom_pt: orig.max_bottom_pt,
+                new_text: "Hi".to_string(),
+                font_family: Some(orig.font_family.clone()),
+                font_size_pt: orig.font_size_pt,
+                is_bold: orig.is_bold,
+                is_italic: orig.is_italic,
+                is_serif: orig.is_serif,
+                is_monospace: orig.is_monospace,
+                text_color_rgb: orig.text_color_rgb,
+                angle_deg: orig.angle_deg,
+                preserve_sampled_ink: false,
+                text_align: Some("right".to_string()),
+                backdrop: orig.backdrop,
+                source_object_indices: orig.source_object_indices.clone(),
+            },
+        )
+        .expect("apply 180 right");
+
+    let after = actor
+        .inspect_editable_blocks(opened.doc_id, 0)
+        .expect("inspect after 180");
+    let blk = after.first().expect("after 180 block");
+    assert!(
+        blk.rect.left >= orig.rect.left - 4.0 && blk.rect.right <= orig.rect.right + 4.0,
+        "180-deg right-aligned text must stay within orig_rect [{}..{}], got [{}..{}]",
+        orig.rect.left,
+        orig.rect.right,
+        blk.rect.left,
+        blk.rect.right
+    );
+
+    let _ = actor.close_doc(opened.doc_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}

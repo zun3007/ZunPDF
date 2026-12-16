@@ -8,7 +8,7 @@
   3. `dark` (**Bàn Làm Việc Tối**): Matte dark desk `#141517`, chrome `#1B1D20`, true crisp paper `#FFFFFF` (or opt-in `nightPaperTint` eye-comfort paper inversion), ink `#F2F0EC`, muted `#A0A6AD`, high-contrast Deep Teal CTA `#2BA3A3`.
 - **Layout Discipline (`1366×768`)**:
   - `36px` frameless `TabStrip` (Chrome-style closable tabs + persistent Home hub tab + OS window controls)
-  - `44px` `TopToolbar` (4 Calm Office Lenses: `Đọc` | `Ghi chú` | `Sắp xếp & Sửa` | `Điền & Ký`, visible `Tìm công cụ... Ctrl+K` pill, quick zoom, quick view-only rotate 90°, Split View, Print `Ctrl+P`, theme switcher)
+  - `44px` `TopToolbar` (5 Contextual Lenses: `Đọc` | `Sửa chữ` | `Ghi chú` | `Sắp xếp & Sửa` | `Điền & Ký`, visible `Tìm công cụ... Ctrl+K` pill, quick zoom, quick view-only rotate 90°, Split View, Print `Ctrl+P`, theme switcher)
   - `28px` `StatusBar` (`Riêng tư · Xử lý trên máy`, `Trang X / Y`, zoom `%`, tray status, update indicator)
   - Document canvas fills `>= 85%` of viewport (`1366×768`); collapsible `220px` `SideRail` defaults closed `< 1280px`.
 - **120fps Motion & Accessibility**: GPU compositor `translate3d` / `scale` Crisp Swap (`60ms` debounced HiDPI RGBA IPC redraw), native `<dialog>` modals (`overscroll-behavior: contain`), Vietnamese IME-safe `Enter` handling (`isComposing || keyCode === 229`), `@media (prefers-reduced-motion: reduce)`.

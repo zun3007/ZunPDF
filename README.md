@@ -27,8 +27,8 @@ Every core binary ships completely offline with `pdfium.dll` bundled inside—no
 
 | Package | Approx. Size | Best For | Link |
 | :--- | :--- | :--- | :--- |
-| **Desktop Installer (`.exe`, NSIS)** | ~10.23 MiB | Standard current-user Windows install + Ed25519 auto-updates + default `.pdf` file association | [Download ZunPDF_0.6.0_x64-setup.exe](https://github.com/zun3007/ZunPDF/releases/download/v0.6.0/ZunPDF_0.6.0_x64-setup.exe) |
-| **Enterprise MSI Installer (`.msi`)** | ~15.86 MiB | Group Policy / quiet MSI deployment | [Download ZunPDF_0.6.0_x64_en-US.msi](https://github.com/zun3007/ZunPDF/releases/download/v0.6.0/ZunPDF_0.6.0_x64_en-US.msi) |
+| **Desktop Installer (`.exe`, NSIS)** | ~10.89 MiB | Standard current-user Windows install + Ed25519 auto-updates + default `.pdf` file association | [Download ZunPDF_0.6.0_x64-setup.exe](https://github.com/zun3007/ZunPDF/releases/download/v0.6.0/ZunPDF_0.6.0_x64-setup.exe) |
+| **Enterprise MSI Installer (`.msi`)** | ~16.53 MiB | Group Policy / quiet MSI deployment | [Download ZunPDF_0.6.0_x64_en-US.msi](https://github.com/zun3007/ZunPDF/releases/download/v0.6.0/ZunPDF_0.6.0_x64_en-US.msi) |
 | **Portable Desktop Bundle (`.zip`)** | ~15.70 MiB | Zero-install execution (`ZunPDF.exe` + `pdfium.dll`) | [Download ZunPDF_0.6.0_windows_x64_portable.zip](https://github.com/zun3007/ZunPDF/releases/download/v0.6.0/ZunPDF_0.6.0_windows_x64_portable.zip) |
 | **Standalone CLI (`zunpdf.exe`)** | ~12.37 MiB | Batch automation, CI pipelines, headless compression, OCR &amp; export | [Download zunpdf-cli_0.6.0_windows_x64.zip](https://github.com/zun3007/ZunPDF/releases/download/v0.6.0/zunpdf-cli_0.6.0_windows_x64.zip) |
 | **Checksums (`SHA256SUMS.txt`)** | — | Verify integrity of every downloaded file | [View SHA256SUMS.txt](https://github.com/zun3007/ZunPDF/releases/download/v0.6.0/SHA256SUMS.txt) |

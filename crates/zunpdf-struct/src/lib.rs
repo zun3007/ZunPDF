@@ -1,7 +1,10 @@
 //! Pure-Rust structural PDF repair, UTF-8 BOM decoding, OCG trailer patching, and inspection.
 
+pub mod attachments;
 pub mod compress;
+pub mod export_docx;
 pub mod export_office;
+pub mod export_xlsx;
 pub mod inspect;
 pub mod ocg;
 pub mod redact_scrub;
@@ -9,11 +12,18 @@ pub mod repair;
 pub mod security;
 pub mod strings;
 
+pub use attachments::{
+    ExtractedAttachment, extract_all_attachments, extract_attachment_by_index,
+    extract_attachment_by_name, extract_attachment_from_file, guess_attachment_mime,
+};
 pub use compress::{
     EncodedPageImage, RasterPagePayload, StructuralCompressStats, build_raster_pdf,
     compress_structural_doc, encode_png_up_flate, save_compact_pdf,
 };
-pub use export_office::{export_pages_to_docx, export_tables_to_xlsx};
+pub use export_office::{
+    ParsedOfficeNumber, StructuredPageInput, export_pages_to_docx, export_structured_to_docx,
+    export_structured_to_xlsx, export_tables_to_xlsx, parse_office_number, parse_rfc4180_tsv,
+};
 pub use inspect::{StructuralReport, inspect_structure, inspect_structure_bytes};
 pub use ocg::{parse_ocg_layers, patch_ocg_visibility};
 pub use redact_scrub::scrub_redacted_cos;

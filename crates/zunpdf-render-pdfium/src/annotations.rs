@@ -14,7 +14,7 @@ use crate::render::{maybe_reencrypt_source, open_document_path};
 type PdfiumRect = pdfium_render::prelude::PdfRect;
 type PdfiumColor = pdfium_render::prelude::PdfColor;
 
-fn normalize_rect(raw: [f32; 4], min_span: f32) -> ZunResult<(f32, f32, f32, f32)> {
+pub(crate) fn normalize_rect(raw: [f32; 4], min_span: f32) -> ZunResult<(f32, f32, f32, f32)> {
     if !raw.iter().all(|v| v.is_finite()) {
         return Err(ZunError::InvalidArgument(
             "Tọa độ ghi chú PDF không hợp lệ".to_string(),
@@ -27,7 +27,7 @@ fn normalize_rect(raw: [f32; 4], min_span: f32) -> ZunResult<(f32, f32, f32, f32
     Ok((left, bottom, right, top))
 }
 
-fn set_optional_meta(
+pub(crate) fn set_optional_meta(
     ann: &mut impl PdfPageAnnotationCommon,
     spec: &AnnotationSpec,
 ) -> ZunResult<()> {
@@ -58,8 +58,96 @@ where
         .map_err(|err| ZunError::PdfOpen(format!("QuadPoints error: {err}")))
 }
 
-fn add_single_annotation(page: &mut PdfPage<'_>, spec: &AnnotationSpec) -> ZunResult<()> {
-    let alpha = (spec.opacity.clamp(0.08, 1.0) * 255.0).round() as u8;
+fn apply_quad_ann<'a, A: PdfPageAnnotationCommon>(
+    mut ann: A,
+    bounds: (f32, f32, f32, f32),
+    color: PdfiumColor,
+    with_stroke: bool,
+    spec: &AnnotationSpec,
+    ap_fn: fn(&mut A) -> &mut PdfPageAnnotationAttachmentPoints<'a>,
+) -> ZunResult<()> {
+    let (l, b, r, t) = bounds;
+    ann.set_bounds(PdfiumRect::new_from_values(b, l, t, r))
+        .map_err(|err| ZunError::PdfOpen(format!("Annotation bounds failed: {err}")))?;
+    if with_stroke {
+        ann.set_stroke_color(color)
+            .map_err(|err| ZunError::PdfOpen(format!("Annotation stroke failed: {err}")))?;
+    }
+    ann.set_fill_color(color)
+        .map_err(|err| ZunError::PdfOpen(format!("Annotation fill failed: {err}")))?;
+    set_quad_and_meta(ann, bounds, spec, ap_fn)
+}
+
+fn add_freetext_annotation(
+    page: &mut PdfPage<'_>,
+    spec: &AnnotationSpec,
+    color: PdfiumColor,
+) -> ZunResult<()> {
+    let (l, b, r, t) = normalize_rect(spec.rect, 24.0)?;
+    let mut ann = page
+        .annotations_mut()
+        .create_free_text_annotation(spec.contents.trim())
+        .map_err(|err| ZunError::PdfOpen(format!("FreeText creation failed: {err}")))?;
+    ann.set_bounds(PdfiumRect::new_from_values(b, l, t, r))
+        .map_err(|err| ZunError::PdfOpen(format!("FreeText bounds failed: {err}")))?;
+    ann.set_stroke_color(color)
+        .map_err(|err| ZunError::PdfOpen(format!("FreeText border failed: {err}")))?;
+    ann.set_fill_color(PdfiumColor::new(255, 252, 232, 235))
+        .map_err(|err| ZunError::PdfOpen(format!("FreeText bg failed: {err}")))?;
+    set_optional_meta(&mut ann, spec)
+}
+
+fn add_box_annotation(
+    page: &mut PdfPage<'_>,
+    spec: &AnnotationSpec,
+    color: PdfiumColor,
+) -> ZunResult<()> {
+    match spec.kind {
+        AnnotationKind::Rectangle => {
+            let (l, b, r, t) = normalize_rect(spec.rect, 4.0)?;
+            let mut ann = page
+                .annotations_mut()
+                .create_square_annotation()
+                .map_err(|err| ZunError::PdfOpen(format!("Rectangle creation failed: {err}")))?;
+            ann.set_bounds(PdfiumRect::new_from_values(b, l, t, r))
+                .map_err(|err| ZunError::PdfOpen(format!("Rectangle bounds failed: {err}")))?;
+            ann.set_stroke_color(color)
+                .map_err(|err| ZunError::PdfOpen(format!("Rectangle stroke failed: {err}")))?;
+            set_optional_meta(&mut ann, spec)
+        }
+        AnnotationKind::StickyNote => {
+            let (l, _b, _r, t) = normalize_rect(spec.rect, 2.0)?;
+            let note_bottom = (t - 22.0).max(0.0);
+            let mut ann = page
+                .annotations_mut()
+                .create_text_annotation(spec.contents.trim())
+                .map_err(|err| ZunError::PdfOpen(format!("StickyNote creation failed: {err}")))?;
+            ann.set_bounds(PdfiumRect::new_from_values(
+                note_bottom,
+                l,
+                note_bottom + 22.0,
+                l + 22.0,
+            ))
+            .map_err(|err| ZunError::PdfOpen(format!("StickyNote bounds failed: {err}")))?;
+            ann.set_fill_color(color)
+                .map_err(|err| ZunError::PdfOpen(format!("StickyNote color failed: {err}")))?;
+            set_optional_meta(&mut ann, spec)
+        }
+        AnnotationKind::FreeText => add_freetext_annotation(page, spec, color),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn add_single_annotation(
+    page: &mut PdfPage<'_>,
+    spec: &AnnotationSpec,
+) -> ZunResult<()> {
+    let safe_opacity = if spec.opacity.is_finite() {
+        spec.opacity.clamp(0.08, 1.0)
+    } else {
+        1.0
+    };
+    let alpha = (safe_opacity * 255.0).round() as u8;
     let color = PdfiumColor::new(
         spec.color_rgb[0],
         spec.color_rgb[1],
@@ -69,76 +157,56 @@ fn add_single_annotation(page: &mut PdfPage<'_>, spec: &AnnotationSpec) -> ZunRe
 
     match spec.kind {
         AnnotationKind::Highlight => {
-            let (l, b, r, t) = normalize_rect(spec.rect, 4.0)?;
-            let mut ann = page
+            let bounds = normalize_rect(spec.rect, 4.0)?;
+            let ann = page
                 .annotations_mut()
                 .create_highlight_annotation()
                 .map_err(|err| ZunError::PdfOpen(format!("Highlight creation failed: {err}")))?;
-            ann.set_bounds(PdfiumRect::new_from_values(b, l, t, r))
-                .map_err(|err| ZunError::PdfOpen(format!("Highlight bounds failed: {err}")))?;
-            ann.set_fill_color(color)
-                .map_err(|err| ZunError::PdfOpen(format!("Highlight color failed: {err}")))?;
-            set_quad_and_meta(
+            apply_quad_ann(
                 ann,
-                (l, b, r, t),
+                bounds,
+                color,
+                false,
                 spec,
                 PdfPageHighlightAnnotation::attachment_points_mut,
-            )?;
+            )
         }
         AnnotationKind::Underline => {
-            let (l, b, r, t) = normalize_rect(spec.rect, 4.0)?;
-            let mut ann = page
+            let bounds = normalize_rect(spec.rect, 4.0)?;
+            let ann = page
                 .annotations_mut()
                 .create_underline_annotation()
                 .map_err(|err| ZunError::PdfOpen(format!("Underline creation failed: {err}")))?;
-            ann.set_bounds(PdfiumRect::new_from_values(b, l, t, r))
-                .map_err(|err| ZunError::PdfOpen(format!("Underline bounds failed: {err}")))?;
-            ann.set_stroke_color(color)
-                .map_err(|err| ZunError::PdfOpen(format!("Underline stroke failed: {err}")))?;
-            ann.set_fill_color(color)
-                .map_err(|err| ZunError::PdfOpen(format!("Underline color failed: {err}")))?;
-            set_quad_and_meta(
+            apply_quad_ann(
                 ann,
-                (l, b, r, t),
+                bounds,
+                color,
+                true,
                 spec,
                 PdfPageUnderlineAnnotation::attachment_points_mut,
-            )?;
+            )
         }
-        AnnotationKind::StickyNote => {
-            let (l, _b, _r, t) = normalize_rect(spec.rect, 2.0)?;
-            let note_bottom = (t - 22.0).max(0.0);
-            let note_top = note_bottom + 22.0;
-            let mut ann = page
+        AnnotationKind::Strikethrough => {
+            let bounds = normalize_rect(spec.rect, 4.0)?;
+            let ann = page
                 .annotations_mut()
-                .create_text_annotation(spec.contents.trim())
-                .map_err(|err| ZunError::PdfOpen(format!("StickyNote creation failed: {err}")))?;
-            ann.set_bounds(PdfiumRect::new_from_values(
-                note_bottom,
-                l,
-                note_top,
-                l + 22.0,
-            ))
-            .map_err(|err| ZunError::PdfOpen(format!("StickyNote bounds failed: {err}")))?;
-            ann.set_fill_color(color)
-                .map_err(|err| ZunError::PdfOpen(format!("StickyNote color failed: {err}")))?;
-            set_optional_meta(&mut ann, spec)?;
+                .create_strikeout_annotation()
+                .map_err(|err| {
+                    ZunError::PdfOpen(format!("Strikethrough creation failed: {err}"))
+                })?;
+            apply_quad_ann(
+                ann,
+                bounds,
+                color,
+                true,
+                spec,
+                PdfPageStrikeoutAnnotation::attachment_points_mut,
+            )
         }
-        AnnotationKind::FreeText => {
-            let (l, b, r, t) = normalize_rect(spec.rect, 24.0)?;
-            let mut ann = page
-                .annotations_mut()
-                .create_free_text_annotation(spec.contents.trim())
-                .map_err(|err| ZunError::PdfOpen(format!("FreeText creation failed: {err}")))?;
-            ann.set_bounds(PdfiumRect::new_from_values(b, l, t, r))
-                .map_err(|err| ZunError::PdfOpen(format!("FreeText bounds failed: {err}")))?;
-            ann.set_stroke_color(color)
-                .map_err(|err| ZunError::PdfOpen(format!("FreeText border failed: {err}")))?;
-            ann.set_fill_color(PdfiumColor::new(255, 252, 232, 235))
-                .map_err(|err| ZunError::PdfOpen(format!("FreeText bg failed: {err}")))?;
-            set_optional_meta(&mut ann, spec)?;
+        AnnotationKind::Rectangle | AnnotationKind::StickyNote | AnnotationKind::FreeText => {
+            add_box_annotation(page, spec, color)
         }
     }
-    Ok(())
 }
 
 fn clone_object_graph(
@@ -209,7 +277,7 @@ fn wrap_note_lines(text: &str, max_chars_per_line: usize) -> Vec<String> {
     lines
 }
 
-fn build_freetext_ap_xobject(
+pub(crate) fn build_freetext_ap_xobject(
     pdfium: &Pdfium,
     dst: &mut Document,
     spec: &AnnotationSpec,
@@ -316,7 +384,7 @@ fn build_freetext_ap_xobject(
     Ok(dst.add_object(Object::Stream(stream)))
 }
 
-fn resolve_annots_array(doc: &Document, page_dict: &Dictionary) -> Vec<ObjectId> {
+pub(crate) fn resolve_annots_array(doc: &Document, page_dict: &Dictionary) -> Vec<ObjectId> {
     let Ok(annots_obj) = page_dict.get(b"Annots") else {
         return Vec::new();
     };
@@ -333,7 +401,7 @@ fn resolve_annots_array(doc: &Document, page_dict: &Dictionary) -> Vec<ObjectId>
         .unwrap_or_default()
 }
 
-fn inject_freetext_cos_fallbacks(
+pub(crate) fn inject_freetext_cos_fallbacks(
     pdfium: &Pdfium,
     raw_bytes: &[u8],
     password: Option<&str>,
@@ -598,6 +666,24 @@ mod tests {
             },
             AnnotationSpec {
                 page_index: 0,
+                kind: AnnotationKind::Strikethrough,
+                rect: [72.0, 635.0, 260.0, 650.0],
+                color_rgb: [220, 38, 38],
+                opacity: 1.0,
+                contents: "Gạch bỏ điều khoản cũ".to_string(),
+                author: "Nguyễn Văn An".to_string(),
+            },
+            AnnotationSpec {
+                page_index: 0,
+                kind: AnnotationKind::Rectangle,
+                rect: [340.0, 635.0, 460.0, 685.0],
+                color_rgb: [37, 99, 235],
+                opacity: 1.0,
+                contents: "Khoanh vùng kiểm tra".to_string(),
+                author: "Kế toán".to_string(),
+            },
+            AnnotationSpec {
+                page_index: 0,
                 kind: AnnotationKind::StickyNote,
                 rect: [300.0, 700.0, 322.0, 722.0],
                 color_rgb: [245, 158, 11],
@@ -651,12 +737,12 @@ mod tests {
 
         let receipt =
             apply_annotations_native(&pdfium, &src, None, &specs, &dst).expect("apply annotations");
-        assert_eq!(receipt.annotations_added, 5);
+        assert_eq!(receipt.annotations_added, 7);
         assert_eq!(receipt.pages_annotated, 1);
 
         let loaded = pdfium.load_pdf_from_file(&dst, None).expect("reopen");
         let page = loaded.pages().get(0).expect("page 0");
-        assert_eq!(page.annotations().len(), 6);
+        assert_eq!(page.annotations().len(), 8);
         let frame = crate::render::render_page_rgba(&page, 144.0, &SafetyPolicy::default())
             .expect("render annotated page");
         assert!(
@@ -670,7 +756,7 @@ mod tests {
         let page_id = *cos.get_pages().get(&1).expect("cos page 1");
         let page_dict = cos.get_dictionary(page_id).expect("page dict");
         let annots = resolve_annots_array(&cos, page_dict);
-        assert_eq!(annots.len(), 6);
+        assert_eq!(annots.len(), 8);
         let pre_dict = cos.get_dictionary(annots[0]).expect("pre-existing annot");
         assert!(
             !pre_dict.has(b"AP"),

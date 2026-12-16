@@ -3,6 +3,7 @@
   import { i18n } from '../i18n/index.svelte';
   import { modalDialog } from '../lib/a11y';
   import { compressDocument, pickSavePdfDialog } from '../lib/ipc_office';
+  import { stageCompress } from '../lib/ipc_stage';
   import { studio } from '../lib/store.svelte';
   import type { CompressPreset, CompressReport } from '../lib/types';
 
@@ -30,13 +31,25 @@
   });
 
   function close(): void {
-    studio.compressModalOpen = false;
+    if (!running) studio.compressModalOpen = false;
   }
 
   function isOutside(e: PointerEvent): boolean {
     if (!dialogEl) return false;
     const r = dialogEl.getBoundingClientRect();
     return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  }
+
+  async function stageInRam(): Promise<void> {
+    if (!doc || running) return;
+    running = true; errorMsg = null;
+    try {
+      if (await studio.runDocMutation(doc, () => stageCompress(doc.docId, { preset, strip_metadata: stripMetadata, min_ssim: 0.9 }))) {
+        studio.showToast(i18n.msg.stagedToDraftToast);
+        close();
+      }
+    } catch (err) { errorMsg = String(err); }
+    finally { running = false; }
   }
 
   async function handleSubmit(e: SubmitEvent): Promise<void> {
@@ -78,17 +91,19 @@
 <dialog
   bind:this={dialogEl}
   use:modalDialog={{ open: studio.compressModalOpen, onClose: close }}
+  closedby={running ? 'none' : 'any'}
   class="compress-dialog"
   aria-label={i18n.msg.compressTitle}
   oncancel={(e) => {
     e.preventDefault();
-    close();
+    if (!running) close();
   }}
+  onclose={() => { if (!running) close(); }}
   onpointerdown={(e) => {
     pressedOutside = isOutside(e);
   }}
   onpointerup={(e) => {
-    if (pressedOutside && isOutside(e)) close();
+    if (pressedOutside && isOutside(e) && !running) close();
     pressedOutside = false;
   }}
 >
@@ -101,7 +116,7 @@
           <p>{i18n.msg.compressSubtitle}</p>
         </div>
       </div>
-      <button type="button" class="close-btn" onclick={() => close()} aria-label={i18n.msg.cancel}>
+      <button type="button" class="close-btn" disabled={running} onclick={() => close()} aria-label={i18n.msg.cancel}>
         <X size={16} />
       </button>
     </header>
@@ -165,7 +180,10 @@
     </div>
 
     <footer class="modal-foot">
-      <button type="button" class="btn-outline" onclick={() => close()}>{i18n.msg.cancel}</button>
+      <button type="button" class="btn-outline" disabled={running} onclick={() => close()}>{i18n.msg.cancel}</button>
+      <button type="button" class="btn-outline" disabled={running || !doc} onclick={() => void stageInRam()}>
+        {i18n.msg.organizeStageInPlace}
+      </button>
       <button type="submit" class="btn-primary" disabled={running || !doc}>
         {running ? i18n.msg.compressRunning : i18n.msg.compressRun}
       </button>

@@ -17,6 +17,39 @@ pub fn show_and_focus_main(app: &AppHandle) {
     }
 }
 
+fn handle_tray_menu_event(
+    app_handle: &AppHandle,
+    event_id: &str,
+    warm_handle: &CheckMenuItem<tauri::Wry>,
+) {
+    match event_id {
+        "tray_open" => show_and_focus_main(app_handle),
+        "tray_pick" => {
+            show_and_focus_main(app_handle);
+            let _ = app_handle.emit("request-open-dialog", ());
+        }
+        "tray_warm" => {
+            let state = app_handle.state::<AppState>();
+            let next = !state.keep_warm_in_tray.load(Ordering::Relaxed);
+            state.keep_warm_in_tray.store(next, Ordering::Relaxed);
+            let _ = warm_handle.set_checked(next);
+            let _ = app_handle.emit("tray-warm-changed", next);
+        }
+        "tray_quit" => {
+            let state = app_handle.state::<AppState>();
+            let has_dirty = state.actor.has_any_dirty_doc().unwrap_or(false);
+            if has_dirty && app_handle.get_webview_window("main").is_some() {
+                show_and_focus_main(app_handle);
+                let _ = app_handle.emit("tray-request-quit", ());
+            } else {
+                state.explicit_quit.store(true, Ordering::Relaxed);
+                app_handle.exit(0);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let open_item = MenuItem::with_id(app, "tray_open", "Mở ZunPDF", true, None::<&str>)?;
     let pick_item = MenuItem::with_id(app, "tray_pick", "Mở tệp PDF...", true, None::<&str>)?;
@@ -47,25 +80,8 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .tooltip("ZunPDF — Đang sẵn sàng mở PDF tức thì")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .on_menu_event(move |app_handle, event| match event.id.as_ref() {
-            "tray_open" => show_and_focus_main(app_handle),
-            "tray_pick" => {
-                show_and_focus_main(app_handle);
-                let _ = app_handle.emit("request-open-dialog", ());
-            }
-            "tray_warm" => {
-                let state = app_handle.state::<AppState>();
-                let next = !state.keep_warm_in_tray.load(Ordering::Relaxed);
-                state.keep_warm_in_tray.store(next, Ordering::Relaxed);
-                let _ = warm_handle.set_checked(next);
-                let _ = app_handle.emit("tray-warm-changed", next);
-            }
-            "tray_quit" => {
-                let state = app_handle.state::<AppState>();
-                state.explicit_quit.store(true, Ordering::Relaxed);
-                app_handle.exit(0);
-            }
-            _ => {}
+        .on_menu_event(move |app_handle, event| {
+            handle_tray_menu_event(app_handle, event.id.as_ref(), &warm_handle);
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {

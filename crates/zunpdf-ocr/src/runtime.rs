@@ -1,10 +1,10 @@
 //! Local ONNX Runtime (`ort` dynamic loading) & CTC Vietnamese NFC text decoder.
 
-use std::path::Path;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use image::imageops::FilterType;
-use image::{DynamicImage, Rgb, RgbImage};
+use image::{DynamicImage, RgbImage};
 use ndarray::Array4;
 use ort::environment::Environment;
 use ort::session::Session;
@@ -14,9 +14,15 @@ use unicode_normalization::UnicodeNormalization as _;
 use zunpdf_core::{OcrTextBlock, PdfRect, ZunError, ZunResult};
 
 use crate::addon::{resolve_addons_root, resolve_ort_library_path};
-use crate::preprocess::{TileWindow, map_oriented_px_to_media_pt};
+use crate::crop_metrics::{
+    auto_invert_if_dark_border, compute_rec_crop_box, extract_tight_ink_and_word_boxes,
+    find_best_word_gap_x, normalize_rec_crop_p90, pad_chunk_rgb,
+};
+use crate::preprocess::{TileWindow, map_oriented_px_to_media_pt, normalized_skew_angle_deg};
+use crate::raster_lines::{RasterLinesPx, clamp_unclipped_box_to_lines};
 
-static ORT_ENV_INIT: OnceLock<Result<Environment, String>> = OnceLock::new();
+static ORT_ENV: OnceLock<Environment> = OnceLock::new();
+static ORT_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Runtime metadata describing recognition input height, max width, channel order, and logit format.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -49,27 +55,48 @@ impl OcrModelMeta {
     }
 }
 
-/// Initialize ONNX Runtime dynamically from the optional add-on directory (zero static binary bloat).
-pub fn ensure_ort_initialized() -> ZunResult<&'static Environment> {
-    let status = ORT_ENV_INIT.get_or_init(|| {
-        let Some(lib_path) = resolve_ort_library_path() else {
-            return Err(
-                "Chưa cài gói OCR cục bộ (thiếu thư viện onnxruntime). Hãy cài gói OCR trong Cài đặt > Gói mở rộng."
-                    .to_string(),
-            );
-        };
-        let builder = ort::init_from(&lib_path)
-            .map_err(|e| format!("Không nạp được ONNX Runtime ({}): {e}", lib_path.display()))?;
-        builder
-            .with_name("zunpdf-ocr")
-            .build()
-            .map_err(|e| format!("ONNX Runtime env build failed: {e}"))
-    });
-
-    match status {
-        Ok(env) => Ok(env),
-        Err(msg) => Err(ZunError::InvalidArgument(msg.clone())),
+fn ensure_ort_with<F>(
+    cache: &'static OnceLock<Environment>,
+    lock: &Mutex<()>,
+    resolver: F,
+) -> ZunResult<&'static Environment>
+where
+    F: FnOnce() -> Option<PathBuf>,
+{
+    if let Some(env) = cache.get() {
+        return Ok(env);
     }
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(env) = cache.get() {
+        return Ok(env);
+    }
+    let Some(lib_path) = resolver() else {
+        return Err(ZunError::InvalidArgument(
+            "Chưa cài gói OCR cục bộ (thiếu thư viện onnxruntime). Hãy cài gói OCR trong Cài đặt > Gói mở rộng."
+                .to_string(),
+        ));
+    };
+    let builder = ort::init_from(&lib_path).map_err(|e| {
+        ZunError::InvalidArgument(format!(
+            "Không nạp được ONNX Runtime ({}): {e}",
+            lib_path.display()
+        ))
+    })?;
+    let env = builder
+        .with_name("zunpdf-ocr")
+        .build()
+        .map_err(|e| ZunError::InvalidArgument(format!("ONNX Runtime env build failed: {e}")))?;
+    let _ = cache.set(env);
+    cache
+        .get()
+        .ok_or_else(|| ZunError::InvalidArgument("ONNX Runtime environment cache empty".into()))
+}
+
+/// Initialize ONNX Runtime dynamically from the optional add-on directory (retryable on failure).
+pub fn ensure_ort_initialized() -> ZunResult<&'static Environment> {
+    ensure_ort_with(&ORT_ENV, &ORT_INIT_LOCK, resolve_ort_library_path)
 }
 
 fn step_confidence(row: &[f32], best_val: f32, is_log_probs: bool) -> f32 {
@@ -257,14 +284,54 @@ fn unclip_prob_box(
     ]
 }
 
-/// Extract unclipped text line boxes from `DBNet` probability map using `thresh` + `box_thresh` mean score.
+fn flood_fill_prob_component(
+    prob: &[f32],
+    visited: &mut [bool],
+    stack: &mut Vec<(usize, usize)>,
+    w: usize,
+    h: usize,
+    start: (usize, usize),
+    threshold: f32,
+) -> ([usize; 4], f32) {
+    visited[start.1 * w + start.0] = true;
+    stack.push(start);
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (start.0, start.1, start.0, start.1);
+    let (mut sum_p, mut count_p) = (0.0_f32, 0_usize);
+    while let Some((cx, cy)) = stack.pop() {
+        min_x = min_x.min(cx);
+        min_y = min_y.min(cy);
+        max_x = max_x.max(cx);
+        max_y = max_y.max(cy);
+        sum_p += prob[cy * w + cx];
+        count_p += 1;
+        for (nx, ny) in [
+            (cx.wrapping_sub(1), cy),
+            (cx + 1, cy),
+            (cx, cy.wrapping_sub(1)),
+            (cx, cy + 1),
+        ] {
+            if nx < w && ny < h && !visited[ny * w + nx] && prob[ny * w + nx] >= threshold {
+                visited[ny * w + nx] = true;
+                stack.push((nx, ny));
+            }
+        }
+    }
+    let mean_p = if count_p > 0 {
+        sum_p / count_p as f32
+    } else {
+        0.0
+    };
+    ([min_x, min_y, max_x, max_y], mean_p)
+}
+
+/// Extract `(core_box, unclipped_box)` pairs from `DBNet` probability map using `thresh` + `box_thresh`.
 #[must_use]
-pub fn extract_boxes_from_prob_map(
+pub fn extract_raw_and_unclipped_boxes_from_prob_map(
     prob: &[f32],
     w: usize,
     h: usize,
     threshold: f32,
-) -> Vec<[usize; 4]> {
+) -> Vec<([usize; 4], [usize; 4])> {
     let expected = w.saturating_mul(h);
     if expected == 0 || prob.len() < expected {
         return Vec::new();
@@ -276,48 +343,33 @@ pub fn extract_boxes_from_prob_map(
 
     for y in 0..h {
         for x in 0..w {
-            let idx = y * w + x;
-            if visited[idx] || prob[idx] < threshold {
+            if visited[y * w + x] || prob[y * w + x] < threshold {
                 continue;
             }
-            visited[idx] = true;
-            stack.push((x, y));
-            let (mut min_x, mut min_y, mut max_x, mut max_y) = (x, y, x, y);
-            let mut sum_p = 0.0_f32;
-            let mut count_p = 0_usize;
-            while let Some((cx, cy)) = stack.pop() {
-                min_x = min_x.min(cx);
-                min_y = min_y.min(cy);
-                max_x = max_x.max(cx);
-                max_y = max_y.max(cy);
-                sum_p += prob[cy * w + cx];
-                count_p += 1;
-                for (nx, ny) in [
-                    (cx.wrapping_sub(1), cy),
-                    (cx + 1, cy),
-                    (cx, cy.wrapping_sub(1)),
-                    (cx, cy + 1),
-                ] {
-                    if nx < w && ny < h {
-                        let nidx = ny * w + nx;
-                        if !visited[nidx] && prob[nidx] >= threshold {
-                            visited[nidx] = true;
-                            stack.push((nx, ny));
-                        }
-                    }
-                }
-            }
-            let mean_p = if count_p > 0 {
-                sum_p / count_p as f32
-            } else {
-                0.0
-            };
+            let ([min_x, min_y, max_x, max_y], mean_p) =
+                flood_fill_prob_component(prob, &mut visited, &mut stack, w, h, (x, y), threshold);
             if max_x > min_x && max_y > min_y && mean_p >= box_thresh {
-                boxes.push(unclip_prob_box(min_x, min_y, max_x, max_y, w, h));
+                let core = [min_x, min_y, max_x + 1, max_y + 1];
+                let unclipped = unclip_prob_box(min_x, min_y, max_x, max_y, w, h);
+                boxes.push((core, unclipped));
             }
         }
     }
     boxes
+}
+
+/// Extract unclipped text line boxes from `DBNet` probability map using `thresh` + `box_thresh` mean score.
+#[must_use]
+pub fn extract_boxes_from_prob_map(
+    prob: &[f32],
+    w: usize,
+    h: usize,
+    threshold: f32,
+) -> Vec<[usize; 4]> {
+    extract_raw_and_unclipped_boxes_from_prob_map(prob, w, h, threshold)
+        .into_iter()
+        .map(|(_, unclipped)| unclipped)
+        .collect()
 }
 
 /// Prepared horizontal line chunk bounded by the recognition model's maximum sequence width.
@@ -325,80 +377,6 @@ pub fn extract_boxes_from_prob_map(
 pub struct RecLineChunk {
     pub image: RgbImage,
     pub clean_cut_before: bool,
-}
-
-fn auto_invert_if_dark_border(img: &mut RgbImage) {
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
-        return;
-    }
-    let (mut border_sum, mut border_cnt) = (0_u64, 0_u64);
-    for x in 0..w {
-        let p_top = img.get_pixel(x, 0).0;
-        let p_bot = img.get_pixel(x, h - 1).0;
-        border_sum += u64::from(p_top[0]) + u64::from(p_top[1]) + u64::from(p_top[2]);
-        border_sum += u64::from(p_bot[0]) + u64::from(p_bot[1]) + u64::from(p_bot[2]);
-        border_cnt += 6;
-    }
-    let border_luma = border_sum.checked_div(border_cnt).map_or(255, |v| v as u8);
-    if border_luma < 110 {
-        for px in img.pixels_mut() {
-            px.0[0] = 255_u8.saturating_sub(px.0[0]);
-            px.0[1] = 255_u8.saturating_sub(px.0[1]);
-            px.0[2] = 255_u8.saturating_sub(px.0[2]);
-        }
-    }
-}
-
-fn pad_chunk_rgb(src: &RgbImage, x0: u32, x1: u32, max_rec_width: u32) -> RgbImage {
-    let (src_w, h) = src.dimensions();
-    let max_w = max_rec_width.max(32);
-    let end_x = x1.min(src_w);
-    let raw_w = end_x.saturating_sub(x0).min(max_w);
-    let pad_w = raw_w.clamp(32, max_w);
-    let mut padded = RgbImage::from_pixel(pad_w, h, Rgb([255, 255, 255]));
-    for y in 0..h {
-        for x in 0..raw_w {
-            padded.put_pixel(x, y, *src.get_pixel(x0 + x, y));
-        }
-    }
-    padded
-}
-
-fn find_best_word_gap_x(img: &RgbImage, win_lo: u32, win_hi: u32, ideal_x: u32) -> Option<u32> {
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 || win_lo > win_hi {
-        return None;
-    }
-    let lo = win_lo.min(w - 1);
-    let hi = win_hi.max(lo).min(w - 1);
-    let mut best: Option<(u32, u32, u8)> = None;
-    for x in lo..=hi {
-        let bx0 = x.saturating_sub(1);
-        let bx1 = (x + 1).min(w - 1);
-        let (mut sum, mut cnt) = (0_u64, 0_u64);
-        for y in 0..h {
-            for bx in bx0..=bx1 {
-                let p = img.get_pixel(bx, y).0;
-                sum += u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]);
-                cnt += 3;
-            }
-        }
-        let mean_luma = sum.checked_div(cnt).map_or(0, |v| v as u8);
-        if mean_luma >= 235 {
-            let dist = x.abs_diff(ideal_x);
-            let better = match best {
-                None => true,
-                Some((b_dist, _, b_luma)) => {
-                    dist < b_dist || (dist == b_dist && mean_luma > b_luma)
-                }
-            };
-            if better {
-                best = Some((dist, x, mean_luma));
-            }
-        }
-    }
-    best.map(|(_, x, _)| x)
 }
 
 /// Resize a cropped text line to `rec_height` and split into chunks guaranteed `<= max_rec_width`.
@@ -415,8 +393,9 @@ pub fn prepare_rec_chunks(
     let mut resized = line_crop
         .resize_exact(scaled_w, rec_height, FilterType::CatmullRom)
         .to_rgb8();
-    // Auto-invert once across the full line so light-on-dark badges stay uniform across chunks.
+    // Auto-invert once across the full line using interior bands, then normalize P90 paper white.
     auto_invert_if_dark_border(&mut resized);
+    normalize_rec_crop_p90(&mut resized);
 
     if scaled_w <= max_w {
         return vec![RecLineChunk {
@@ -616,6 +595,23 @@ impl OcrRuntimeSession {
         skew_deg: f32,
         media_box: PdfRect,
     ) -> ZunResult<Vec<OcrTextBlock>> {
+        self.infer_tile_with_lines(page_img, tile, rot_deg, skew_deg, media_box, None)
+    }
+
+    /// Run inference across one sliding tile, clamping detection unclip boxes to `raster_lines`
+    /// and computing separate `rec_crop_box`, `tight_bbox_pt`, `angle_deg`, and `word_boxes_pt`.
+    pub fn infer_tile_with_lines(
+        &mut self,
+        page_img: &DynamicImage,
+        tile: TileWindow,
+        rot_deg: u16,
+        skew_deg: f32,
+        media_box: PdfRect,
+        raster_lines: Option<&RasterLinesPx>,
+    ) -> ZunResult<Vec<OcrTextBlock>> {
+        if tile.width == 0 || tile.height == 0 {
+            return Ok(Vec::new());
+        }
         let crop = page_img.crop_imm(tile.x, tile.y, tile.width, tile.height);
         let (det_w, det_h) = compute_det_target_size(tile.width, tile.height, 1280);
         let det_rgb = if det_w == tile.width && det_h == tile.height {
@@ -645,46 +641,113 @@ impl OcrRuntimeSession {
             )));
         }
 
-        let raw_boxes =
-            extract_boxes_from_prob_map(prob_slice, det_w as usize, det_h as usize, 0.25);
+        let raw_pairs = extract_raw_and_unclipped_boxes_from_prob_map(
+            prob_slice,
+            det_w as usize,
+            det_h as usize,
+            0.25,
+        );
         drop(det_out);
         let scale_x = tile.width as f32 / det_w as f32;
         let scale_y = tile.height as f32 / det_h as f32;
-        let img_w = page_img.width().max(1) as f32;
-        let img_h = page_img.height().max(1) as f32;
-
         let mut out_blocks = Vec::new();
-        for b in raw_boxes {
-            let px0 = tile.x + ((b[0] as f32 * scale_x) as u32).saturating_sub(2);
-            let py0 = tile.y + ((b[1] as f32 * scale_y) as u32).saturating_sub(2);
-            let px1 = (tile.x + ((b[2] as f32 * scale_x).ceil() as u32) + 2).min(page_img.width());
-            let py1 = (tile.y + ((b[3] as f32 * scale_y).ceil() as u32) + 2).min(page_img.height());
-            let cw = px1.saturating_sub(px0);
-            let ch = py1.saturating_sub(py0);
-            if cw < 4 || ch < 4 {
-                continue;
-            }
-            let line_crop = page_img.crop_imm(px0, py0, cw, ch);
-            let (text, conf) = self.recognize_line(&line_crop)?;
-            if text.is_empty() || conf < 0.30 {
-                continue;
-            }
 
-            let bbox_pt = map_oriented_px_to_media_pt(
-                [px0 as f32, py0 as f32, px1 as f32, py1 as f32],
-                img_w,
-                img_h,
+        for (core_b, unclipped_b) in raw_pairs {
+            if let Some(block) = self.build_ocr_block_from_box(
+                page_img,
+                tile,
+                (scale_x, scale_y),
+                (core_b, unclipped_b),
                 rot_deg,
                 skew_deg,
                 media_box,
-            );
-            out_blocks.push(OcrTextBlock {
-                text,
-                bbox_pt,
-                confidence: conf,
-            });
+                raster_lines,
+            )? {
+                out_blocks.push(block);
+            }
         }
         Ok(out_blocks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_ocr_block_from_box(
+        &mut self,
+        page_img: &DynamicImage,
+        tile: TileWindow,
+        scale: (f32, f32),
+        boxes: ([usize; 4], [usize; 4]),
+        rot_deg: u16,
+        skew_deg: f32,
+        media_box: PdfRect,
+        raster_lines: Option<&RasterLinesPx>,
+    ) -> ZunResult<Option<OcrTextBlock>> {
+        let (scale_x, scale_y) = scale;
+        let (core_b, unclipped_b) = boxes;
+        let page_w = page_img.width();
+        let page_h = page_img.height();
+
+        let core_px = [
+            tile.x as f32 + core_b[0] as f32 * scale_x,
+            tile.y as f32 + core_b[1] as f32 * scale_y,
+            (tile.x as f32 + core_b[2] as f32 * scale_x).min(page_w as f32),
+            (tile.y as f32 + core_b[3] as f32 * scale_y).min(page_h as f32),
+        ];
+        let raw_unclipped = [
+            (tile.x as f32 + unclipped_b[0] as f32 * scale_x - 2.0).max(0.0),
+            (tile.y as f32 + unclipped_b[1] as f32 * scale_y - 2.0).max(0.0),
+            (tile.x as f32 + unclipped_b[2] as f32 * scale_x + 2.0).min(page_w as f32),
+            (tile.y as f32 + unclipped_b[3] as f32 * scale_y + 2.0).min(page_h as f32),
+        ];
+        let clamped_px = match raster_lines {
+            Some(lines) => clamp_unclipped_box_to_lines(raw_unclipped, core_px, lines),
+            None => raw_unclipped,
+        };
+
+        let det_box = [
+            (clamped_px[0].floor().max(0.0) as u32).min(page_w),
+            (clamped_px[1].floor().max(0.0) as u32).min(page_h),
+            (clamped_px[2].ceil().max(0.0) as u32).min(page_w),
+            (clamped_px[3].ceil().max(0.0) as u32).min(page_h),
+        ];
+        let cw = det_box[2].saturating_sub(det_box[0]);
+        let ch = det_box[3].saturating_sub(det_box[1]);
+        if cw < 4 || ch < 4 {
+            return Ok(None);
+        }
+
+        let rec_box = compute_rec_crop_box(det_box, page_w, page_h, raster_lines);
+        let rec_crop = page_img.crop_imm(
+            rec_box[0],
+            rec_box[1],
+            rec_box[2].saturating_sub(rec_box[0]).max(1),
+            rec_box[3].saturating_sub(rec_box[1]).max(1),
+        );
+        let (text, conf) = self.recognize_line(&rec_crop)?;
+        if text.is_empty() || conf < 0.30 {
+            return Ok(None);
+        }
+
+        let det_rgb = page_img.crop_imm(det_box[0], det_box[1], cw, ch).to_rgb8();
+        let (tight_bounds_px, words_px) =
+            extract_tight_ink_and_word_boxes(&det_rgb, (det_box[0], det_box[1]));
+
+        let img_w = page_w.max(1) as f32;
+        let img_h = page_h.max(1) as f32;
+        let to_pt = |bx: [f32; 4]| {
+            map_oriented_px_to_media_pt(bx, img_w, img_h, rot_deg, skew_deg, media_box)
+        };
+        let bbox_pt = to_pt(det_box.map(|v| v as f32));
+        let tight_pt = to_pt(tight_bounds_px);
+        let word_boxes_pt = words_px.into_iter().map(to_pt).collect();
+
+        Ok(Some(OcrTextBlock {
+            text,
+            bbox_pt,
+            confidence: conf,
+            angle_deg: normalized_skew_angle_deg(skew_deg),
+            tight_bbox_pt: Some(tight_pt),
+            word_boxes_pt,
+        }))
     }
 }
 
@@ -703,4 +766,27 @@ pub fn infer_tile_onnx(
         0.0,
         PdfRect::new(0.0, 0.0, page_width_pt, page_height_pt),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ort_env_failure_does_not_poison_future_retries() {
+        static TEST_ENV: OnceLock<Environment> = OnceLock::new();
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+        let err1 = ensure_ort_with(&TEST_ENV, &TEST_LOCK, || None)
+            .expect_err("missing ORT should fail initially");
+        assert!(err1.to_string().contains("Chưa cài gói OCR"));
+
+        let missing_path = PathBuf::from("nonexistent_retry_ort_wave2.dll");
+        let err2 = ensure_ort_with(&TEST_ENV, &TEST_LOCK, || Some(missing_path.clone()))
+            .expect_err("retry with new path must re-attempt instead of returning cached error");
+        assert!(
+            err2.to_string().contains("nonexistent_retry_ort_wave2.dll"),
+            "expected fresh load attempt error, got: {err2}"
+        );
+    }
 }

@@ -2,10 +2,13 @@
 
 use pdfium_render::prelude::*;
 use unicode_normalization::UnicodeNormalization;
-use zunpdf_core::{EditableTextBlock, PdfRect, TextEditCommit, ZunError, ZunResult};
+use zunpdf_core::{
+    EditableTextBlock, PdfRect, TableLineSegments, TextEditCommit, ZunError, ZunResult,
+};
 
 use crate::legacy_vn::{decode_legacy_vn_str, detect_legacy_vn_font};
 use crate::text::{to_core_rect, union_rects};
+use crate::vector_rules::{clamp_bounds_against_ruling_walls, segment_crosses_vertical_wall};
 
 pub(crate) struct ObjTextPiece {
     pub obj_idx: u32,
@@ -137,8 +140,15 @@ pub(crate) fn extract_text_pieces(page: &PdfPage<'_>) -> Vec<ObjTextPiece> {
     pieces
 }
 
-fn can_join_line(line: &LineCluster, piece: &ObjTextPiece) -> bool {
+fn color_close(a: [u8; 3], b: [u8; 3]) -> bool {
+    (i16::from(a[0]) - i16::from(b[0])).abs() <= 24
+        && (i16::from(a[1]) - i16::from(b[1])).abs() <= 24
+        && (i16::from(a[2]) - i16::from(b[2])).abs() <= 24
+}
+
+fn can_join_line(line: &LineCluster, piece: &ObjTextPiece, vertical_walls: &[PdfRect]) -> bool {
     let first = &line.2[0];
+    let last = line.2.last().unwrap_or(first);
     let ratio = piece.font_size_pt / first.font_size_pt.max(1.0);
     let max_sz = first.font_size_pt.max(piece.font_size_pt);
     let line_min = line
@@ -156,11 +166,19 @@ fn can_join_line(line: &LineCluster, piece: &ObjTextPiece) -> bool {
     first.is_invisible == piece.is_invisible
         && angle_diff_deg(first.angle_deg, piece.angle_deg) <= 5.0
         && (0.78..=1.28).contains(&ratio)
+        && first.style[0] == piece.style[0]
+        && first.style[1] == piece.style[1]
+        && first.style[3] == piece.style[3]
+        && color_close(first.rgb, piece.rgb)
         && (piece.baseline_y - line.1).abs() <= max_sz * 0.45
         && along_ok
+        && !segment_crosses_vertical_wall(last.rect, piece.rect, vertical_walls)
 }
 
-pub(crate) fn cluster_lines(mut pieces: Vec<ObjTextPiece>) -> Vec<LineCluster> {
+pub(crate) fn cluster_lines(
+    mut pieces: Vec<ObjTextPiece>,
+    vertical_walls: &[PdfRect],
+) -> Vec<LineCluster> {
     pieces.sort_by(|a, b| {
         a.along_pos
             .total_cmp(&b.along_pos)
@@ -168,7 +186,10 @@ pub(crate) fn cluster_lines(mut pieces: Vec<ObjTextPiece>) -> Vec<LineCluster> {
     });
     let mut lines: Vec<LineCluster> = Vec::new();
     for p in pieces {
-        if let Some(l) = lines.iter_mut().find(|l| can_join_line(l, &p)) {
+        if let Some(l) = lines
+            .iter_mut()
+            .find(|l| can_join_line(l, &p, vertical_walls))
+        {
             l.0 = union_rects(&[l.0, p.rect]).unwrap_or(l.0);
             l.2.push(p);
         } else {
@@ -182,22 +203,36 @@ pub(crate) fn cluster_lines(mut pieces: Vec<ObjTextPiece>) -> Vec<LineCluster> {
 }
 
 pub(crate) fn join_line_text(pieces: &[ObjTextPiece]) -> String {
-    let (mut out, mut prev_end, mut prev_ws) = (String::new(), None::<f32>, false);
+    let (mut out, mut prev_end, mut prev_ws_count) = (String::new(), None::<f32>, 0usize);
     for p in pieces {
-        let starts_ws = p.text.chars().next().is_some_and(char::is_whitespace);
-        let ends_ws = p.text.chars().next_back().is_some_and(char::is_whitespace);
+        let lead_ws = p.text.chars().take_while(|c| c.is_whitespace()).count();
+        let trail_ws = p
+            .text
+            .chars()
+            .rev()
+            .take_while(|c| c.is_whitespace())
+            .count();
         let t = p.text.trim();
         if t.is_empty() {
-            prev_ws |= starts_ws || ends_ws;
+            prev_ws_count = prev_ws_count.saturating_add(p.text.chars().count().max(1));
             continue;
         }
-        let gap_space = prev_end.is_some_and(|pe| p.along_pos - pe > p.font_size_pt * 0.16);
-        if !out.is_empty() && !out.ends_with(' ') && (prev_ws || starts_ws || gap_space) {
-            out.push(' ');
+        let gap = prev_end.map_or(0.0, |pe| p.along_pos - pe);
+        if !out.is_empty() && !out.ends_with(' ') {
+            let explicit_ws = prev_ws_count.saturating_add(lead_ws);
+            let gap_spaces = if gap > p.font_size_pt * 0.45 {
+                ((gap / (p.font_size_pt.max(4.0) * 0.28)).round() as usize).clamp(1, 8)
+            } else {
+                usize::from(gap > p.font_size_pt * 0.16 || explicit_ws > 0)
+            };
+            let n_spaces = explicit_ws.max(gap_spaces).clamp(0, 8);
+            for _ in 0..n_spaces {
+                out.push(' ');
+            }
         }
         out.push_str(t);
         prev_end = Some(p.along_end);
-        prev_ws = ends_ws;
+        prev_ws_count = trail_ws;
     }
     out
 }
@@ -225,6 +260,7 @@ fn can_join_paragraph(para: &ParagraphCluster, line: &LineCluster) -> bool {
         && pf.style[0] == cf.style[0]
         && pf.style[1] == cf.style[1]
         && pf.style[3] == cf.style[3]
+        && color_close(pf.rgb, cf.rgb)
         && (sz * 0.65..=sz * 1.85).contains(&gap_y)
         && aligned
 }
@@ -250,7 +286,11 @@ pub(crate) fn cluster_paragraphs(mut lines: Vec<LineCluster>) -> Vec<ParagraphCl
     paras
 }
 
-pub(crate) fn compute_collision_bounds(blocks: &mut [EditableTextBlock], page_box: PdfRect) {
+pub(crate) fn compute_collision_bounds(
+    blocks: &mut [EditableTextBlock],
+    page_box: PdfRect,
+    ruling_lines: Option<&TableLineSegments>,
+) {
     let rects: Vec<PdfRect> = blocks.iter().map(|b| b.rect).collect();
     for (i, blk) in blocks.iter_mut().enumerate() {
         let max_r = rects
@@ -282,6 +322,14 @@ pub(crate) fn compute_collision_bounds(blocks: &mut [EditableTextBlock], page_bo
             )
             .min(blk.rect.bottom);
         (blk.max_right_pt, blk.max_bottom_pt) = (max_r, max_b);
+        if let Some(lines) = ruling_lines {
+            clamp_bounds_against_ruling_walls(
+                blk.rect,
+                &mut blk.max_right_pt,
+                &mut blk.max_bottom_pt,
+                lines,
+            );
+        }
     }
 }
 
@@ -297,6 +345,52 @@ fn measure_line_width(doc: &PdfDocument<'_>, text: &str, font: PdfFontToken, sz:
         )
 }
 
+fn tokenize_preserving_spaces(para: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let bytes = para.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ws_start = i;
+        while i < bytes.len() && para[i..].chars().next().is_some_and(char::is_whitespace) {
+            i += para[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        let word_start = i;
+        while i < bytes.len() && para[i..].chars().next().is_some_and(|c| !c.is_whitespace()) {
+            i += para[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        if i > word_start {
+            out.push((&para[ws_start..word_start], &para[word_start..i]));
+        }
+    }
+    out
+}
+
+fn push_wrapped_word(
+    doc: &PdfDocument<'_>,
+    word: &str,
+    font: PdfFontToken,
+    sz: f32,
+    max_w: f32,
+    lines: &mut Vec<(String, f32)>,
+) -> String {
+    if measure_line_width(doc, word, font, sz) <= max_w {
+        return word.to_string();
+    }
+    let mut chunk = String::new();
+    for ch in word.chars() {
+        let mut cand = chunk.clone();
+        cand.push(ch);
+        if measure_line_width(doc, &cand, font, sz) <= max_w || chunk.is_empty() {
+            chunk = cand;
+        } else {
+            let w = measure_line_width(doc, &chunk, font, sz);
+            lines.push((std::mem::take(&mut chunk), w));
+            chunk.push(ch);
+        }
+    }
+    chunk
+}
+
 fn wrap_paragraph(
     doc: &PdfDocument<'_>,
     para: &str,
@@ -309,18 +403,19 @@ fn wrap_paragraph(
         return vec![(String::new(), 0.0)];
     }
     let (mut lines, mut cur) = (Vec::new(), String::new());
-    for word in trimmed.split_whitespace() {
-        let cand = if cur.is_empty() {
-            word.to_string()
-        } else {
-            format!("{cur} {word}")
-        };
-        if measure_line_width(doc, &cand, font, sz) <= max_w || cur.is_empty() {
+    for (ws, word) in tokenize_preserving_spaces(trimmed) {
+        if cur.is_empty() {
+            cur = push_wrapped_word(doc, word, font, sz, max_w, &mut lines);
+            continue;
+        }
+        let sep = if ws.is_empty() { " " } else { ws };
+        let cand = format!("{cur}{sep}{word}");
+        if measure_line_width(doc, &cand, font, sz) <= max_w {
             cur = cand;
         } else {
             let w = measure_line_width(doc, &cur, font, sz);
             lines.push((std::mem::take(&mut cur), w));
-            cur = word.to_string();
+            cur = push_wrapped_word(doc, word, font, sz, max_w, &mut lines);
         }
     }
     if !cur.is_empty() {
@@ -361,18 +456,27 @@ pub(crate) fn layout_wrapped_text(
     } else {
         (
             (commit.max_right_pt - commit.orig_rect.left)
-                .max(commit.orig_rect.width())
-                .max(24.0),
+                .max(
+                    commit
+                        .orig_rect
+                        .width()
+                        .min(commit.max_right_pt - commit.orig_rect.left),
+                )
+                .max(12.0),
             (commit.orig_rect.top - commit.max_bottom_pt)
                 .max(commit.orig_rect.height())
                 .max(commit.font_size_pt * 1.25),
         )
     };
+    let mut last_layout = WrappedLayout {
+        lines: Vec::new(),
+        font_size_pt: commit.font_size_pt.max(4.0),
+        line_height_pt: commit.font_size_pt.max(4.0) * 1.22,
+        max_line_width_pt: 0.0,
+    };
     for scale in [1.0_f32, 0.96, 0.92, 0.88, 0.85] {
-        let (sz, lh) = (
-            (commit.font_size_pt * scale).max(4.0),
-            (commit.font_size_pt * scale).max(4.0) * 1.22,
-        );
+        let sz = (commit.font_size_pt * scale).max(4.0);
+        let lh = sz * 1.22;
         let (mut lines, mut max_w) = (Vec::new(), 0.0_f32);
         for para in trimmed.split('\n') {
             for (line, w) in wrap_paragraph(doc, para, font, sz, avail_w) {
@@ -380,16 +484,17 @@ pub(crate) fn layout_wrapped_text(
                 lines.push(line);
             }
         }
-        if (lines.len().max(1) as f32) * lh <= avail_h + 1.0 || (scale - 0.85).abs() < 1e-3 {
-            return WrappedLayout {
-                lines,
-                font_size_pt: sz,
-                line_height_pt: lh,
-                max_line_width_pt: max_w,
-            };
+        last_layout = WrappedLayout {
+            lines,
+            font_size_pt: sz,
+            line_height_pt: lh,
+            max_line_width_pt: max_w,
+        };
+        if (last_layout.lines.len().max(1) as f32) * lh <= avail_h + 1.0 {
+            return last_layout;
         }
     }
-    unreachable!()
+    last_layout
 }
 
 pub(crate) fn measure_first_line_visual_top(

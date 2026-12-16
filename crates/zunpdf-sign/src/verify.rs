@@ -4,15 +4,18 @@ use std::path::Path;
 
 use sha2::{Digest as _, Sha256};
 use underskrift::SignatureVerifier;
-use underskrift::trust::TrustStoreSet;
-use underskrift::verify::{CryptoValidity, SignatureType};
+use underskrift::trust::{TrustStore, build_chain_from_pool, trust_anchor_subjects};
+use underskrift::verify::{CertValidity, CryptoValidity, SignatureType};
 use underskrift::{DigestAlgorithm, SignatureAlgorithm};
 use x509_cert::Certificate;
 use x509_cert::der::Decode as _;
 use zunpdf_core::{
-    SignatureClass, SignatureVerificationReport, VerifiedSignatureEntry, ZunError, ZunResult,
+    SignatureClass, SignatureTrustLevel, SignatureVerificationReport, VerifiedSignatureEntry,
+    ZunError, ZunResult,
 };
 use zunpdf_struct::inspect_structure_bytes;
+
+use crate::win_trust::build_trust_store_set;
 
 /// Detect signature and digest algorithm from a DER-encoded X.509 certificate.
 pub(crate) fn detect_alg_from_cert(cert_der: &[u8]) -> (DigestAlgorithm, SignatureAlgorithm) {
@@ -55,11 +58,37 @@ pub(crate) fn extract_cert_names(cert_der: &[u8]) -> (String, String, String, St
     (subject, issuer, valid_to, thumbprint)
 }
 
+fn split_dn_components(dn: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in dn.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if !in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                parts.push(std::mem::take(&mut cur));
+            }
+            other => cur.push(other),
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
 pub(crate) fn pick_cn(dn: &str) -> String {
-    for part in dn.split(',') {
+    for part in split_dn_components(dn) {
         let trimmed = part.trim();
-        if let Some(rest) = trimmed.strip_prefix("CN=") {
-            return rest.trim().to_string();
+        if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("CN=") {
+            return trimmed[3..].trim().to_string();
         }
     }
     dn.trim().to_string()
@@ -116,8 +145,137 @@ fn friendly_alg_name(oid: Option<&str>, sig_type: &SignatureType) -> (String, bo
     (label.to_string(), is_sha1)
 }
 
+fn push_unique_subject(out: &mut Vec<String>, label: &str) {
+    let trimmed = label.trim();
+    if !trimmed.is_empty() && out.last().is_none_or(|prev| prev != trimmed) {
+        out.push(trimmed.to_string());
+    }
+}
+
+fn try_bridge_with_windows_ca(
+    signer_der: Option<&[u8]>,
+    embedded_der: &[Vec<u8>],
+    ca_intermediates: &[Certificate],
+    sig_store: Option<&TrustStore>,
+    validation_time: Option<der::DateTime>,
+) -> Option<(Vec<Certificate>, String)> {
+    let store = sig_store?;
+    let signer = Certificate::from_der(signer_der?).ok()?;
+    let mut pool: Vec<Certificate> = embedded_der
+        .iter()
+        .filter_map(|d| Certificate::from_der(d).ok())
+        .collect();
+    pool.extend(ca_intermediates.iter().cloned());
+    let anchor_subjects = trust_anchor_subjects(store);
+    let chain = build_chain_from_pool(&signer, &pool, &anchor_subjects, None).ok()?;
+    let anchor = store.verify_chain(&chain, validation_time).ok()?;
+    let anchor_name = anchor.tbs_certificate.subject.to_string();
+    Some((chain, anchor_name))
+}
+
+fn collect_chain_subjects(
+    signer_der: Option<&[u8]>,
+    embedded_der: &[Vec<u8>],
+    bridged_chain: Option<&[Certificate]>,
+    trust_anchor: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(chain) = bridged_chain {
+        for cert in chain {
+            let label = pick_cn(&cert.tbs_certificate.subject.to_string());
+            push_unique_subject(&mut out, &label);
+        }
+    } else {
+        if let Some(der) = signer_der {
+            let (subj, _, _, _) = extract_cert_names(der);
+            push_unique_subject(&mut out, &subj);
+        }
+        for der in embedded_der {
+            let (subj, _, _, _) = extract_cert_names(der);
+            push_unique_subject(&mut out, &subj);
+        }
+    }
+    if let Some(anchor) = trust_anchor {
+        push_unique_subject(&mut out, &pick_cn(anchor));
+    }
+    out
+}
+
+fn parse_rfc3339_to_der_time(rfc3339: Option<&str>) -> Option<der::DateTime> {
+    let s = rfc3339?;
+    if s.len() < 19 {
+        return None;
+    }
+    der::DateTime::new(
+        s[0..4].parse().ok()?,
+        s[5..7].parse().ok()?,
+        s[8..10].parse().ok()?,
+        s[11..13].parse().ok()?,
+        s[14..16].parse().ok()?,
+        s[17..19].parse().ok()?,
+    )
+    .ok()
+}
+
+fn resolve_chain_trust(
+    sig: &underskrift::verify::SignatureVerificationResult,
+    integrity_valid: bool,
+    sig_store: Option<&TrustStore>,
+    ca_intermediates: &[Certificate],
+) -> (
+    SignatureTrustLevel,
+    Option<Vec<Certificate>>,
+    Option<String>,
+) {
+    if !integrity_valid || !sig.covers_whole_document {
+        return (
+            SignatureTrustLevel::TamperedOrPartial,
+            None,
+            sig.trust_anchor.clone(),
+        );
+    }
+    let cert_time_or_revocation_bad = matches!(
+        sig.certificate_validity,
+        CertValidity::Expired | CertValidity::NotYetValid | CertValidity::Revoked(_)
+    );
+    if cert_time_or_revocation_bad {
+        return (SignatureTrustLevel::ValidSignatureUntrustedCa, None, None);
+    }
+    if sig.chain_trusted {
+        return (
+            SignatureTrustLevel::VerifiedTrusted,
+            None,
+            sig.trust_anchor.clone(),
+        );
+    }
+    let can_bridge = !ca_intermediates.is_empty()
+        && matches!(
+            sig.certificate_validity,
+            CertValidity::ChainIncomplete | CertValidity::UntrustedRoot
+        );
+    let val_time = sig.validation_time_used.map(|dt| dt.to_rfc3339());
+    if can_bridge
+        && let Some((chain, anchor)) = try_bridge_with_windows_ca(
+            sig.signer_cert_der.as_deref(),
+            &sig.chain_certs_der,
+            ca_intermediates,
+            sig_store,
+            parse_rfc3339_to_der_time(val_time.as_deref()),
+        )
+    {
+        return (
+            SignatureTrustLevel::VerifiedTrusted,
+            Some(chain),
+            Some(anchor),
+        );
+    }
+    (SignatureTrustLevel::ValidSignatureUntrustedCa, None, None)
+}
+
 fn build_verified_entry(
     sig: &underskrift::verify::SignatureVerificationResult,
+    sig_store: Option<&TrustStore>,
+    ca_intermediates: &[Certificate],
 ) -> VerifiedSignatureEntry {
     let (cert_subject, cert_issuer, _, _) = sig
         .signer_cert_der
@@ -127,6 +285,8 @@ fn build_verified_entry(
         .signer_name
         .clone()
         .filter(|s| !s.trim().is_empty())
+        .map(|s| pick_cn(&s))
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
             if cert_subject.is_empty() {
                 "Người ký số".to_string()
@@ -146,6 +306,23 @@ fn build_verified_entry(
         .or_else(|| sig.cms_signing_time.map(|dt| dt.to_rfc3339()))
         .or_else(|| sig.signing_time.clone());
 
+    let (trust_level, bridged_chain, trust_anchor) =
+        resolve_chain_trust(sig, integrity_valid, sig_store, ca_intermediates);
+
+    let has_tsa_timestamp = is_ts
+        || sig.timestamp_token_der.is_some()
+        || sig
+            .timestamp_time
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+
+    let chain_subjects = collect_chain_subjects(
+        sig.signer_cert_der.as_deref(),
+        &sig.chain_certs_der,
+        bridged_chain.as_deref(),
+        trust_anchor.as_deref(),
+    );
+
     VerifiedSignatureEntry {
         field_name: sig.field_name.clone(),
         class: map_sig_class(&sig.signature_type, oid),
@@ -159,29 +336,36 @@ fn build_verified_entry(
         is_usage_rights_only: false,
         legacy_sha1_warning: is_sha1,
         summary_note: sig.summary.clone(),
+        trust_level,
+        chain_subjects,
+        has_tsa_timestamp,
     }
 }
 
-/// Verify all digital signatures and separate informational `/UR3` usage-rights entries cleanly.
-///
-/// Validates CMS and signature cryptographic integrity in offline mode
-/// (`TrustStoreSet::new()` without an external root trust store or online revocation lookup).
-pub fn verify_pdf_signatures(path: &Path) -> ZunResult<SignatureVerificationReport> {
-    let pdf_bytes = std::fs::read(path)?;
-    let label = path.display().to_string();
-    let structural = inspect_structure_bytes(&pdf_bytes, &label, &[]).ok();
+/// Verify all digital signatures inside raw PDF bytes against the Windows System Root CA store.
+pub fn verify_pdf_signatures_bytes(
+    pdf_bytes: &[u8],
+    label: &str,
+    extra_roots_der: &[Vec<u8>],
+) -> ZunResult<SignatureVerificationReport> {
+    let structural = inspect_structure_bytes(pdf_bytes, label, &[]).ok();
     let has_ur3 = structural.as_ref().is_some_and(|s| {
         s.signatures
             .iter()
             .any(|cls| matches!(cls, SignatureClass::UsageRightsUr3))
     });
 
-    let trust = TrustStoreSet::new();
+    let (trust, ca_intermediates) = build_trust_store_set(extra_roots_der)?;
     let verifier = SignatureVerifier::new(&trust);
     let mut entries = Vec::new();
 
-    match verifier.verify_pdf(&pdf_bytes) {
-        Ok(report) => entries.extend(report.signatures.iter().map(build_verified_entry)),
+    match verifier.verify_pdf(pdf_bytes) {
+        Ok(report) => entries.extend(
+            report
+                .signatures
+                .iter()
+                .map(|sig| build_verified_entry(sig, trust.sig(), &ca_intermediates)),
+        ),
         Err(err) => {
             let Some(st) = &structural else {
                 return Err(ZunError::InvalidArgument(format!(
@@ -203,6 +387,9 @@ pub fn verify_pdf_signatures(path: &Path) -> ZunResult<SignatureVerificationRepo
                         is_usage_rights_only: false,
                         legacy_sha1_warning: matches!(cls, SignatureClass::LegacyPkcs1 { .. }),
                         summary_note: err.to_string(),
+                        trust_level: SignatureTrustLevel::Unknown,
+                        chain_subjects: Vec::new(),
+                        has_tsa_timestamp: matches!(cls, SignatureClass::DocTimestamp),
                     });
                 }
             }
@@ -224,12 +411,17 @@ pub fn verify_pdf_signatures(path: &Path) -> ZunResult<SignatureVerificationRepo
             legacy_sha1_warning: false,
             summary_note: "Quyền mở rộng điền mẫu trên trình đọc, không phải chữ ký pháp lý."
                 .to_string(),
+            trust_level: SignatureTrustLevel::Unknown,
+            chain_subjects: Vec::new(),
+            has_tsa_timestamp: false,
         });
     }
 
     let crypto_entries: Vec<&VerifiedSignatureEntry> =
         entries.iter().filter(|e| !e.is_usage_rights_only).collect();
-    let has_tampered = crypto_entries.iter().any(|e| !e.integrity_valid);
+    let has_tampered = crypto_entries.iter().any(|e| {
+        !e.integrity_valid || matches!(e.trust_level, SignatureTrustLevel::TamperedOrPartial)
+    });
     let has_legacy_sha1 = crypto_entries.iter().any(|e| e.legacy_sha1_warning);
     let all_cryptographic_valid = !crypto_entries.is_empty() && !has_tampered;
 
@@ -240,6 +432,21 @@ pub fn verify_pdf_signatures(path: &Path) -> ZunResult<SignatureVerificationRepo
         has_tampered,
         entries,
     })
+}
+
+/// Verify all digital signatures against the Windows System Root CA store (plus any extra roots).
+pub fn verify_with_extra_roots(
+    path: &Path,
+    extra_roots_der: &[Vec<u8>],
+) -> ZunResult<SignatureVerificationReport> {
+    let pdf_bytes = std::fs::read(path)?;
+    let label = path.display().to_string();
+    verify_pdf_signatures_bytes(&pdf_bytes, &label, extra_roots_der)
+}
+
+/// Verify all digital signatures against the Windows System Root CA store and separate `/UR3`.
+pub fn verify_pdf_signatures(path: &Path) -> ZunResult<SignatureVerificationReport> {
+    verify_with_extra_roots(path, &[])
 }
 
 #[cfg(test)]

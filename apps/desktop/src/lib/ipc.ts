@@ -252,6 +252,13 @@ export async function setTrayWarmPreference(enabled: boolean): Promise<void> {
   }
 }
 
+export async function mergeDocuments(inputs: string[], output: string): Promise<void> {
+  if (!IS_TAURI_BRIDGE || inputs.some((p) => p.startsWith('preview://')) || output.startsWith('preview://')) {
+    return;
+  }
+  await invoke('merge_documents', { inputs, output });
+}
+
 export async function mergeDocumentsInteractive(): Promise<string | null> {
   if (!IS_TAURI_BRIDGE) return null;
   const { open, save } = await import('@tauri-apps/plugin-dialog');

@@ -36,13 +36,15 @@
     if (!prompt || busy) return;
     const tabId = prompt.tabId;
     const shouldCloseWin = Boolean(prompt.closeWindowAfter);
+    const shouldQuitApp = Boolean(prompt.quitAppAfter);
     busy = true;
     try {
       await studio.setActiveTab(tabId);
       const ok = await studio.saveActiveDoc();
       if (ok) {
         await studio.closeTab(tabId, true);
-        if (shouldCloseWin) await closeMainWindow();
+        if (shouldQuitApp) await studio.handleTrayRequestQuit();
+        else if (shouldCloseWin) await closeMainWindow();
       }
     } finally {
       busy = false;
@@ -53,21 +55,33 @@
     if (!prompt || busy) return;
     const tabId = prompt.tabId;
     const shouldCloseWin = Boolean(prompt.closeWindowAfter);
+    const shouldQuitApp = Boolean(prompt.quitAppAfter);
     busy = true;
     try {
       await studio.closeTab(tabId, true);
-      if (shouldCloseWin) await closeMainWindow();
+      if (shouldQuitApp) await studio.handleTrayRequestQuit();
+      else if (shouldCloseWin) await closeMainWindow();
     } finally {
       busy = false;
     }
   }
 
+  async function finishCloseAfterSave(tabId: string, shouldCloseWin: boolean, shouldQuitApp: boolean): Promise<void> {
+    await studio.closeTab(tabId, true);
+    if (shouldQuitApp) await studio.handleTrayRequestQuit();
+    else if (shouldCloseWin) await closeMainWindow();
+  }
+
   async function handleSaveSignedCopy(): Promise<void> {
     if (!prompt || busy) return;
+    const { tabId, closeWindowAfter, quitAppAfter } = prompt;
     busy = true;
     try {
-      await studio.setActiveTab(prompt.tabId);
-      await studio.saveActiveDocAs();
+      await studio.setActiveTab(tabId);
+      const ok = await studio.saveActiveDocAs();
+      if (ok && (closeWindowAfter || quitAppAfter)) {
+        await finishCloseAfterSave(tabId, Boolean(closeWindowAfter), Boolean(quitAppAfter));
+      }
     } finally {
       busy = false;
     }
@@ -75,10 +89,14 @@
 
   async function handleOverwriteSigned(): Promise<void> {
     if (!prompt || busy) return;
+    const { tabId, closeWindowAfter, quitAppAfter } = prompt;
     busy = true;
     try {
-      await studio.setActiveTab(prompt.tabId);
-      await studio.saveActiveDoc(true);
+      await studio.setActiveTab(tabId);
+      const ok = await studio.saveActiveDoc(true);
+      if (ok && (closeWindowAfter || quitAppAfter)) {
+        await finishCloseAfterSave(tabId, Boolean(closeWindowAfter), Boolean(quitAppAfter));
+      }
     } finally {
       busy = false;
     }

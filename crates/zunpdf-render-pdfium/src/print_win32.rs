@@ -7,15 +7,16 @@ use std::ptr::{null, null_mut};
 
 use image::{RgbaImage, imageops};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDCW, DIB_RGB_COLORS, DeleteDC, GetDeviceCaps,
-    HORZRES, RGBQUAD, SRCCOPY, StretchDIBits, VERTRES,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDCW, DEVMODEW, DIB_RGB_COLORS, DM_COPIES,
+    DM_DUPLEX, DM_IN_BUFFER, DM_OUT_BUFFER, DMDUP_HORIZONTAL, DMDUP_SIMPLEX, DMDUP_VERTICAL,
+    DeleteDC, GetDeviceCaps, HORZRES, RGBQUAD, SRCCOPY, StretchDIBits, VERTRES,
 };
 use windows_sys::Win32::Graphics::Printing::{
-    EnumPrintersW, GetDefaultPrinterW, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL,
-    PRINTER_INFO_2W,
+    ClosePrinter, DocumentPropertiesW, EnumPrintersW, GetDefaultPrinterW, OpenPrinterW,
+    PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_HANDLE, PRINTER_INFO_2W,
 };
 use windows_sys::Win32::Storage::Xps::{DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
-use zunpdf_core::{PrinterInfo, RgbaFrame, ZunError, ZunResult};
+use zunpdf_core::{PrintDuplexMode, PrinterInfo, RgbaFrame, ZunError, ZunResult};
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s)
@@ -304,6 +305,91 @@ fn spool_prepared_page(
     Ok(())
 }
 
+struct PrinterHandleGuard(PRINTER_HANDLE);
+
+impl Drop for PrinterHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.Value.is_null() {
+            // SAFETY: `self.0` was returned by `OpenPrinterW` and is owned by this guard.
+            unsafe {
+                ClosePrinter(self.0);
+            }
+        }
+    }
+}
+
+pub(crate) fn configure_devmode(dm: &mut DEVMODEW, copies: u16, duplex: PrintDuplexMode) {
+    dm.dmSize = u16::try_from(std::mem::size_of::<DEVMODEW>()).unwrap_or(0);
+    dm.dmFields |= DM_COPIES | DM_DUPLEX;
+    dm.Anonymous1.Anonymous1.dmCopies = i16::try_from(copies.clamp(1, 999)).unwrap_or(1);
+    dm.dmDuplex = match duplex {
+        PrintDuplexMode::Simplex => DMDUP_SIMPLEX,
+        PrintDuplexMode::LongEdge => DMDUP_VERTICAL,
+        PrintDuplexMode::ShortEdge => DMDUP_HORIZONTAL,
+    };
+}
+
+fn acquire_printer_devmode(device_w: &[u16], copies: u16, duplex: PrintDuplexMode) -> Vec<u64> {
+    let base_bytes = std::mem::size_of::<DEVMODEW>();
+    let mut hprinter = PRINTER_HANDLE::default();
+    // SAFETY: `device_w` is NUL-terminated UTF-16 and `hprinter` receives the opened handle.
+    let opened = unsafe { OpenPrinterW(device_w.as_ptr(), &raw mut hprinter, null()) } != 0;
+    let _guard = PrinterHandleGuard(hprinter);
+    if opened {
+        // SAFETY: Querying `DEVMODEW` buffer byte size with `fMode = 0`.
+        let needed = unsafe {
+            DocumentPropertiesW(
+                null_mut(),
+                hprinter,
+                device_w.as_ptr(),
+                null_mut(),
+                null(),
+                0,
+            )
+        };
+        if needed > 0 {
+            let total_bytes = (needed as usize).max(base_bytes);
+            let mut buf = vec![0_u64; total_bytes.div_ceil(8)];
+            let dm_ptr = buf.as_mut_ptr().cast::<DEVMODEW>();
+            // SAFETY: `buf` is 8-byte aligned and sized >= `needed` bytes for `DM_OUT_BUFFER`.
+            let got = unsafe {
+                DocumentPropertiesW(
+                    null_mut(),
+                    hprinter,
+                    device_w.as_ptr(),
+                    dm_ptr,
+                    null(),
+                    DM_OUT_BUFFER,
+                )
+            };
+            if got > 0 {
+                // SAFETY: `DocumentPropertiesW` initialized `DEVMODEW` at `dm_ptr`.
+                let merge_rc = unsafe {
+                    configure_devmode(&mut *dm_ptr, copies, duplex);
+                    DocumentPropertiesW(
+                        null_mut(),
+                        hprinter,
+                        device_w.as_ptr(),
+                        dm_ptr,
+                        dm_ptr,
+                        DM_IN_BUFFER | DM_OUT_BUFFER,
+                    )
+                };
+                if merge_rc > 0 {
+                    return buf;
+                }
+            }
+        }
+    }
+    let mut fallback = vec![0_u64; base_bytes.div_ceil(8)];
+    let dm_ptr = fallback.as_mut_ptr().cast::<DEVMODEW>();
+    // SAFETY: `fallback` is 8-byte aligned and sized >= `size_of::<DEVMODEW>()`.
+    unsafe {
+        configure_devmode(&mut *dm_ptr, copies, duplex);
+    }
+    fallback
+}
+
 pub(crate) struct Win32PrintSpooler {
     guard: PrinterDcGuard,
     dev_w: i32,
@@ -311,7 +397,12 @@ pub(crate) struct Win32PrintSpooler {
 }
 
 impl Win32PrintSpooler {
-    pub(crate) fn start(printer_name: Option<&str>, doc_title: &str) -> ZunResult<Self> {
+    pub(crate) fn start(
+        printer_name: Option<&str>,
+        doc_title: &str,
+        copies: u16,
+        duplex: PrintDuplexMode,
+    ) -> ZunResult<Self> {
         let resolved = match printer_name.filter(|s| !s.trim().is_empty()) {
             Some(name) => name.to_string(),
             None => default_printer_name().ok_or_else(|| {
@@ -321,8 +412,14 @@ impl Win32PrintSpooler {
 
         let driver = to_wide_null("WINSPOOL");
         let device = to_wide_null(&resolved);
-        // SAFETY: `driver` and `device` are NUL-terminated UTF-16 slices outliving `CreateDCW`.
-        let hdc = unsafe { CreateDCW(driver.as_ptr(), device.as_ptr(), null(), null()) };
+        let dm_buf = acquire_printer_devmode(&device, copies, duplex);
+        let dm_ptr = dm_buf.as_ptr().cast::<DEVMODEW>();
+        // SAFETY: `driver`, `device`, and `dm_ptr` are valid aligned buffers outliving `CreateDCW`.
+        let mut hdc = unsafe { CreateDCW(driver.as_ptr(), device.as_ptr(), null(), dm_ptr) };
+        if hdc.is_null() {
+            // SAFETY: Fallback when driver rejects modified `DEVMODEW`.
+            hdc = unsafe { CreateDCW(driver.as_ptr(), device.as_ptr(), null(), null()) };
+        }
         if hdc.is_null() {
             return Err(ZunError::InvalidArgument(format!(
                 "Failed to open printer device context: {resolved}"
@@ -358,50 +455,28 @@ impl Win32PrintSpooler {
         })
     }
 
-    pub(crate) fn prepare_sheet(&self, frame: &RgbaFrame) -> ZunResult<PreparedPrintSheet> {
-        prepare_sheet_for_device(frame, self.dev_w, self.dev_h)
-    }
-
-    pub(crate) fn write_prepared_sheet(&self, sheet: &PreparedPrintSheet) -> ZunResult<()> {
-        spool_prepared_page(self.guard.0, sheet, self.dev_w, self.dev_h)
-    }
-
     pub(crate) fn write_sheet(&self, frame: &RgbaFrame) -> ZunResult<()> {
-        let prepared = self.prepare_sheet(frame)?;
-        self.write_prepared_sheet(&prepared)
+        let prepared = prepare_sheet_for_device(frame, self.dev_w, self.dev_h)?;
+        spool_prepared_page(self.guard.0, &prepared, self.dev_w, self.dev_h)
     }
 }
 
-/// Spool RGBA sheets directly to a Windows GDI device context (`StretchDIBits`).
+/// Spool RGBA sheets directly to a Windows GDI device context (`StretchDIBits`) with `DEVMODEW` copies/duplex.
 pub fn print_frames_gdi(
     printer_name: Option<&str>,
     doc_title: &str,
     frames: &[RgbaFrame],
     copies: u16,
+    duplex: PrintDuplexMode,
 ) -> ZunResult<()> {
     if frames.is_empty() {
         return Err(ZunError::InvalidArgument(
             "No rendered sheets to print".to_string(),
         ));
     }
-    let spooler = Win32PrintSpooler::start(printer_name, doc_title)?;
-    let copy_count = copies.clamp(1, 999);
-    if copy_count == 1 {
-        for frame in frames {
-            spooler.write_sheet(frame)?;
-        }
-        return Ok(());
-    }
-    let mut prepared_sheets = Vec::with_capacity(frames.len());
+    let spooler = Win32PrintSpooler::start(printer_name, doc_title, copies, duplex)?;
     for frame in frames {
-        let prepared = spooler.prepare_sheet(frame)?;
-        spooler.write_prepared_sheet(&prepared)?;
-        prepared_sheets.push(prepared);
-    }
-    for _ in 1..copy_count {
-        for sheet in &prepared_sheets {
-            spooler.write_prepared_sheet(sheet)?;
-        }
+        spooler.write_sheet(frame)?;
     }
     Ok(())
 }
@@ -409,6 +484,25 @@ pub fn print_frames_gdi(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn devmode_configures_dm_copies_and_all_duplex_modes() {
+        let mut dm = DEVMODEW::default();
+        configure_devmode(&mut dm, 7, PrintDuplexMode::LongEdge);
+        assert_ne!(dm.dmFields & DM_COPIES, 0);
+        assert_ne!(dm.dmFields & DM_DUPLEX, 0);
+        // SAFETY: `Anonymous1.Anonymous1` holds print fields when `dmFields` sets `DM_COPIES`.
+        assert_eq!(unsafe { dm.Anonymous1.Anonymous1.dmCopies }, 7);
+        assert_eq!(dm.dmDuplex, DMDUP_VERTICAL);
+
+        configure_devmode(&mut dm, 0, PrintDuplexMode::ShortEdge);
+        // SAFETY: `Anonymous1.Anonymous1` holds print fields when `dmFields` sets `DM_COPIES`.
+        assert_eq!(unsafe { dm.Anonymous1.Anonymous1.dmCopies }, 1);
+        assert_eq!(dm.dmDuplex, DMDUP_HORIZONTAL);
+
+        configure_devmode(&mut dm, 3, PrintDuplexMode::Simplex);
+        assert_eq!(dm.dmDuplex, DMDUP_SIMPLEX);
+    }
 
     #[test]
     fn rotates_landscape_booklet_sheet_for_portrait_printer_dc() {

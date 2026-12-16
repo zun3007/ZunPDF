@@ -9,15 +9,22 @@
     PenTool,
     Scissors,
   } from 'lucide-svelte';
+  import { onMount } from 'svelte';
   import { i18n } from '../i18n/index.svelte';
   import logoImg from '../assets/zunpdf-logo.png';
-  import {
-    IS_TAURI_BRIDGE,
-    mergeDocumentsInteractive,
-    openDefaultAppsSettings,
-    pickPdfFilesDialog,
-  } from '../lib/ipc';
+  import { IS_TAURI_BRIDGE, openDefaultAppsSettings, pickPdfFilesDialog } from '../lib/ipc';
+  import { isDefaultPdfHandler } from '../lib/ipc_stage';
   import { studio } from '../lib/store.svelte';
+
+  let isDefaultPdf = $state(false);
+  function refreshDefaultPdf(): void {
+    void isDefaultPdfHandler().then((ok) => { isDefaultPdf = ok; }).catch(() => undefined);
+  }
+  onMount(() => {
+    refreshDefaultPdf();
+    window.addEventListener('focus', refreshDefaultPdf);
+    return () => window.removeEventListener('focus', refreshDefaultPdf);
+  });
 
   const quickActions = [
     { id: 'merge', icon: Files, titleKey: 'qaMerge' as const, descKey: 'qaMergeDesc' as const },
@@ -31,8 +38,7 @@
   async function handleQuickAction(id: string): Promise<void> {
     try {
       if (id === 'merge') {
-        const out = await mergeDocumentsInteractive();
-        if (out) await studio.openPath(out);
+        studio.mergeModalOpen = true;
         return;
       }
       if (id === 'split') {
@@ -74,7 +80,7 @@
 
 <section class="home-hub">
   <div class="hub-container">
-    {#if !studio.defaultBannerDismissed}
+    {#if !studio.defaultBannerDismissed && !isDefaultPdf}
       <div class="default-banner">
         <div class="default-copy">
           <strong>{i18n.msg.defaultAppTitle}</strong>

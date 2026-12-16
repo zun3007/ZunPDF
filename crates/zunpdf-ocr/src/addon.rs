@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -14,19 +15,10 @@ use zunpdf_core::{
 
 const ENV_ADDONS_DIR: &str = "ZUNPDF_ADDONS_DIR";
 const ENV_ORT_PATH: &str = "ZUNPDF_ORT_PATH";
-const ENV_PDFIUM_V8_PATH: &str = "ZUNPDF_PDFIUM_V8_PATH";
 const MAX_MANIFEST_BYTES: u64 = 512 * 1024;
 const MAX_ADDON_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const OFFICIAL_ADDON_PREFIX: &str = "https://github.com/zun3007/ZunPDF/releases/download/";
 const OFFICIAL_ADDON_PATH_PREFIX: &str = "/zun3007/ZunPDF/releases/download/";
-
-pub const OCR_REQUIRED_FILES: &[&str] = &[
-    "onnxruntime.dll",
-    "det.onnx",
-    "rec_vi.onnx",
-    "dict_vi.txt",
-    "model_meta.json",
-];
 
 const OCR_MODEL_FILES: &[&str] = &["det.onnx", "rec_vi.onnx", "dict_vi.txt", "model_meta.json"];
 
@@ -40,15 +32,7 @@ fn platform_ort_lib_name() -> &'static str {
     }
 }
 
-fn platform_pdfium_lib_name() -> &'static str {
-    if cfg!(windows) {
-        "pdfium.dll"
-    } else if cfg!(target_os = "macos") {
-        "libpdfium.dylib"
-    } else {
-        "libpdfium.so"
-    }
-}
+static ADDON_INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AddonDownloadManifest {
@@ -60,6 +44,8 @@ pub struct AddonRemoteFile {
     pub filename: String,
     pub url: String,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 
 /// Resolve OS local data add-ons folder (`%LOCALAPPDATA%/ZunPDF/addons` or XDG data home).
@@ -138,45 +124,18 @@ pub fn list_addon_statuses() -> Vec<AddonStatus> {
     }
     let ocr_installed = ort_found && ocr_missing.is_empty();
 
-    let v8_dir = root.join("pdfium-v8");
-    let v8_lib_name = platform_pdfium_lib_name();
-    let v8_override = std::env::var(ENV_PDFIUM_V8_PATH)
-        .ok()
-        .map(PathBuf::from)
-        .is_some_and(|p| p.is_file());
-    let v8_installed = v8_override || v8_dir.join(v8_lib_name).is_file();
-    let v8_missing = if v8_installed {
-        Vec::new()
-    } else {
-        vec![v8_lib_name.to_string()]
-    };
-
-    vec![
-        AddonStatus {
-            id: AddonId::OcrVietnamesePack,
-            installed: ocr_installed,
-            size_mb: dir_size_mb(&ocr_dir),
-            install_dir: ocr_dir.to_string_lossy().into_owned(),
-            missing_files: ocr_missing,
-            active_note: if ocr_installed {
-                "Sẵn sàng nhận dạng tiếng Việt cục bộ".to_string()
-            } else {
-                "Gói tải rời (~57 MB) — chỉ tải khi bạn cần nhận dạng chữ trên bản scan".to_string()
-            },
+    vec![AddonStatus {
+        id: AddonId::OcrVietnamesePack,
+        installed: ocr_installed,
+        size_mb: dir_size_mb(&ocr_dir),
+        install_dir: ocr_dir.to_string_lossy().into_owned(),
+        missing_files: ocr_missing,
+        active_note: if ocr_installed {
+            "Sẵn sàng nhận dạng tiếng Việt cục bộ".to_string()
+        } else {
+            "Gói tải rời (~57 MB) — chỉ tải khi bạn cần nhận dạng chữ trên bản scan".to_string()
         },
-        AddonStatus {
-            id: AddonId::InteractiveFormsV8,
-            installed: v8_installed,
-            size_mb: dir_size_mb(&v8_dir),
-            install_dir: v8_dir.to_string_lossy().into_owned(),
-            missing_files: v8_missing,
-            active_note: if v8_installed {
-                "Đã sẵn sàng cho biểu mẫu thuế/kế toán động".to_string()
-            } else {
-                "Gói tải rời (~12.7 MB) — mở rộng hỗ trợ biểu mẫu điền tự động".to_string()
-            },
-        },
-    ]
+    }]
 }
 
 /// Compute lowercase SHA-256 hex digest of a local file.
@@ -216,7 +175,6 @@ fn is_allowed_addon_filename(id: AddonId, name: &str) -> bool {
         AddonId::OcrVietnamesePack => {
             name == platform_ort_lib_name() || OCR_MODEL_FILES.contains(&name)
         }
-        AddonId::InteractiveFormsV8 => name == platform_pdfium_lib_name(),
     }
 }
 
@@ -229,13 +187,13 @@ fn has_dot_or_encoded_dot_segment(raw_trimmed: &str) -> bool {
     };
     let raw_path = &after_scheme[idx..];
     let path_only = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
-    path_only.split(['/', '\\']).any(|seg| {
-        let lower = seg.to_ascii_lowercase();
-        matches!(
-            lower.as_str(),
-            "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."
-        )
-    })
+    let lower_path = path_only.to_ascii_lowercase();
+    if lower_path.contains("%2f") || lower_path.contains("%5c") {
+        return true;
+    }
+    lower_path
+        .split(['/', '\\'])
+        .any(|seg| matches!(seg, "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."))
 }
 
 /// Strictly validate an official `ZunPDF` GitHub Releases add-on URL against dot-segment
@@ -349,37 +307,43 @@ fn build_addon_http_client(raw_url: &str) -> ZunResult<(reqwest::Url, reqwest::b
     Ok((parsed, client))
 }
 
-fn stream_download_bounded(
-    resp: reqwest::blocking::Response,
+fn stream_reader_bounded_with_progress<R: std::io::Read, F: FnMut(u64)>(
+    reader: R,
     dest: &Path,
     max_bytes: u64,
     label: &str,
+    mut on_chunk: F,
 ) -> ZunResult<String> {
-    if let Some(len) = resp.content_length()
-        && len > max_bytes
-    {
-        return Err(ZunError::InvalidArgument(format!(
-            "Dung lượng {label} vượt giới hạn an toàn ({len} > {max_bytes} bytes)"
-        )));
-    }
     let file = File::create(dest)?;
     let mut hw = HashingWriter {
         inner: std::io::BufWriter::with_capacity(64 * 1024, file),
         hasher: Sha256::new(),
     };
-    let written = std::io::copy(&mut resp.take(max_bytes + 1), &mut hw)?;
+    let mut limited = reader.take(max_bytes + 1);
+    let mut buf = vec![0_u8; 65_536];
+    let mut written = 0_u64;
+    loop {
+        let n = limited.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hw.write_all(&buf[..n])?;
+        written += n as u64;
+        if written > max_bytes {
+            drop(hw);
+            let _ = std::fs::remove_file(dest);
+            return Err(ZunError::InvalidArgument(format!(
+                "Dung lượng {label} vượt giới hạn an toàn ({max_bytes} bytes)"
+            )));
+        }
+        on_chunk(n as u64);
+    }
     hw.flush()?;
     let inner = hw
         .inner
         .into_inner()
         .map_err(std::io::IntoInnerError::into_error)?;
     inner.sync_all()?;
-    if written > max_bytes {
-        let _ = std::fs::remove_file(dest);
-        return Err(ZunError::InvalidArgument(format!(
-            "Dung lượng {label} vượt giới hạn an toàn ({max_bytes} bytes)"
-        )));
-    }
     let digest = hw.hasher.finalize();
     Ok(digest.iter().fold(String::with_capacity(64), |mut acc, b| {
         use std::fmt::Write as _;
@@ -388,15 +352,32 @@ fn stream_download_bounded(
     }))
 }
 
+fn stream_download_bounded_with_progress<F: FnMut(u64, Option<u64>)>(
+    resp: reqwest::blocking::Response,
+    dest: &Path,
+    max_bytes: u64,
+    label: &str,
+    mut on_progress: F,
+) -> ZunResult<String> {
+    let content_len = resp.content_length();
+    if let Some(len) = content_len
+        && len > max_bytes
+    {
+        return Err(ZunError::InvalidArgument(format!(
+            "Dung lượng {label} vượt giới hạn an toàn ({len} > {max_bytes} bytes)"
+        )));
+    }
+    stream_reader_bounded_with_progress(resp, dest, max_bytes, label, |chunk_bytes| {
+        on_progress(chunk_bytes, content_len);
+    })
+}
+
 /// Official HTTPS manifest URLs for one-click automatic add-on installation.
 #[must_use]
 pub fn default_addon_manifest_url(id: AddonId) -> &'static str {
     match id {
         AddonId::OcrVietnamesePack => {
             "https://github.com/zun3007/ZunPDF/releases/download/addons-v2/addon-ocr-vi-win-x64.json"
-        }
-        AddonId::InteractiveFormsV8 => {
-            "https://github.com/zun3007/ZunPDF/releases/download/addons-v1/addon-pdfium-v8-win-x64.json"
         }
     }
 }
@@ -465,10 +446,11 @@ fn validate_addon_item(id: AddonId, item: &AddonRemoteFile) -> ZunResult<&str> {
     Ok(item.filename.as_str())
 }
 
-fn stage_and_verify_item(
+fn stage_and_verify_item<F: FnMut(u64, Option<u64>)>(
     dest_dir: &Path,
     id: AddonId,
     item: &AddonRemoteFile,
+    on_progress: F,
 ) -> ZunResult<StagedAddonFile> {
     let safe_name = validate_addon_item(id, item)?;
     let final_path = dest_dir.join(safe_name);
@@ -480,7 +462,13 @@ fn stage_and_verify_item(
     let guard = TempFileGuard::new(tmp_path.clone());
     let resp = fetch_with_safe_redirects(&item.url, 4, safe_name)?;
 
-    let actual_sha = stream_download_bounded(resp, &tmp_path, MAX_ADDON_FILE_BYTES, safe_name)?;
+    let actual_sha = stream_download_bounded_with_progress(
+        resp,
+        &tmp_path,
+        MAX_ADDON_FILE_BYTES,
+        safe_name,
+        on_progress,
+    )?;
     if !actual_sha.eq_ignore_ascii_case(item.sha256.trim()) {
         return Err(ZunError::InvalidArgument(format!(
             "Kiểm tra toàn vẹn SHA-256 thất bại cho {safe_name}"
@@ -489,11 +477,18 @@ fn stage_and_verify_item(
     Ok(StagedAddonFile { guard, final_path })
 }
 
-/// Download and SHA-256-verify add-on files from `manifest_url` (or official default pack if empty).
-pub fn install_addon_from_manifest(id: AddonId, manifest_url: &str) -> ZunResult<AddonStatus> {
+/// Download and SHA-256-verify add-on files with streaming byte-progress `(downloaded, total)`
+/// under a single-flight process lock and atomic staging.
+pub fn install_addon_with_progress<F>(
+    id: AddonId,
+    manifest_url: &str,
+    mut on_progress: F,
+) -> ZunResult<AddonStatus>
+where
+    F: FnMut(u64, u64) + Send,
+{
     let subdir = match id {
         AddonId::OcrVietnamesePack => "ocr",
-        AddonId::InteractiveFormsV8 => "pdfium-v8",
     };
     let resolved = if manifest_url.trim().is_empty() {
         validate_official_addon_url(default_addon_manifest_url(id))?
@@ -501,48 +496,101 @@ pub fn install_addon_from_manifest(id: AddonId, manifest_url: &str) -> ZunResult
         validate_official_addon_url(manifest_url)?
     };
 
+    let _single_flight = ADDON_INSTALL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dest_dir = resolve_addons_root().join(subdir);
     std::fs::create_dir_all(&dest_dir)?;
 
-    let dir_owned = dest_dir.clone();
-    std::thread::spawn(move || -> ZunResult<()> {
-        let manifest_resp = fetch_with_safe_redirects(&resolved, 4, "manifest")?;
-        let manifest_tmp = dir_owned.join(format!(
-            ".manifest.{}.{}.tmp",
-            std::process::id(),
-            next_temp_seq()
-        ));
-        let manifest_guard = TempFileGuard::new(manifest_tmp.clone());
-        let _ =
-            stream_download_bounded(manifest_resp, &manifest_tmp, MAX_MANIFEST_BYTES, "manifest")?;
-        let manifest_bytes = std::fs::read(&manifest_tmp)?;
-        drop(manifest_guard);
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> ZunResult<()> {
+                let manifest_resp = fetch_with_safe_redirects(&resolved, 4, "manifest")?;
+                let manifest_tmp = dest_dir.join(format!(
+                    ".manifest.{}.{}.tmp",
+                    std::process::id(),
+                    next_temp_seq()
+                ));
+                let manifest_guard = TempFileGuard::new(manifest_tmp.clone());
+                let _ = stream_download_bounded_with_progress(
+                    manifest_resp,
+                    &manifest_tmp,
+                    MAX_MANIFEST_BYTES,
+                    "manifest",
+                    |_, _| {},
+                )?;
+                let manifest_bytes = std::fs::read(&manifest_tmp)?;
+                drop(manifest_guard);
 
-        let manifest: AddonDownloadManifest = serde_json::from_slice(&manifest_bytes)
-            .map_err(|e| ZunError::InvalidArgument(format!("Manifest JSON không hợp lệ: {e}")))?;
+                let manifest: AddonDownloadManifest = serde_json::from_slice(&manifest_bytes)
+                    .map_err(|e| {
+                        ZunError::InvalidArgument(format!("Manifest JSON không hợp lệ: {e}"))
+                    })?;
 
-        for item in &manifest.files {
-            validate_addon_item(id, item)?;
-        }
+                if manifest.files.is_empty() {
+                    return Err(ZunError::InvalidArgument(
+                        "Manifest gói mở rộng rỗng, không có tệp để cài đặt".to_string(),
+                    ));
+                }
+                let mut seen_names = std::collections::HashSet::with_capacity(manifest.files.len());
+                for item in &manifest.files {
+                    let safe_name = validate_addon_item(id, item)?;
+                    if !seen_names.insert(safe_name) {
+                        return Err(ZunError::InvalidArgument(format!(
+                            "Manifest chứa tên tệp trùng lặp: {safe_name}"
+                        )));
+                    }
+                }
 
-        let mut staged = Vec::with_capacity(manifest.files.len());
-        for item in &manifest.files {
-            staged.push(stage_and_verify_item(&dir_owned, id, item)?);
-        }
+                let manifest_known_total: u64 = manifest
+                    .files
+                    .iter()
+                    .filter_map(|item| item.size_bytes)
+                    .sum();
+                let mut downloaded_total = 0_u64;
+                let mut completed_prefix = 0_u64;
+                let mut staged = Vec::with_capacity(manifest.files.len());
 
-        for mut entry in staged {
-            atomic_replace_file(&entry.guard.path, &entry.final_path)?;
-            entry.guard.disarm();
-        }
-        Ok(())
-    })
-    .join()
-    .map_err(|_| ZunError::InvalidArgument("Luồng tải gói mở rộng bị gián đoạn".into()))??;
+                for item in &manifest.files {
+                    let item_expected = item.size_bytes;
+                    let mut item_downloaded = 0_u64;
+                    let entry = stage_and_verify_item(&dest_dir, id, item, |chunk, hdr_len| {
+                        downloaded_total += chunk;
+                        item_downloaded += chunk;
+                        let item_est = hdr_len.or(item_expected).unwrap_or(item_downloaded);
+                        let est_total = manifest_known_total
+                            .max(completed_prefix + item_est)
+                            .max(downloaded_total);
+                        on_progress(downloaded_total, est_total);
+                    })?;
+                    completed_prefix += item_downloaded;
+                    staged.push(entry);
+                }
+
+                for mut entry in staged {
+                    atomic_replace_file(&entry.guard.path, &entry.final_path)?;
+                    entry.guard.disarm();
+                }
+                Ok(())
+            })
+            .join()
+            .map_err(|_| ZunError::InvalidArgument("Luồng tải gói mở rộng bị gián đoạn".into()))?
+    })?;
 
     list_addon_statuses()
         .into_iter()
         .find(|s| s.id == id)
         .ok_or_else(|| ZunError::InvalidArgument("Không cập nhật được trạng thái gói".into()))
+}
+
+/// Download and SHA-256-verify add-on files from `manifest_url` (or official default pack if empty).
+pub fn install_addon_from_manifest(id: AddonId, manifest_url: &str) -> ZunResult<AddonStatus> {
+    install_addon_with_progress(id, manifest_url, |_, _| {})
+}
+
+/// Convenience wrapper installing an add-on pack from `manifest_url` (or default official URL).
+pub fn install_addon(id: AddonId, manifest_url: &str) -> ZunResult<AddonStatus> {
+    install_addon_with_progress(id, manifest_url, |_, _| {})
 }
 
 #[cfg(test)]
@@ -553,10 +601,6 @@ mod tests {
     fn default_manifest_urls_are_https_and_ssrf_redirects_are_blocked() {
         assert!(
             default_addon_manifest_url(AddonId::OcrVietnamesePack)
-                .starts_with(OFFICIAL_ADDON_PREFIX)
-        );
-        assert!(
-            default_addon_manifest_url(AddonId::InteractiveFormsV8)
                 .starts_with(OFFICIAL_ADDON_PREFIX)
         );
         assert!(fetch_with_safe_redirects("http://169.254.169.254/latest", 2, "test").is_err());
@@ -582,6 +626,7 @@ mod tests {
             filename: "det.onnx".to_string(),
             url: "https://evil.example.com/det.onnx".to_string(),
             sha256: valid_sha.clone(),
+            size_bytes: None,
         };
         assert!(validate_addon_item(AddonId::OcrVietnamesePack, &bad_url_item).is_err());
 
@@ -606,6 +651,7 @@ mod tests {
                 filename: "det.onnx".to_string(),
                 url: bypass_url.to_string(),
                 sha256: valid_sha.clone(),
+                size_bytes: None,
             };
             assert!(
                 validate_addon_item(AddonId::OcrVietnamesePack, &bad_item).is_err(),
@@ -619,6 +665,7 @@ mod tests {
                 filename: bad_name.to_string(),
                 url: official_file_url.clone(),
                 sha256: valid_sha.clone(),
+                size_bytes: None,
             };
             assert!(
                 validate_addon_item(AddonId::OcrVietnamesePack, &item).is_err(),
@@ -631,27 +678,14 @@ mod tests {
             AddonId::OcrVietnamesePack,
             platform_ort_lib_name()
         ));
-        assert!(is_allowed_addon_filename(
-            AddonId::InteractiveFormsV8,
-            platform_pdfium_lib_name()
-        ));
         let foreign_ort = if cfg!(windows) {
             "libonnxruntime.so"
         } else {
             "onnxruntime.dll"
         };
-        let foreign_pdfium = if cfg!(windows) {
-            "libpdfium.so"
-        } else {
-            "pdfium.dll"
-        };
         assert!(!is_allowed_addon_filename(
             AddonId::OcrVietnamesePack,
             foreign_ort
-        ));
-        assert!(!is_allowed_addon_filename(
-            AddonId::InteractiveFormsV8,
-            foreign_pdfium
         ));
     }
 
@@ -673,5 +707,48 @@ mod tests {
         }
         assert!(tmp_keep.exists(), "disarmed guard must preserve file");
         let _ = std::fs::remove_file(&tmp_keep);
+    }
+
+    #[test]
+    fn streaming_reader_reports_chunked_progress_and_exact_sha256() {
+        let payload = vec![0x5A_u8; 140_000];
+        let dest = std::env::temp_dir().join(format!("zunpdf_stream_test_{}.bin", next_temp_seq()));
+        let mut updates = Vec::new();
+        let mut acc = 0_u64;
+        let sha = stream_reader_bounded_with_progress(
+            std::io::Cursor::new(&payload),
+            &dest,
+            MAX_ADDON_FILE_BYTES,
+            "test-payload",
+            |chunk| {
+                acc += chunk;
+                updates.push(acc);
+            },
+        )
+        .expect("stream payload");
+
+        assert!(
+            updates.len() >= 3,
+            "expected chunked callbacks, got {updates:?}"
+        );
+        assert_eq!(updates.last().copied(), Some(payload.len() as u64));
+        assert!(verify_sha256_file(&dest, &sha).expect("verify sha256"));
+        let _ = std::fs::remove_file(&dest);
+
+        assert!(
+            install_addon_with_progress(
+                AddonId::OcrVietnamesePack,
+                "https://evil.example.com/manifest.json",
+                |_, _| {},
+            )
+            .is_err()
+        );
+        assert!(
+            install_addon(
+                AddonId::OcrVietnamesePack,
+                "https://evil.example.com/manifest.json",
+            )
+            .is_err()
+        );
     }
 }

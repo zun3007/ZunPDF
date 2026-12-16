@@ -2,7 +2,10 @@
 //! deskew, sliding-window `1536x1536` tiling, `ort` ONNX recognition, and `Tr 3` embedding.
 
 pub mod addon;
+pub mod crop_metrics;
 pub mod preprocess;
+pub mod raster_lines;
+pub mod reading_order;
 pub mod runtime;
 
 use std::collections::HashMap;
@@ -17,18 +20,32 @@ use zunpdf_core::{
 use zunpdf_render_pdfium::{PdfiumActor, embed_invisible_text_layer};
 
 pub use addon::{
-    compute_file_sha256_hex, install_addon_from_manifest, list_addon_statuses, resolve_addons_root,
+    compute_file_sha256_hex, install_addon, install_addon_from_manifest,
+    install_addon_with_progress, list_addon_statuses, resolve_addons_root,
     resolve_ort_library_path, validate_official_addon_url, verify_sha256_file,
 };
+pub use crop_metrics::{
+    auto_invert_if_dark_border, compute_paper_p85_luma, compute_rec_crop_box,
+    extract_tight_ink_and_word_boxes, find_best_word_gap_x, normalize_rec_crop_p90,
+};
 pub use preprocess::{
-    TileWindow, deskew_dynamic_deg, estimate_orientation_4way, estimate_skew_angle_deg,
-    generate_sliding_tiles, map_oriented_px_to_media_pt, merge_tile_boxes_nms, page_needs_ocr,
+    TileWindow, build_page_orientation_hint, deskew_dynamic_deg, estimate_orientation_4way,
+    estimate_skew_angle_deg, extract_probe_line_crops, generate_sliding_tiles,
+    heuristic_is_upside_down, map_oriented_px_to_media_pt, merge_tile_boxes_nms,
+    normalized_skew_angle_deg, order_blocks_reading_order, order_blocks_reading_order_calibrated,
+    order_blocks_reading_order_for_rotation, page_needs_ocr, probe_0_vs_180_with_recognizer,
     rotate_dynamic_cw, rotate_gray_cw,
+};
+pub use raster_lines::{
+    RasterLinePx, RasterLinesPx, clamp_unclipped_box_to_lines, extract_raster_lines,
+    extract_raster_lines_from_dynamic, project_raster_lines_to_media_pt,
+    project_raster_lines_to_upright_pt,
 };
 pub use runtime::{
     OcrModelMeta, OcrRuntimeSession, RecLineChunk, compute_det_target_size, ctc_greedy_decode,
     ctc_greedy_decode_with_options, ensure_ort_initialized, extract_boxes_from_prob_map,
-    image_to_det_nchw_tensor_array, infer_tile_onnx, prepare_rec_chunks, stitch_ocr_chunks,
+    extract_raw_and_unclipped_boxes_from_prob_map, image_to_det_nchw_tensor_array, infer_tile_onnx,
+    prepare_rec_chunks, stitch_ocr_chunks,
 };
 
 /// Detect which 0-based pages inside an already-opened PDF require OCR (`scan` or `garbled CMap`).
@@ -39,6 +56,12 @@ pub fn detect_scanned_pages_open_doc(
     let all_metrics = actor.all_page_metrics(doc_id)?;
     let mut needing = Vec::new();
     for meta in &all_metrics {
+        let has_live_ocr = actor
+            .get_page_ocr_blocks(doc_id, meta.page_index)
+            .is_ok_and(|blocks| !blocks.is_empty());
+        if has_live_ocr {
+            continue;
+        }
         let text = actor
             .extract_text(doc_id, meta.page_index)
             .unwrap_or_default();
@@ -72,17 +95,68 @@ fn effective_ocr_rot(rot_deg: u16, native_rot: PageRotation) -> u16 {
     ((i32::from(rot_deg) + native_rot.as_degrees()).rem_euclid(360)) as u16
 }
 
-fn run_ocr_page(
+fn prepare_oriented_page(
+    dyn_img: &DynamicImage,
+    options: &OcrOptions,
+    ocr_session: &mut Option<OcrRuntimeSession>,
+) -> ZunResult<(DynamicImage, u16, f32, f32)> {
+    let gray = dyn_img.to_luma8();
+    let rot_4way = if options.auto_rotate {
+        estimate_orientation_4way(&gray)
+    } else {
+        0
+    };
+    let mut oriented_img = rotate_dynamic_cw(dyn_img, rot_4way);
+
+    if ocr_session.is_none() {
+        *ocr_session = Some(OcrRuntimeSession::load()?);
+    }
+
+    let (flip_180, orient_conf) = if options.auto_rotate {
+        if let Some(sess) = ocr_session.as_mut() {
+            probe_0_vs_180_with_recognizer(&oriented_img, |crop| sess.recognize_line(crop))?
+        } else {
+            heuristic_is_upside_down(&oriented_img.to_luma8())
+        }
+    } else {
+        (false, 1.0)
+    };
+    let rot_deg = if flip_180 {
+        (rot_4way + 180) % 360
+    } else {
+        rot_4way
+    };
+    if flip_180 {
+        oriented_img = oriented_img.rotate180();
+    }
+
+    let oriented_gray = oriented_img.to_luma8();
+    let skew_deg = if options.deskew {
+        estimate_skew_angle_deg(&oriented_gray)
+    } else {
+        0.0
+    };
+    let ready_img = if options.deskew {
+        deskew_dynamic_deg(&oriented_img, skew_deg)
+    } else {
+        oriented_img
+    };
+    Ok((ready_img, rot_deg, skew_deg, orient_conf))
+}
+
+/// Run OCR on a single already-opened page, returning `(report, blocks, was_tiled)` or `None` if skipped.
+pub fn run_ocr_open_page(
     actor: &PdfiumActor,
     doc_id: zunpdf_core::DocumentId,
     page_idx: u32,
     options: &OcrOptions,
     ocr_session: &mut Option<OcrRuntimeSession>,
+    skip_if_has_text: bool,
 ) -> ZunResult<Option<(OcrPageReport, Vec<OcrTextBlock>, bool)>> {
     let meta = actor.page_metrics(doc_id, page_idx)?;
     let existing_text = actor.extract_text(doc_id, page_idx)?;
     let needs = page_needs_ocr(&meta, &existing_text);
-    if options.page_ranges.trim().is_empty() && !needs {
+    if skip_if_has_text && !needs {
         return Ok(None);
     }
     let dpi = options.render_dpi.clamp(120.0, 400.0);
@@ -91,30 +165,10 @@ fn run_ocr_page(
     let rgba = image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels.clone())
         .ok_or_else(|| ZunError::InvalidArgument("Rendered OCR buffer mismatch".into()))?;
     let dyn_img = DynamicImage::ImageRgba8(rgba);
-    let gray = dyn_img.to_luma8();
-    let rot_deg = if options.auto_rotate {
-        estimate_orientation_4way(&gray)
-    } else {
-        0
-    };
-    let oriented_gray = if rot_deg != 0 {
-        rotate_gray_cw(&gray, rot_deg)
-    } else {
-        gray
-    };
-    let skew_deg = if options.deskew {
-        estimate_skew_angle_deg(&oriented_gray)
-    } else {
-        0.0
-    };
+    let (ready_img, rot_deg, skew_deg, orient_conf) =
+        prepare_oriented_page(&dyn_img, options, ocr_session)?;
 
-    let oriented_img = rotate_dynamic_cw(&dyn_img, rot_deg);
-    let ready_img = if options.deskew {
-        deskew_dynamic_deg(&oriented_img, skew_deg)
-    } else {
-        oriented_img
-    };
-
+    let raster_lines = extract_raster_lines_from_dynamic(&ready_img);
     let needs_tiling = ready_img.width() > 1280 || ready_img.height() > 1280;
     let tiles = if needs_tiling {
         generate_sliding_tiles(ready_img.width(), ready_img.height(), 1280, 256)
@@ -127,18 +181,37 @@ fn run_ocr_page(
         }]
     };
 
-    if ocr_session.is_none() {
-        *ocr_session = Some(OcrRuntimeSession::load()?);
-    }
     let target_box = ocr_target_box(&meta);
     let total_rot = effective_ocr_rot(rot_deg, meta.rotation);
     let mut raw_blocks = Vec::new();
     if let Some(sess) = ocr_session.as_mut() {
         for tile in &tiles {
-            raw_blocks.extend(sess.infer_tile(&ready_img, *tile, total_rot, skew_deg, target_box)?);
+            raw_blocks.extend(sess.infer_tile_with_lines(
+                &ready_img,
+                *tile,
+                total_rot,
+                skew_deg,
+                target_box,
+                Some(&raster_lines),
+            )?);
         }
     }
-    let merged = merge_tile_boxes_nms(raw_blocks, 0.45);
+    let table_lines = project_raster_lines_to_media_pt(
+        &raster_lines,
+        ready_img.width().max(1) as f32,
+        ready_img.height().max(1) as f32,
+        total_rot,
+        skew_deg,
+        target_box,
+    );
+    let deduped = merge_tile_boxes_nms(raw_blocks, 0.45);
+    let merged = order_blocks_reading_order_calibrated(
+        deduped,
+        &table_lines,
+        total_rot,
+        skew_deg,
+        target_box,
+    );
     let preview: String = merged
         .iter()
         .map(|b| b.text.as_str())
@@ -148,6 +221,7 @@ fn run_ocr_page(
         .take(120)
         .collect();
 
+    let orientation_hint = build_page_orientation_hint(page_idx, rot_deg, skew_deg, orient_conf);
     let report = OcrPageReport {
         page_index: page_idx,
         needs_ocr: needs,
@@ -156,6 +230,8 @@ fn run_ocr_page(
         tile_count: tiles.len(),
         block_count: merged.len(),
         text_preview: preview,
+        table_lines: Some(table_lines),
+        orientation_hint: Some(orientation_hint),
     };
     Ok(Some((report, merged, needs_tiling)))
 }
@@ -184,10 +260,16 @@ pub fn run_ocr_document(
         let mut total_blocks = 0_usize;
         let mut total_chars = 0_usize;
 
+        let skip_if_has_text = options.page_ranges.trim().is_empty();
         for page_idx in &selected {
-            if let Some((report, merged, was_tiled)) =
-                run_ocr_page(actor, doc_id, *page_idx, options, &mut ocr_session)?
-            {
+            if let Some((report, merged, was_tiled)) = run_ocr_open_page(
+                actor,
+                doc_id,
+                *page_idx,
+                options,
+                &mut ocr_session,
+                skip_if_has_text,
+            )? {
                 if was_tiled {
                     pages_tiled += 1;
                 }
@@ -304,16 +386,25 @@ mod tests {
                     text: "Điều 1".to_string(),
                     bbox_pt: [10.0, 10.0, 110.0, 30.0],
                     confidence: 0.95,
+                    angle_deg: 0.0,
+                    tight_bbox_pt: None,
+                    word_boxes_pt: Vec::new(),
                 },
                 OcrTextBlock {
                     text: "Điều 1".to_string(),
                     bbox_pt: [12.0, 10.0, 110.0, 30.0],
                     confidence: 0.80,
+                    angle_deg: 0.0,
+                    tight_bbox_pt: None,
+                    word_boxes_pt: Vec::new(),
                 },
                 OcrTextBlock {
                     text: "Đi".to_string(),
                     bbox_pt: [14.0, 12.0, 42.0, 28.0],
                     confidence: 0.70,
+                    angle_deg: 0.0,
+                    tight_bbox_pt: None,
+                    word_boxes_pt: Vec::new(),
                 },
             ],
             0.45,
@@ -365,6 +456,9 @@ mod tests {
                 text: "Cộng hòa Xã hội Chủ nghĩa Việt Nam".to_string(),
                 bbox_pt: [24.0, 120.0, 320.0, 140.0],
                 confidence: 0.99,
+                angle_deg: 0.0,
+                tight_bbox_pt: None,
+                word_boxes_pt: Vec::new(),
             }],
         );
         let embedded = embed_invisible_text_layer(&src, None, &map, &out).expect("embed Tr3");
@@ -375,6 +469,12 @@ mod tests {
         let scanned_pages =
             detect_scanned_pages_open_doc(&actor, scan_open.doc_id).expect("probe open scan doc");
         assert_eq!(scanned_pages, vec![0]);
+        actor
+            .set_page_ocr_blocks(scan_open.doc_id, 0, map[&0].clone(), None, None)
+            .expect("seed live ocr");
+        let after_live_ocr =
+            detect_scanned_pages_open_doc(&actor, scan_open.doc_id).expect("probe after live ocr");
+        assert_eq!(after_live_ocr, [] as [u32; 0]);
         let _ = actor.close_doc(scan_open.doc_id);
 
         let opened = actor.open_path(out.clone(), None).expect("open tr3");
@@ -383,7 +483,7 @@ mod tests {
         let _ = actor.close_doc(opened.doc_id);
 
         let statuses = list_addon_statuses();
-        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses.len(), 1);
 
         let _ = std::fs::remove_file(src);
         let _ = std::fs::remove_file(out);

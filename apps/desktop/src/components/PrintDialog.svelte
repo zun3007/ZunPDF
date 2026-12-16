@@ -4,46 +4,55 @@
   import { modalDialog } from '../lib/a11y';
   import { pageCanvasAction } from '../lib/canvas_action';
   import { listPrinters, printDocument } from '../lib/ipc';
+  import { renderPagePreviewDataUrl } from '../lib/ipc_stage';
   import { studio } from '../lib/store.svelte';
   import { validatePageRangeSpec } from '../lib/viewport_math';
-  import type { PrintNUp, PrintOptions, PrintPageSubset, PrintScaleMode, PrinterInfo } from '../lib/types';
+  import type { PrintDuplexMode, PrintNUp, PrintOptions, PrintPageSubset, PrintScaleMode, PrinterInfo } from '../lib/types';
 
+  type SubsetChoice = PrintPageSubset | 'Current';
   let dialogEl = $state<HTMLDialogElement | null>(null);
   let selectEl = $state<HTMLSelectElement | null>(null);
   let printers = $state<PrinterInfo[]>([]);
   let selectedPrinter = $state<string>('');
   let pageRanges = $state('');
-  let subset = $state<PrintPageSubset>('All');
+  let subsetChoice = $state<SubsetChoice>('All');
   let copies = $state(1);
   let scale = $state<PrintScaleMode>('FitToPage');
   let nUp = $state<PrintNUp>('One');
+  let duplex = $state<PrintDuplexMode>('Simplex');
   let grayscale = $state(false);
   let booklet = $state(false);
   let autoRotate = $state(true);
   let submitting = $state(false);
   let errorMsg = $state<string | null>(null);
+  let previewUrls = $state<Record<number, string>>({});
   let pressedOutside = false;
 
   const doc = $derived(studio.activeDoc);
-  const rangeValid = $derived(validatePageRangeSpec(pageRanges, doc?.pageCount ?? 1));
+  const effectiveRanges = $derived(subsetChoice === 'Current' && doc ? String(doc.currentPage + 1) : pageRanges);
+  const effectiveSubset = $derived<PrintPageSubset>(subsetChoice === 'Current' ? 'All' : subsetChoice);
+  const rangeValid = $derived(subsetChoice === 'Current' || validatePageRangeSpec(pageRanges, doc?.pageCount ?? 1));
 
   $effect(() => {
     if (!dialogEl) return;
-    if (studio.printDialogOpen && !dialogEl.open) {
-      errorMsg = null;
-      dialogEl.showModal();
+      if (studio.printDialogOpen && !dialogEl.open) {
+        errorMsg = null;
+        void studio.flushAllDrafts();
+        dialogEl.showModal();
       selectEl?.focus();
       void listPrinters().then((items) => {
         printers = items;
         selectedPrinter = items.find((p) => p.is_default)?.name ?? items[0]?.name ?? '';
       });
+      previewUrls = {};
     } else if (!studio.printDialogOpen && dialogEl.open) {
       dialogEl.close();
     }
   });
 
-  function countSelectedPages(total: number, rangeSpec: string, filter: PrintPageSubset): number {
-    const trimmed = rangeSpec.trim();
+  const selectedPageNumbers = $derived.by(() => {
+    const total = doc?.pageCount ?? 1;
+    const trimmed = effectiveRanges.trim();
     const indices = new Set<number>();
     if (!trimmed || trimmed.toLowerCase() === 'all') {
       for (let i = 1; i <= total; i += 1) indices.add(i);
@@ -66,18 +75,32 @@
         }
       }
     }
-    let matched = 0;
-    for (const p of indices) {
-      if (filter === 'Odd' && p % 2 === 0) continue;
-      if (filter === 'Even' && p % 2 === 1) continue;
-      matched += 1;
+    return Array.from(indices)
+      .sort((a, b) => a - b)
+      .filter((p) => (effectiveSubset === 'Odd' ? p % 2 === 1 : effectiveSubset === 'Even' ? p % 2 === 0 : true));
+  });
+
+  const previewSlots = $derived.by(() => {
+    const slotCount = nUp === 'Four' ? 4 : nUp === 'Two' || booklet ? 2 : 1;
+    const picks = selectedPageNumbers.slice(0, slotCount).map((p) => p - 1);
+    while (picks.length < slotCount) picks.push((doc?.pageCount ?? 1) + picks.length);
+    return picks;
+  });
+
+  $effect(() => {
+    if (!studio.printDialogOpen || !doc) return;
+    let canceled = false;
+    for (const pIdx of previewSlots) {
+      if (pIdx >= doc.pageCount || pIdx in previewUrls) continue;
+      void renderPagePreviewDataUrl(doc.docId, pIdx, 96)
+        .then((url) => { if (!canceled && url) previewUrls = { ...previewUrls, [pIdx]: url }; })
+        .catch(() => undefined);
     }
-    return matched;
-  }
+    return () => { canceled = true; };
+  });
 
   const estimatedSheets = $derived.by(() => {
-    const total = doc?.pageCount ?? 1;
-    const pages = countSelectedPages(total, pageRanges, subset);
+    const pages = selectedPageNumbers.length;
     if (pages === 0) return 0;
     const effectivePages = booklet ? Math.ceil(pages / 4) * 4 : pages;
     const multiplier = scale === 'PosterA3To2A4' && !booklet ? 2 : 1;
@@ -103,16 +126,18 @@
     errorMsg = null;
     submitting = true;
     try {
+      await studio.flushAllDrafts(doc);
       const options: PrintOptions = {
         printer_name: selectedPrinter || null,
-        page_ranges: pageRanges,
-        subset,
+        page_ranges: effectiveRanges,
+        subset: effectiveSubset,
         copies: Math.max(1, Number(copies) || 1),
         auto_rotate: autoRotate,
         grayscale,
         scale,
         n_up: nUp,
         booklet,
+        duplex,
       };
       const sheets = await printDocument(doc.docId, options);
       studio.showToast(`${i18n.msg.print}: ${sheets}`);
@@ -155,19 +180,23 @@
       <div class="preview-title">{i18n.msg.printPreviewTitle}</div>
       <div class="sheet-mock" class:gray={grayscale}>
         <div class="sheet-cells" class:cols-2={nUp === 'Four' || nUp === 'Two' || booklet}>
-          {#each Array.from({ length: nUp === 'Four' ? 4 : nUp === 'Two' || booklet ? 2 : 1 }, (_, slotIdx) => slotIdx) as slotIdx (slotIdx)}
-            {#if doc && slotIdx < doc.pageCount}
-              <canvas
-                class="mini-page-canvas"
-                use:pageCanvasAction={{
-                  docId: doc.docId,
-                  pageIndex: slotIdx,
-                  dpi: 96,
-                  version: doc.versionBump,
-                  rotation: doc.viewRotation,
-                  priority: 0,
-                }}
-              ></canvas>
+          {#each previewSlots as slotPage (slotPage)}
+            {#if doc && slotPage < doc.pageCount}
+              {#if previewUrls[slotPage]}
+                <img src={previewUrls[slotPage]} alt={`${i18n.msg.pageLabel} ${slotPage + 1}`} class="mini-page-canvas" />
+              {:else}
+                <canvas
+                  class="mini-page-canvas"
+                  use:pageCanvasAction={{
+                    docId: doc.docId,
+                    pageIndex: slotPage,
+                    dpi: 96,
+                    version: doc.versionBump,
+                    rotation: doc.viewRotation,
+                    priority: 0,
+                  }}
+                ></canvas>
+              {/if}
             {:else}
               <div class="mini-page"></div>
             {/if}
@@ -194,7 +223,7 @@
       <div class="two-col">
         <label class="field">
           <span>{i18n.msg.printPages}</span>
-          <input type="text" bind:value={pageRanges} placeholder={i18n.msg.printPagesHint} />
+          <input type="text" bind:value={pageRanges} disabled={subsetChoice === 'Current'} placeholder={i18n.msg.printPagesHint} />
         </label>
         <label class="field">
           <span>{i18n.msg.printCopies}</span>
@@ -205,8 +234,9 @@
       <div class="two-col">
         <label class="field">
           <span>{i18n.msg.printSubset}</span>
-          <select bind:value={subset}>
+          <select bind:value={subsetChoice}>
             <option value="All">{i18n.msg.printSubsetAll}</option>
+            <option value="Current">{i18n.msg.printSubsetCurrent}</option>
             <option value="Odd">{i18n.msg.printSubsetOdd}</option>
             <option value="Even">{i18n.msg.printSubsetEven}</option>
           </select>
@@ -221,15 +251,25 @@
         </label>
       </div>
 
-      <label class="field">
-        <span>{i18n.msg.printScale}</span>
-        <select bind:value={scale}>
-          <option value="FitToPage">{i18n.msg.scaleFit}</option>
-          <option value="Actual">{i18n.msg.scaleActual}</option>
-          <option value="ShrinkToA4">{i18n.msg.scaleShrinkA4}</option>
-          <option value="PosterA3To2A4">{i18n.msg.scalePosterA3}</option>
-        </select>
-      </label>
+      <div class="two-col">
+        <label class="field">
+          <span>{i18n.msg.printScale}</span>
+          <select bind:value={scale}>
+            <option value="FitToPage">{i18n.msg.scaleFit}</option>
+            <option value="Actual">{i18n.msg.scaleActual}</option>
+            <option value="ShrinkToA4">{i18n.msg.scaleShrinkA4}</option>
+            <option value="PosterA3To2A4">{i18n.msg.scalePosterA3}</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>{i18n.msg.printDuplexLabel}</span>
+          <select bind:value={duplex}>
+            <option value="Simplex">{i18n.msg.printDuplexSimplex}</option>
+            <option value="LongEdge">{i18n.msg.printDuplexLong}</option>
+            <option value="ShortEdge">{i18n.msg.printDuplexShort}</option>
+          </select>
+        </label>
+      </div>
 
       <div class="checks">
         <label class="check-row">
@@ -266,175 +306,28 @@
 </dialog>
 
 <style>
-  .print-dialog {
-    width: min(720px, 94vw);
-    overflow: hidden;
-  }
-
-  .dialog-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 12px 16px;
-    border-bottom: 1px solid var(--border);
-  }
-
-  .dialog-header h1 {
-    margin: 0;
-    font-size: 15px;
-    font-weight: 700;
-  }
-
-  .close-btn {
-    width: 28px;
-    height: 28px;
-    border: none;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--ink-muted);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-  }
-
-  .dialog-body {
-    display: grid;
-    grid-template-columns: 220px 1fr;
-    gap: 16px;
-    padding: 16px;
-    max-height: 85vh;
-    overflow-y: auto;
-  }
-
-  @media (max-width: 640px) {
-    .dialog-body {
-      grid-template-columns: 1fr;
-    }
-  }
-
-  .preview-col {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 12px;
-    padding: 12px;
-    border-radius: 10px;
-    background-color: var(--bg-desk);
-    border: 1px solid var(--border);
-  }
-
-  .preview-title,
-  .sheet-estimate {
-    margin: 0;
-    font-size: 12px;
-    color: var(--ink-muted);
-    text-align: center;
-  }
-
-  .sheet-mock {
-    width: 140px;
-    height: 196px;
-    padding: 12px;
-    border-radius: 4px;
-    background-color: #FFFFFF;
-    box-shadow: var(--shadow-paper);
-    display: flex;
-  }
-
-  .sheet-mock.gray {
-    filter: grayscale(1);
-  }
-
-  .sheet-cells {
-    flex: 1;
-    display: grid;
-    grid-template-columns: 1fr;
-    gap: 8px;
-  }
-
-  .sheet-cells.cols-2 {
-    grid-template-columns: 1fr 1fr;
-  }
-
-  .mini-page, .mini-page-canvas {
-    width: 100%; height: 100%; object-fit: contain;
-    border: 1px solid #C9C4B8; background: #FFFFFF;
-  }
-
-  .controls-col {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-
-  .two-col {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 12px;
-  }
-
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    font-size: 12px;
-    font-weight: 500;
-  }
-
-  .field input,
-  .field select {
-    height: 32px;
-    padding: 0 8px;
-    border: 1px solid var(--border-control);
-    border-radius: 6px;
-    background-color: var(--bg-desk);
-    color: var(--ink);
-    font-size: 12.5px;
-  }
-
-  .checks {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .check-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 12.5px;
-    cursor: pointer;
-  }
-
-  .inline-error {
-    padding: 8px 12px;
-    border-radius: 8px;
-    background-color: var(--warn-soft);
-    color: var(--warn-ink);
-    font-size: 12px;
-  }
-
-  .dialog-footer {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-    padding-top: 8px;
-  }
-
-  .btn-accent,
-  .btn-outline {
-    height: 32px;
-    padding: 0 12px;
-    border-radius: 8px;
-    font-size: 12.5px;
-    font-weight: 600;
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    cursor: pointer;
-  }
-
+  .print-dialog { width: min(720px, 94vw); overflow: hidden; }
+  .dialog-header { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+  .dialog-header h1 { margin: 0; font-size: 15px; font-weight: 700; }
+  .close-btn { width: 28px; height: 28px; border: none; border-radius: 6px; background: transparent; color: var(--ink-muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+  .dialog-body { display: grid; grid-template-columns: 220px 1fr; gap: 16px; padding: 16px; max-height: 85vh; overflow-y: auto; }
+  @media (max-width: 640px) { .dialog-body { grid-template-columns: 1fr; } }
+  .preview-col { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 12px; border-radius: 10px; background-color: var(--bg-desk); border: 1px solid var(--border); }
+  .preview-title, .sheet-estimate { margin: 0; font-size: 12px; color: var(--ink-muted); text-align: center; }
+  .sheet-mock { width: 140px; height: 196px; padding: 12px; border-radius: 4px; background-color: #FFFFFF; box-shadow: var(--shadow-paper); display: flex; }
+  .sheet-mock.gray { filter: grayscale(1); }
+  .sheet-cells { flex: 1; display: grid; grid-template-columns: 1fr; gap: 8px; }
+  .sheet-cells.cols-2 { grid-template-columns: 1fr 1fr; }
+  .mini-page, .mini-page-canvas { width: 100%; height: 100%; object-fit: contain; border: 1px solid #C9C4B8; background: #FFFFFF; }
+  .controls-col { display: flex; flex-direction: column; gap: 12px; }
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 500; }
+  .field input, .field select { height: 32px; padding: 0 8px; border: 1px solid var(--border-control); border-radius: 6px; background-color: var(--bg-desk); color: var(--ink); font-size: 12.5px; }
+  .checks { display: flex; flex-direction: column; gap: 8px; }
+  .check-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer; }
+  .inline-error { padding: 8px 12px; border-radius: 8px; background-color: var(--warn-soft); color: var(--warn-ink); font-size: 12px; }
+  .dialog-footer { display: flex; justify-content: flex-end; gap: 8px; padding-top: 8px; }
+  .btn-accent, .btn-outline { height: 32px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
   .btn-accent { border: none; background-color: var(--accent); color: var(--accent-ink); }
   .btn-outline { border: 1px solid var(--border-control); background: transparent; color: var(--ink); }
 </style>

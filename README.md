@@ -6,7 +6,7 @@
     Fast office PDF viewer, strip-sliced MRC compressor, physical redactor, PAdES digital signer, offline Vietnamese OCR, pure-Rust Word/Excel exporter, and privacy-first opt-in AI assistant.
   </p>
   <p>
-    <a href="https://github.com/zun3007/ZunPDF/releases/latest">Download v0.3.0</a> ·
+    <a href="https://github.com/zun3007/ZunPDF/releases/latest">Download v0.6.0</a> ·
     <a href="#features">Features</a> ·
     <a href="#benchmarks">Benchmarks</a> ·
     <a href="#cli-quickstart">CLI Quickstart</a> ·
@@ -18,20 +18,20 @@
 ---
 
 <div align="center">
-  <img src="docs/assets/zunpdf-studio-preview.png" alt="ZunPDF v0.3.0 Desktop Studio Preview" width="90%" />
+  <img src="docs/assets/zunpdf-studio-preview.png" alt="ZunPDF v0.6.0 Desktop Studio Preview" width="90%" />
 </div>
 
-## Download (`v0.3.0` — Windows x64)
+## Download (`v0.6.0` — Windows x64)
 
 Every core binary ships completely offline with `pdfium.dll` bundled inside—no bloated runtimes, no forced telemetry, and under `20 MB` for the installer.
 
 | Package | Approx. Size | Best For | Link |
 | :--- | :--- | :--- | :--- |
-| **Desktop Installer (`.exe`, NSIS)** | ~10.2 MiB | Standard current-user Windows install + Ed25519 auto-updates + default `.pdf` file association | [Download ZunPDF_0.3.0_x64-setup.exe](https://github.com/zun3007/ZunPDF/releases/download/v0.3.0/ZunPDF_0.3.0_x64-setup.exe) |
-| **Enterprise MSI Installer (`.msi`)** | ~15.8 MiB | Group Policy / quiet MSI deployment | [Download ZunPDF_0.3.0_x64_en-US.msi](https://github.com/zun3007/ZunPDF/releases/download/v0.3.0/ZunPDF_0.3.0_x64_en-US.msi) |
-| **Portable Desktop Bundle (`.zip`)** | ~14.9 MiB | Zero-install execution (`ZunPDF.exe` + `pdfium.dll`) | [Download ZunPDF-v0.3.0-windows-x64-portable.zip](https://github.com/zun3007/ZunPDF/releases/download/v0.3.0/ZunPDF-v0.3.0-windows-x64-portable.zip) |
-| **Standalone CLI (`zunpdf.exe`)** | ~11.7 MiB | Batch automation, CI pipelines, headless compression, OCR &amp; export | [Download zunpdf-cli-v0.3.0-windows-x64.zip](https://github.com/zun3007/ZunPDF/releases/download/v0.3.0/zunpdf-cli-v0.3.0-windows-x64.zip) |
-| **Checksums (`SHA256SUMS.txt`)** | — | Verify integrity of every downloaded file | [View SHA256SUMS.txt](https://github.com/zun3007/ZunPDF/releases/download/v0.3.0/SHA256SUMS.txt) |
+| **Desktop Installer (`.exe`, NSIS)** | ~10.23 MiB | Standard current-user Windows install + Ed25519 auto-updates + default `.pdf` file association | [Download ZunPDF_0.6.0_x64-setup.exe](https://github.com/zun3007/ZunPDF/releases/download/v0.6.0/ZunPDF_0.6.0_x64-setup.exe) |
+| **Enterprise MSI Installer (`.msi`)** | ~15.86 MiB | Group Policy / quiet MSI deployment | [Download ZunPDF_0.6.0_x64_en-US.msi](https://github.com/zun3007/ZunPDF/releases/download/v0.6.0/ZunPDF_0.6.0_x64_en-US.msi) |
+| **Portable Desktop Bundle (`.zip`)** | ~15.70 MiB | Zero-install execution (`ZunPDF.exe` + `pdfium.dll`) | [Download ZunPDF_0.6.0_windows_x64_portable.zip](https://github.com/zun3007/ZunPDF/releases/download/v0.6.0/ZunPDF_0.6.0_windows_x64_portable.zip) |
+| **Standalone CLI (`zunpdf.exe`)** | ~12.37 MiB | Batch automation, CI pipelines, headless compression, OCR &amp; export | [Download zunpdf-cli_0.6.0_windows_x64.zip](https://github.com/zun3007/ZunPDF/releases/download/v0.6.0/zunpdf-cli_0.6.0_windows_x64.zip) |
+| **Checksums (`SHA256SUMS.txt`)** | — | Verify integrity of every downloaded file | [View SHA256SUMS.txt](https://github.com/zun3007/ZunPDF/releases/download/v0.6.0/SHA256SUMS.txt) |
 
 ---
 

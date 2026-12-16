@@ -16,8 +16,8 @@ use crate::annotations::apply_annotations_native;
 use crate::compress::compress_pdf_safe;
 use crate::forms::{fill_form_fields, list_form_fields};
 use crate::office_ops::{
-    CompareSide, apply_page_numbers, apply_stamp_image, apply_watermark, compare_documents,
-    compare_documents_summary, compare_page_diff, images_to_pdf, organize_pages,
+    CompareSide, apply_page_numbers, apply_watermark, compare_documents, compare_documents_summary,
+    compare_page_diff, images_to_pdf, organize_pages, place_stamp_or_signature,
 };
 use crate::redact::apply_redactions;
 
@@ -55,6 +55,7 @@ pub(crate) enum OfficeTask {
         password: Option<String>,
         stamp_bytes: Vec<u8>,
         placement: StampPlacement,
+        total_rotation_deg: Option<i16>,
         output: PathBuf,
         reply: mpsc::SyncSender<ZunResult<()>>,
     },
@@ -202,15 +203,17 @@ fn execute_stamp_and_compare_task(pdfium: &Pdfium, policy: &SafetyPolicy, task: 
             password,
             stamp_bytes,
             placement,
+            total_rotation_deg,
             output,
             reply,
         } => {
-            let _ = reply.send(apply_stamp_image(
+            let _ = reply.send(place_stamp_or_signature(
                 pdfium,
                 &input,
                 password.as_deref(),
                 &stamp_bytes,
                 &placement,
+                total_rotation_deg.map(i32::from),
                 &output,
             ));
         }
@@ -437,12 +440,26 @@ impl PdfiumActor {
         placement: StampPlacement,
         output: PathBuf,
     ) -> ZunResult<()> {
+        self.apply_stamp_file_with_rotation(input, password, stamp_bytes, placement, None, output)
+    }
+
+    /// Stamp a visual signature or red seal image upright under optional cumulative rotation (`0/90/180/270`).
+    pub fn apply_stamp_file_with_rotation(
+        &self,
+        input: PathBuf,
+        password: Option<String>,
+        stamp_bytes: Vec<u8>,
+        placement: StampPlacement,
+        total_rotation_deg: Option<i16>,
+        output: PathBuf,
+    ) -> ZunResult<()> {
         self.request(RenderPriority::Adjacent, None, |reply| {
             ActorTask::Office(OfficeTask::ApplyStamp {
                 input,
                 password,
                 stamp_bytes,
                 placement,
+                total_rotation_deg,
                 output,
                 reply,
             })

@@ -5,6 +5,7 @@ mod commands;
 mod commands_office;
 mod commands_phase3;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -78,6 +79,7 @@ fn dispatch(cli: Cli) -> zunpdf_core::ZunResult<()> {
             booklet,
             scale,
             n_up,
+            duplex,
             password,
             dry_run,
         } => commands::run_print(
@@ -94,6 +96,7 @@ fn dispatch(cli: Cli) -> zunpdf_core::ZunResult<()> {
                 scale: scale.into(),
                 n_up: n_up.into(),
                 booklet,
+                duplex: duplex.into(),
             },
             dry_run,
         ),
@@ -302,6 +305,64 @@ fn dispatch_office_security_compare(cmd: Commands) -> zunpdf_core::ZunResult<()>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_sign_request(
+    pfx: Option<PathBuf>,
+    password: String,
+    windows_thumbprint: Option<String>,
+    pkcs11_dll: Option<String>,
+    slot_id: Option<u64>,
+    cert_id: String,
+    reason: String,
+    location: String,
+    tsa_url: Option<String>,
+    visible_page: Option<u32>,
+    visible_rect: Option<&str>,
+) -> zunpdf_core::ZunResult<DigitalSignRequest> {
+    let (source, cert_path_or_id) = if let Some(p) = pfx {
+        (
+            CertificateSourceKind::Pkcs12File,
+            p.to_string_lossy().into_owned(),
+        )
+    } else if let Some(tp) = windows_thumbprint {
+        (CertificateSourceKind::WindowsStore, tp)
+    } else if pkcs11_dll.is_some() || !cert_id.trim().is_empty() {
+        (CertificateSourceKind::Pkcs11Token, cert_id)
+    } else {
+        return Err(ZunError::InvalidArgument(
+            "Supply --pfx, --windows-thumbprint, or --pkcs11-dll".to_string(),
+        ));
+    };
+    let visible_page_index = match visible_page {
+        Some(0) => {
+            return Err(ZunError::InvalidArgument(
+                "--visible-page must be >= 1".to_string(),
+            ));
+        }
+        Some(p) => Some(p - 1),
+        None => None,
+    };
+    let parsed_vis_rect = visible_rect
+        .map(|r| {
+            let pr = commands_office::parse_rect_csv(r)?;
+            Ok::<[f32; 4], ZunError>([pr.left, pr.bottom, pr.right, pr.top])
+        })
+        .transpose()?;
+    Ok(DigitalSignRequest {
+        source,
+        cert_path_or_id,
+        pin_or_password: password,
+        module_path: pkcs11_dll,
+        slot_id,
+        reason: (!reason.trim().is_empty()).then_some(reason),
+        location: (!location.trim().is_empty()).then_some(location),
+        tsa_url,
+        visible_page_index,
+        visible_rect: parsed_vis_rect,
+        stamp_png_bytes: None,
+    })
+}
+
 fn dispatch_phase3(cmd: Commands) -> zunpdf_core::ZunResult<()> {
     match cmd {
         Commands::VerifySig { file, json } => commands_phase3::run_verify_sig(&file, json),
@@ -324,53 +385,20 @@ fn dispatch_phase3(cmd: Commands) -> zunpdf_core::ZunResult<()> {
             visible_rect,
             json,
         } => {
-            let (source, cert_path_or_id) = if let Some(p) = pfx {
-                (
-                    CertificateSourceKind::Pkcs12File,
-                    p.to_string_lossy().into_owned(),
-                )
-            } else if let Some(tp) = windows_thumbprint {
-                (CertificateSourceKind::WindowsStore, tp)
-            } else if pkcs11_dll.is_some() || !cert_id.trim().is_empty() {
-                (CertificateSourceKind::Pkcs11Token, cert_id)
-            } else {
-                return Err(ZunError::InvalidArgument(
-                    "Supply --pfx, --windows-thumbprint, or --pkcs11-dll".to_string(),
-                ));
-            };
-            let visible_page_index = match visible_page {
-                Some(0) => {
-                    return Err(ZunError::InvalidArgument(
-                        "--visible-page must be >= 1".to_string(),
-                    ));
-                }
-                Some(p) => Some(p - 1),
-                None => None,
-            };
-            let parsed_vis_rect = visible_rect
-                .as_deref()
-                .map(|r| {
-                    let pr = commands_office::parse_rect_csv(r)?;
-                    Ok::<[f32; 4], ZunError>([pr.left, pr.bottom, pr.right, pr.top])
-                })
-                .transpose()?;
-            commands_phase3::run_sign(
-                &file,
-                &out,
-                &DigitalSignRequest {
-                    source,
-                    cert_path_or_id,
-                    pin_or_password: password,
-                    module_path: pkcs11_dll,
-                    slot_id,
-                    reason,
-                    location,
-                    tsa_url,
-                    visible_page_index,
-                    visible_rect: parsed_vis_rect,
-                },
-                json,
-            )
+            let req = build_sign_request(
+                pfx,
+                password,
+                windows_thumbprint,
+                pkcs11_dll,
+                slot_id,
+                cert_id,
+                reason,
+                location,
+                tsa_url,
+                visible_page,
+                visible_rect.as_deref(),
+            )?;
+            commands_phase3::run_sign(&file, &out, &req, json)
         }
         Commands::DetectScanned {
             file,
@@ -424,7 +452,6 @@ fn dispatch_phase3_tools(cmd: Commands) -> zunpdf_core::ZunResult<()> {
         } => commands_phase3::run_addons(
             install.map(|a| match a {
                 AddonArg::OcrVi => AddonId::OcrVietnamesePack,
-                AddonArg::FormsV8 => AddonId::InteractiveFormsV8,
             }),
             manifest_url.as_deref(),
             json,
@@ -485,6 +512,8 @@ mod tests {
             "poster-a3",
             "--n-up",
             "2",
+            "--duplex",
+            "long-edge",
             "--grayscale",
             "--booklet",
             "--password",
@@ -498,6 +527,7 @@ mod tests {
                 grayscale: true,
                 booklet: true,
                 dry_run: true,
+                duplex: crate::cli::DuplexArg::LongEdge,
                 password: Some(_),
                 ..
             }
@@ -543,7 +573,10 @@ mod tests {
                 action: FormsSubcommand::Fill { flatten: true, .. }
             }
         ));
+    }
 
+    #[test]
+    fn parses_sign_verify_and_addons_cli_arguments() {
         let sign = Cli::try_parse_from([
             "zunpdf",
             "sign",
@@ -565,6 +598,24 @@ mod tests {
             Commands::Sign {
                 slot_id: Some(2),
                 visible_page: Some(1),
+                ..
+            }
+        ));
+
+        let verify = Cli::try_parse_from(["zunpdf", "verify-sig", "signed.pdf", "--json"])
+            .expect("parse verify-sig");
+        assert!(matches!(
+            verify.command,
+            Commands::VerifySig { json: true, .. }
+        ));
+
+        let addons = Cli::try_parse_from(["zunpdf", "addons", "--install", "ocr-vi", "--json"])
+            .expect("parse addons");
+        assert!(matches!(
+            addons.command,
+            Commands::Addons {
+                install: Some(AddonArg::OcrVi),
+                json: true,
                 ..
             }
         ));

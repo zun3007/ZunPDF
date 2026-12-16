@@ -6,6 +6,7 @@
   import CompressModal from './components/CompressModal.svelte';
   import DocumentToolsModal from './components/DocumentToolsModal.svelte';
   import HomeHub from './components/HomeHub.svelte';
+  import MergeModal from './components/MergeModal.svelte';
   import OcrModal from './components/OcrModal.svelte';
   import OrganizeGrid from './components/OrganizeGrid.svelte';
   import PasswordPromptModal from './components/PasswordPromptModal.svelte';
@@ -59,7 +60,7 @@
     }
     if (ctrl && key === 'p' && studio.activeDoc && noOverlayOpen) {
       event.preventDefault();
-      studio.printDialogOpen = true;
+      void studio.openPrintDialog();
       return;
     }
     if (ctrl && key === 's' && studio.activeDoc && noOverlayOpen) {
@@ -166,26 +167,13 @@
           .then((res) => {
             if (res.available && res.version) {
               studio.availableUpdateVersion = res.version;
+              studio.updateBannerDismissed = false;
               studio.showToast(i18n.msg.updateFound.replace('{version}', res.version));
             }
           })
           .catch(() => undefined);
       }
-      void import('@tauri-apps/api/event')
-        .then(async ({ listen }) => {
-          unlistenFns.push(
-            await listen<string>('open-file', (ev) => {
-              void studio.openPath(ev.payload);
-            }),
-            await listen('request-open-dialog', () => {
-              void studio.openDialogAndFiles();
-            }),
-            await listen<boolean>('tray-warm-changed', (ev) => {
-              studio.trayWarmMode = Boolean(ev.payload);
-            }),
-          );
-        })
-        .catch(() => undefined);
+      unlistenFns.push(studio.initRuntimeListeners());
       void import('@tauri-apps/api/window')
         .then(async ({ getCurrentWindow }) => {
           unlistenFns.push(
@@ -265,6 +253,7 @@
   <CompressModal />
   <DocumentToolsModal />
   <OcrModal />
+  <MergeModal />
   <SettingsAddonsModal />
   <PasswordPromptModal />
   <CompareView />

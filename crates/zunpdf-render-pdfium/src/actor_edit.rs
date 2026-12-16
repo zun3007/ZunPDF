@@ -6,16 +6,22 @@ use std::sync::mpsc::SyncSender;
 
 use pdfium_render::prelude::*;
 use zunpdf_core::{
-    DocMutationStatus, DocumentId, EditableTextBlock, PageMetrics, PdfLinkRegion, RenderPriority,
-    SearchDocumentResponse, SearchOptions, TextEditCommit, ZunError, ZunResult,
+    AnnotationMutationRequest, DocMutationStatus, DocumentId, EditableTextBlock, OcrTextBlock,
+    PageAnnotationItem, PageMetrics, PageOrientationHint, PdfLinkRegion, ProtectOptions,
+    RenderPriority, SearchDocumentResponse, SearchOptions, TableLineSegments, TextEditCommit,
+    TextSpan, ZunError, ZunResult,
 };
 
 use crate::actor::{ActorTask, PdfiumActor};
-use crate::actor_state::{ActorState, DocEntry, paths_refer_same_file};
-use crate::edit_engine::{apply_inline_text_edit, inspect_page_editable_blocks};
+use crate::actor_state::{ActorState, DocEntry, HistoryFrame, paths_refer_same_file};
+use crate::actor_wal::{
+    embed_pending_ocr_into_bytes, maybe_encrypt_doc_bytes, remove_staging_wal, write_staging_wal,
+};
+use crate::edit_engine::{
+    apply_inline_text_edit_with_scan_cache, editable_blocks_from_ocr, inspect_page_editable_blocks,
+};
 use crate::office_ops::write_bytes_atomic;
-use crate::render::maybe_reencrypt_source;
-use crate::search::{extract_page_links, search_document_unicode};
+use crate::search::{extract_page_links, search_document_unicode_with_ocr};
 
 /// Hard per-document undo/redo byte cap (`64 MiB`).
 pub const MAX_UNDO_REDO_BYTES: usize = 64 * 1024 * 1024;
@@ -41,14 +47,36 @@ pub(crate) enum EditTask {
     MutationStatus(DocumentId, Reply<DocMutationStatus>),
     SaveDocument(DocumentId, Option<PathBuf>, Reply<DocMutationStatus>),
     ReleasePathHandles(PathBuf, Reply<()>),
+    SetPageOcrBlocks(
+        DocumentId,
+        u32,
+        Vec<OcrTextBlock>,
+        Option<TableLineSegments>,
+        Option<PageOrientationHint>,
+        Reply<()>,
+    ),
+    GetPageOcrBlocks(DocumentId, u32, Reply<Vec<OcrTextBlock>>),
+    HasBaseScanRaster(DocumentId, u32, Reply<bool>),
+    WriteStagingWal(DocumentId, Reply<PathBuf>),
+    RemoveStagingWal(DocumentId, Reply<()>),
+    ListPageAnnotations(DocumentId, u32, Reply<Vec<PageAnnotationItem>>),
+    MutateAnnotation(DocumentId, AnnotationMutationRequest, MutationReply),
+    DeskewScannedPage(DocumentId, u32, Option<f32>, MutationReply),
+    StageProtectOptions(DocumentId, Option<ProtectOptions>, MutationReply),
+    ExtractStructuredPage(DocumentId, u32, Reply<(Vec<TextSpan>, TableLineSegments)>),
+    AnyDocDirty(Reply<bool>),
+    PlainDocBytes(DocumentId, Reply<Vec<u8>>),
+    CurrentDocPassword(DocumentId, Reply<Option<String>>),
+    EditableBlocksFromCachedOcr(DocumentId, u32, Reply<Vec<EditableTextBlock>>),
 }
 
-fn stack_byte_len(stack: &VecDeque<Vec<u8>>) -> usize {
-    stack.iter().map(Vec::len).sum()
+fn stack_byte_len(stack: &VecDeque<HistoryFrame>) -> usize {
+    stack.iter().map(|f| f.bytes.len()).sum()
 }
 
-fn push_history_bounded(entry: &mut DocEntry, to_undo: bool, bytes: Vec<u8>) -> bool {
-    if bytes.len() > MAX_UNDO_REDO_BYTES {
+fn push_history_bounded(entry: &mut DocEntry, to_undo: bool, frame: HistoryFrame) -> bool {
+    let byte_len = frame.bytes.len();
+    if byte_len > MAX_UNDO_REDO_BYTES {
         if to_undo {
             entry.clean_undo_depth = None;
         }
@@ -59,7 +87,7 @@ fn push_history_bounded(entry: &mut DocEntry, to_undo: bool, bytes: Vec<u8>) -> 
     } else {
         (&mut entry.redo_stack, &mut entry.undo_stack)
     };
-    while stack_byte_len(primary) + stack_byte_len(secondary) + bytes.len() > MAX_UNDO_REDO_BYTES {
+    while stack_byte_len(primary) + stack_byte_len(secondary) + byte_len > MAX_UNDO_REDO_BYTES {
         let popped_undo = if primary.pop_front().is_some() {
             to_undo
         } else if secondary.pop_front().is_some() {
@@ -71,7 +99,7 @@ fn push_history_bounded(entry: &mut DocEntry, to_undo: bool, bytes: Vec<u8>) -> 
             entry.clean_undo_depth = entry.clean_undo_depth.and_then(|d| d.checked_sub(1));
         }
     }
-    primary.push_back(bytes);
+    primary.push_back(frame);
     true
 }
 
@@ -134,13 +162,13 @@ fn try_plain_bytes_from_disk(
 }
 
 impl ActorState {
-    fn entry_mut(&mut self, doc_id: DocumentId) -> ZunResult<&mut DocEntry> {
+    pub(crate) fn entry_mut(&mut self, doc_id: DocumentId) -> ZunResult<&mut DocEntry> {
         self.docs
             .get_mut(&doc_id)
             .ok_or_else(|| ZunError::InvalidArgument(format!("Unknown DocumentId({})", doc_id.0)))
     }
 
-    fn current_plain_bytes(&mut self, doc_id: DocumentId) -> ZunResult<Vec<u8>> {
+    pub(crate) fn current_plain_bytes(&mut self, doc_id: DocumentId) -> ZunResult<Vec<u8>> {
         let (source_path, password) = {
             let entry = self.entry_mut(doc_id)?;
             if let Some(bytes) = entry.patched_bytes.clone() {
@@ -162,7 +190,7 @@ impl ActorState {
             .or_else(|_| clone_pages_to_plain_bytes(pdfium, doc))
     }
 
-    fn swap_doc_bytes_and_metrics(
+    pub(crate) fn swap_doc_bytes_and_metrics(
         &mut self,
         doc_id: DocumentId,
         new_plain_bytes: Vec<u8>,
@@ -183,7 +211,11 @@ impl ActorState {
         Ok((build_status(self.entry_mut(doc_id)?), metrics))
     }
 
-    fn record_undo_snapshot(&mut self, doc_id: DocumentId, prev_bytes: Vec<u8>) -> ZunResult<()> {
+    pub(crate) fn record_undo_snapshot(
+        &mut self,
+        doc_id: DocumentId,
+        prev_bytes: Vec<u8>,
+    ) -> ZunResult<()> {
         let entry = self.entry_mut(doc_id)?;
         entry.redo_stack.clear();
         if entry
@@ -192,7 +224,17 @@ impl ActorState {
         {
             entry.clean_undo_depth = None;
         }
-        let _ = push_history_bounded(entry, true, prev_bytes);
+        let frame = HistoryFrame {
+            bytes: prev_bytes,
+            ocr_blocks: entry.ocr_blocks.clone(),
+            table_lines: entry.table_lines.clone(),
+            orientation_hints: entry.orientation_hints.clone(),
+            ocr_embedded_pages: entry.ocr_embedded_pages.clone(),
+            password: entry.password.clone(),
+            protect_options: entry.protect_options.clone(),
+            initial_owner_locked: entry.initial_owner_locked,
+        };
+        let _ = push_history_bounded(entry, true, frame);
         Ok(())
     }
 
@@ -201,6 +243,7 @@ impl ActorState {
         doc_id: DocumentId,
         page_index: u32,
     ) -> ZunResult<Vec<EditableTextBlock>> {
+        let (ocr, lines) = self.cached_page_ocr(doc_id, page_index);
         let doc = self.ensure_open_doc(doc_id)?;
         let idx = i32::try_from(page_index)
             .map_err(|_| ZunError::InvalidArgument(format!("Page {page_index} overflow")))?;
@@ -208,7 +251,28 @@ impl ActorState {
             .pages()
             .get(idx)
             .map_err(|e| ZunError::PdfOpen(e.to_string()))?;
-        inspect_page_editable_blocks(doc, &page, page_index)
+        let mut blocks = inspect_page_editable_blocks(doc, &page, page_index)?;
+        if let Some(ocr_blocks) = ocr.as_deref()
+            && !ocr_blocks.is_empty()
+        {
+            let ocr_editable =
+                editable_blocks_from_ocr(doc, &page, page_index, ocr_blocks, lines.as_ref());
+            if blocks.is_empty() {
+                return Ok(ocr_editable);
+            }
+            for ob in ocr_editable {
+                let ob_area = ob.rect.area().max(1.0);
+                let overlaps_existing = blocks.iter().any(|eb| {
+                    eb.rect
+                        .intersect(ob.rect)
+                        .is_some_and(|ix| ix.area() > ob_area * 0.35)
+                });
+                if !overlaps_existing {
+                    blocks.push(ob);
+                }
+            }
+        }
+        Ok(blocks)
     }
 
     fn handle_apply_inline_text_edit(
@@ -223,18 +287,43 @@ impl ActorState {
                 commit.page_index
             )));
         }
-        let password = self.entry_mut(doc_id)?.password.clone();
+        let (password, mut base_slot, mut working_slot) = {
+            let entry = self.entry_mut(doc_id)?;
+            (
+                entry.password.clone(),
+                entry.base_scan_rasters.get(&commit.page_index).cloned(),
+                entry.scan_working_rasters.get(&commit.page_index).cloned(),
+            )
+        };
         let prev_bytes = self.current_plain_bytes(doc_id)?;
         let pdfium = self.pdfium;
         let mut mutable_doc = pdfium
             .load_pdf_from_byte_vec(prev_bytes.clone(), password.as_deref())
             .map_err(|e| ZunError::PdfOpen(format!("Editable doc load failure: {e}")))?;
-        apply_inline_text_edit(pdfium, &mut mutable_doc, commit.page_index, commit)?;
+        apply_inline_text_edit_with_scan_cache(
+            pdfium,
+            &mut mutable_doc,
+            commit.page_index,
+            commit,
+            Some(&mut base_slot),
+            Some(&mut working_slot),
+        )?;
         let raw_bytes = mutable_doc
             .save_to_bytes()
             .map_err(|e| ZunError::PdfOpen(format!("save_to_bytes failed: {e}")))?;
         let new_page_count = mutable_doc.pages().len().max(0) as u32;
         drop(mutable_doc);
+        {
+            let entry = self.entry_mut(doc_id)?;
+            if let Some(base) = base_slot {
+                entry.base_scan_rasters.insert(commit.page_index, base);
+            }
+            if let Some(working) = working_slot {
+                entry
+                    .scan_working_rasters
+                    .insert(commit.page_index, working);
+            }
+        }
         let new_bytes =
             zunpdf_struct::load_document_tolerant_bytes(&raw_bytes, "inline_edit.pdf", &[])
                 .and_then(|mut l| {
@@ -261,6 +350,15 @@ impl ActorState {
             .max(0) as u32;
         let prev_bytes = self.current_plain_bytes(doc_id)?;
         self.record_undo_snapshot(doc_id, prev_bytes)?;
+        {
+            let entry = self.entry_mut(doc_id)?;
+            entry.scan_working_rasters.clear();
+            entry.base_scan_rasters.clear();
+            entry.ocr_blocks.clear();
+            entry.ocr_embedded_pages.clear();
+            entry.table_lines.clear();
+            entry.orientation_hints.clear();
+        }
         self.swap_doc_bytes_and_metrics(doc_id, new_plain_bytes, new_page_count)
     }
 
@@ -269,7 +367,7 @@ impl ActorState {
         doc_id: DocumentId,
         is_undo: bool,
     ) -> ZunResult<(DocMutationStatus, Vec<PageMetrics>)> {
-        let target_bytes = {
+        let target_frame = {
             let entry = self.entry_mut(doc_id)?;
             if is_undo {
                 entry.undo_stack.pop_back()
@@ -277,7 +375,7 @@ impl ActorState {
                 entry.redo_stack.pop_back()
             }
         };
-        let Some(target_bytes) = target_bytes else {
+        let Some(target_frame) = target_frame else {
             let metrics = self.handle_all_page_metrics(doc_id)?;
             return Ok((build_status(self.entry_mut(doc_id)?), metrics));
         };
@@ -285,14 +383,62 @@ impl ActorState {
         let password = self.entry_mut(doc_id)?.password.clone();
         let target_pages = self
             .pdfium
-            .load_pdf_from_byte_slice(&target_bytes, password.as_deref())
+            .load_pdf_from_byte_slice(&target_frame.bytes, password.as_deref())
             .map_err(|e| ZunError::PdfOpen(format!("History snapshot corrupt: {e}")))?
             .pages()
             .len()
             .max(0) as u32;
         let entry = self.entry_mut(doc_id)?;
-        let _ = push_history_bounded(entry, !is_undo, cur_bytes);
-        self.swap_doc_bytes_and_metrics(doc_id, target_bytes, target_pages)
+        let cur_frame = HistoryFrame {
+            bytes: cur_bytes,
+            ocr_blocks: std::mem::replace(&mut entry.ocr_blocks, target_frame.ocr_blocks),
+            table_lines: std::mem::replace(&mut entry.table_lines, target_frame.table_lines),
+            orientation_hints: std::mem::replace(
+                &mut entry.orientation_hints,
+                target_frame.orientation_hints,
+            ),
+            ocr_embedded_pages: std::mem::replace(
+                &mut entry.ocr_embedded_pages,
+                target_frame.ocr_embedded_pages,
+            ),
+            password: std::mem::replace(&mut entry.password, target_frame.password),
+            protect_options: std::mem::replace(
+                &mut entry.protect_options,
+                target_frame.protect_options,
+            ),
+            initial_owner_locked: std::mem::replace(
+                &mut entry.initial_owner_locked,
+                target_frame.initial_owner_locked,
+            ),
+        };
+        entry.scan_working_rasters.clear();
+        let _ = push_history_bounded(entry, !is_undo, cur_frame);
+        if !entry.undo_stack.is_empty() || entry.clean_undo_depth != Some(0) {
+            entry.base_scan_rasters.clear();
+        }
+        self.swap_doc_bytes_and_metrics(doc_id, target_frame.bytes, target_pages)
+    }
+
+    fn current_authoritative_bytes(
+        &mut self,
+        doc_id: DocumentId,
+    ) -> ZunResult<(Vec<u8>, Vec<u32>)> {
+        let plain_bytes = self.current_plain_bytes(doc_id)?;
+        let (password, ocr_blocks, embedded_pages) = {
+            let entry = self.entry_mut(doc_id)?;
+            (
+                entry.password.clone(),
+                entry.ocr_blocks.clone(),
+                entry.ocr_embedded_pages.clone(),
+            )
+        };
+        embed_pending_ocr_into_bytes(
+            self.pdfium,
+            plain_bytes,
+            password.as_deref(),
+            &ocr_blocks,
+            &embedded_pages,
+        )
     }
 
     fn handle_save_document(
@@ -300,25 +446,29 @@ impl ActorState {
         doc_id: DocumentId,
         output_path: Option<PathBuf>,
     ) -> ZunResult<DocMutationStatus> {
-        let plain_bytes = self.current_plain_bytes(doc_id)?;
-        let (source_path, password, target_path, same_file) = {
+        let (plain_bytes, newly_embedded) = self.current_authoritative_bytes(doc_id)?;
+        let (source_path, target_path, same_file, final_bytes) = {
             let entry = self.entry_mut(doc_id)?;
             let target = output_path.unwrap_or_else(|| entry.path.clone());
-            (
-                entry.path.clone(),
-                entry.password.clone(),
-                target.clone(),
-                paths_refer_same_file(&target, &entry.path),
-            )
+            let same = paths_refer_same_file(&target, &entry.path);
+            let final_bytes = maybe_encrypt_doc_bytes(entry, plain_bytes)?;
+            (entry.path.clone(), target, same, final_bytes)
         };
-        let final_bytes = maybe_reencrypt_source(plain_bytes, &source_path, password.as_deref())?;
         self.release_handles_for_path(&target_path);
         write_bytes_atomic(&final_bytes, &target_path)?;
         self.invalidate_cache_for_path(&target_path);
+        let _ = remove_staging_wal(&target_path);
+        if same_file {
+            let _ = remove_staging_wal(&source_path);
+        }
         let entry = self.entry_mut(doc_id)?;
         if !same_file {
             entry.path = target_path;
         }
+        for page_idx in newly_embedded {
+            entry.ocr_embedded_pages.insert(page_idx);
+        }
+        entry.base_scan_rasters.clear();
         (
             entry.patched_bytes,
             entry.open_doc,
@@ -331,10 +481,14 @@ impl ActorState {
     pub(crate) fn execute_edit_task(&mut self, task: EditTask) {
         match task {
             EditTask::SearchDocumentV2(id, q, o, r) => {
-                let _ = r.send(
-                    self.ensure_open_doc(id)
-                        .and_then(|d| search_document_unicode(d, &q, &o)),
-                );
+                let res = self
+                    .entry_mut(id)
+                    .map(|e| (e.ocr_blocks.clone(), e.table_lines.clone()))
+                    .and_then(|(ocr, lines)| {
+                        let d = self.ensure_open_doc(id)?;
+                        search_document_unicode_with_ocr(d, &q, &o, &ocr, &lines)
+                    });
+                let _ = r.send(res);
             }
             EditTask::ExtractPageLinks(id, p, r) => {
                 let _ = r.send(self.handle_page_action(id, p, extract_page_links));
@@ -346,7 +500,7 @@ impl ActorState {
                 let _ = r.send(self.handle_apply_inline_text_edit(id, &c));
             }
             EditTask::CurrentDocBytes(id, r) => {
-                let res = self.current_plain_bytes(id).and_then(|b| {
+                let res = self.current_authoritative_bytes(id).and_then(|(b, _)| {
                     let e = self.entry_mut(id)?;
                     Ok((b, e.path.clone(), e.password.clone()))
                 });
@@ -355,6 +509,12 @@ impl ActorState {
             EditTask::StageBytesMutation(id, b, r) => {
                 let _ = r.send(self.handle_stage_bytes_mutation(id, b));
             }
+            other => self.execute_history_edit_task(other),
+        }
+    }
+
+    fn execute_history_edit_task(&mut self, task: EditTask) {
+        match task {
             EditTask::UndoDocument(id, r) => {
                 let _ = r.send(self.apply_history_step(id, true));
             }
@@ -371,6 +531,73 @@ impl ActorState {
                 self.invalidate_cache_for_path(&path);
                 let _ = r.send(Ok(()));
             }
+            EditTask::PlainDocBytes(id, r) => {
+                let _ = r.send(self.current_plain_bytes(id));
+            }
+            EditTask::CurrentDocPassword(id, r) => {
+                let _ = r.send(self.entry_mut(id).map(|e| e.password.clone()));
+            }
+            other => self.execute_ocr_wal_annot_task(other),
+        }
+    }
+
+    fn execute_ocr_wal_annot_task(&mut self, task: EditTask) {
+        match task {
+            EditTask::SetPageOcrBlocks(id, p, blocks, lines, hint, r) => {
+                let _ = r.send(self.handle_set_page_ocr_blocks(id, p, blocks, lines, hint));
+            }
+            EditTask::GetPageOcrBlocks(id, p, r) => {
+                let _ = r.send(self.handle_get_page_ocr_blocks(id, p));
+            }
+            EditTask::HasBaseScanRaster(id, p, r) => {
+                let _ = r.send(
+                    self.entry_mut(id)
+                        .map(|e| e.base_scan_rasters.contains_key(&p)),
+                );
+            }
+            EditTask::WriteStagingWal(id, r) => {
+                let res = self.current_authoritative_bytes(id).and_then(|(b, _)| {
+                    let entry = self.entry_mut(id)?;
+                    let out_bytes = maybe_encrypt_doc_bytes(entry, b)?;
+                    write_staging_wal(&entry.path, &out_bytes)
+                });
+                let _ = r.send(res);
+            }
+            EditTask::RemoveStagingWal(id, r) => {
+                let res = self
+                    .entry_mut(id)
+                    .map(|e| e.path.clone())
+                    .and_then(|p| remove_staging_wal(&p));
+                let _ = r.send(res);
+            }
+            other => self.execute_annot_protect_task(other),
+        }
+    }
+
+    fn execute_annot_protect_task(&mut self, task: EditTask) {
+        match task {
+            EditTask::ListPageAnnotations(id, p, r) => {
+                let _ = r.send(self.handle_list_page_annotations(id, p));
+            }
+            EditTask::MutateAnnotation(id, req, r) => {
+                let _ = r.send(self.handle_mutate_annotation(id, &req));
+            }
+            EditTask::DeskewScannedPage(id, p, deg, r) => {
+                let _ = r.send(self.handle_deskew_scanned_page(id, p, deg));
+            }
+            EditTask::StageProtectOptions(id, opts, r) => {
+                let _ = r.send(self.handle_stage_protect_options(id, opts));
+            }
+            EditTask::ExtractStructuredPage(id, p, r) => {
+                let _ = r.send(self.handle_extract_structured_page(id, p));
+            }
+            EditTask::AnyDocDirty(r) => {
+                let _ = r.send(Ok(self.docs.values().any(|e| e.is_dirty)));
+            }
+            EditTask::EditableBlocksFromCachedOcr(id, p, r) => {
+                let _ = r.send(self.handle_editable_blocks_from_cached_ocr(id, p));
+            }
+            _ => {}
         }
     }
 }
@@ -487,6 +714,8 @@ impl PdfiumActor {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+
     use super::*;
 
     #[test]
@@ -502,24 +731,37 @@ mod tests {
             clean_undo_depth: Some(0),
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
+            ocr_blocks: HashMap::new(),
+            table_lines: HashMap::new(),
+            orientation_hints: HashMap::new(),
+            ocr_embedded_pages: HashSet::new(),
+            base_scan_rasters: HashMap::new(),
+            scan_working_rasters: HashMap::new(),
+            initial_owner_locked: false,
+            protect_options: None,
         };
-        assert!(push_history_bounded(
-            &mut e,
-            true,
-            vec![1; 35 * 1024 * 1024]
-        ));
+        let mk_frame = |fill: u8, mb: usize| HistoryFrame {
+            bytes: vec![fill; mb * 1024 * 1024],
+            ocr_blocks: HashMap::new(),
+            table_lines: HashMap::new(),
+            orientation_hints: HashMap::new(),
+            ocr_embedded_pages: HashSet::new(),
+            password: None,
+            protect_options: None,
+            initial_owner_locked: false,
+        };
+        assert!(push_history_bounded(&mut e, true, mk_frame(1, 35)));
         assert_eq!(e.clean_undo_depth, Some(0));
         e.clean_undo_depth = Some(1);
-        assert!(push_history_bounded(
-            &mut e,
-            true,
-            vec![2; 35 * 1024 * 1024]
-        ));
+        assert!(push_history_bounded(&mut e, true, mk_frame(2, 35)));
         assert_eq!((e.undo_stack.len(), e.clean_undo_depth), (1, Some(0)));
         assert!(!push_history_bounded(
             &mut e,
             true,
-            vec![3; MAX_UNDO_REDO_BYTES + 1]
+            HistoryFrame {
+                bytes: vec![3; MAX_UNDO_REDO_BYTES + 1],
+                ..mk_frame(3, 0)
+            }
         ));
         assert_eq!(e.clean_undo_depth, None);
     }

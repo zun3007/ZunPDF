@@ -1,17 +1,27 @@
 <script lang="ts">
-  import { Highlighter, MessageSquarePlus, ShieldAlert, Trash2, Type, Underline } from 'lucide-svelte';
+  import { Highlighter, MessageSquarePlus, ShieldAlert, Square, Strikethrough, Trash2, Type, Underline } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
   import { rovingTabs } from '../lib/a11y';
   import { applyAnnotations, pickSavePdfDialog } from '../lib/ipc_office';
   import { studio } from '../lib/store.svelte';
-  import type { AnnotationKind } from '../lib/types';
+  import type { AnnotationKind, PageAnnotationItem } from '../lib/types';
   import { effectiveBox } from '../lib/viewport_math';
   import RedactionPanel from './RedactionPanel.svelte';
 
   let modeTab = $state<'notes' | 'redact'>('notes');
   let saving = $state(false);
+  let pageAnnots = $state<PageAnnotationItem[]>([]);
 
   const doc = $derived(studio.activeDoc);
+
+  $effect(() => {
+    if (!doc || studio.activeLens !== 'annotate') { pageAnnots = []; return; }
+    let canceled = false;
+    void studio.loadPageAnnotations(doc.docId, doc.versionBump, doc.currentPage).then((items) => {
+      if (!canceled) pageAnnots = items;
+    });
+    return () => { canceled = true; };
+  });
 
   const SWATCHES: Array<{
     labelKey: 'swatchYellow' | 'swatchTeal' | 'swatchBlue' | 'swatchRed';
@@ -178,6 +188,24 @@
           >
             <Type size={14} /> <span>{i18n.msg.annotateFreeText}</span>
           </button>
+          <button
+            type="button"
+            class="tool-chip"
+            class:selected={studio.annotateMode === 'Strikethrough'}
+            aria-pressed={studio.annotateMode === 'Strikethrough'}
+            onclick={() => selectTool('Strikethrough')}
+          >
+            <Strikethrough size={14} /> <span>{i18n.msg.annotateStrikethrough}</span>
+          </button>
+          <button
+            type="button"
+            class="tool-chip"
+            class:selected={studio.annotateMode === 'Rectangle'}
+            aria-pressed={studio.annotateMode === 'Rectangle'}
+            onclick={() => selectTool('Rectangle')}
+          >
+            <Square size={14} /> <span>{i18n.msg.annotateRectangle}</span>
+          </button>
         </div>
 
         <div class="swatch-row" aria-label={i18n.msg.annotateColorLabel}>
@@ -204,7 +232,7 @@
       </div>
 
       <div class="items-list">
-        {#if studio.pendingAnnotations.length === 0}
+        {#if studio.pendingAnnotations.length === 0 && pageAnnots.length === 0}
           <p class="empty-msg">{i18n.msg.annotateEmpty}</p>
         {:else}
           {#each studio.pendingAnnotations as item (item.uid)}
@@ -213,7 +241,7 @@
                 <button
                   type="button"
                   class="page-badge tabular-nums"
-                  onclick={() => studio.jumpToPage(item.page_index)}
+                  onclick={() => { studio.selectedObjectUid = item.uid; studio.jumpToPage(item.page_index); }}
                 >
                   <span class="color-dot" style:background-color={colorCss(item.color_rgb)}></span>
                   <span>{i18n.msg.pageLabel} {item.page_index + 1}</span>
@@ -233,7 +261,30 @@
                 aria-label={i18n.msg.annotateTextPlaceholder}
                 placeholder={i18n.msg.annotateTextPlaceholder}
                 bind:value={item.contents}
+                oninput={() => studio.markDirtyAndSyncWal()}
               />
+            </div>
+          {/each}
+          {#each pageAnnots as saved (saved.id)}
+            <div class="annot-card">
+              <div class="card-head">
+                <button
+                  type="button"
+                  class="page-badge tabular-nums"
+                  onclick={() => { studio.selectedObjectUid = `p:${saved.id}`; studio.jumpToPage(saved.page_index); }}
+                >
+                  <span class="color-dot" style:background-color={colorCss(saved.color_rgb)}></span>
+                  <span>{saved.contents || saved.kind}</span>
+                </button>
+                <button
+                  type="button"
+                  class="del-btn"
+                  onclick={() => void studio.mutateTabAnnotation({ action: 'Delete', page_index: saved.page_index, annotation_id: saved.id })}
+                  aria-label={i18n.msg.objectDelete}
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
             </div>
           {/each}
         {/if}

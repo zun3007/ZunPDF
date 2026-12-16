@@ -12,18 +12,22 @@
     unlockDocument,
   } from '../lib/ipc_office';
   import { exportOfficeDocument, pickSaveOfficeDialog } from '../lib/ipc_phase3';
+  import { stagePageNumbers, stageProtectPdf, stageWatermark } from '../lib/ipc_stage';
+  import { hexToRgbTuple } from '../lib/doc_mutations';
   import { studio } from '../lib/store.svelte';
   import type { DocumentToolTab, PageNumberPosition } from '../lib/types';
+  import ToolLivePreview from './ToolLivePreview.svelte';
 
   let dialogEl = $state<HTMLDialogElement | null>(null);
   let running = $state(false);
   let errorMsg = $state<string | null>(null);
   let pressedOutside = false;
 
-  // Watermark fields
   let wmText = $state(i18n.locale === 'vi' ? 'TÀI LIỆU NỘI BỘ' : 'CONFIDENTIAL');
   let wmOpacity = $state(0.25);
   let wmAngle = $state(38);
+  let wmColorHex = $state('#0f6e6e');
+  let wmFontSize = $state(48);
   let wmPages = $state('');
 
   // Page numbering fields
@@ -75,102 +79,78 @@
     return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
   }
 
-  async function runWatermark(): Promise<void> {
-    if (!doc) return;
-    const out = await pickSavePdfDialog(`watermarked-${doc.title}`);
-    if (!out) return;
-    running = true;
-    errorMsg = null;
-    try {
-      await applyWatermark(
-        doc.path,
-        {
-          text: wmText,
-          opacity: wmOpacity,
-          font_size: 48,
-          angle_deg: wmAngle,
-          color_rgb: [15, 110, 110],
-          page_ranges: wmPages,
-        },
-        out,
-        doc.password,
-      );
-      if (!out.startsWith('preview://')) await studio.openOrReloadPath(out, doc.password);
-      close();
-    } catch (err) {
-      errorMsg = String(err);
-    } finally {
-      running = false;
-    }
+  function buildWmOpts() {
+    return { text: wmText, opacity: wmOpacity, font_size: wmFontSize, angle_deg: wmAngle, color_rgb: hexToRgbTuple(wmColorHex), page_ranges: wmPages };
+  }
+  function buildNumOpts() {
+    return {
+      prefix: numPrefix, start_number: Math.max(1, Math.floor(Number(numStart) || 1)),
+      pad_digits: Math.min(8, Math.max(1, Math.floor(Number(numPad) || 1))), position: numPos, font_size: 10.5, page_ranges: '',
+    };
   }
 
-  async function runNumbers(): Promise<void> {
+  async function runWatermark(saveCopy = false): Promise<void> {
     if (!doc) return;
-    const out = await pickSavePdfDialog(`numbered-${doc.title}`);
-    if (!out) return;
-    running = true;
-    errorMsg = null;
+    running = true; errorMsg = null;
     try {
-      await applyPageNumbers(
-        doc.path,
-        {
-          prefix: numPrefix,
-          start_number: Math.max(1, Math.floor(Number(numStart) || 1)),
-          pad_digits: Math.min(8, Math.max(1, Math.floor(Number(numPad) || 1))),
-          position: numPos,
-          font_size: 10.5,
-          page_ranges: '',
-        },
-        out,
-        doc.password,
-      );
-      if (!out.startsWith('preview://')) await studio.openOrReloadPath(out, doc.password);
-      close();
-    } catch (err) {
-      errorMsg = String(err);
-    } finally {
-      running = false;
-    }
-  }
-
-  async function runSecurity(): Promise<void> {
-    if (!doc) return;
-    const out = await pickSavePdfDialog(
-      secMode === 'protect' ? `protected-${doc.title}` : `unlocked-${doc.title}`,
-    );
-    if (!out) return;
-    running = true;
-    errorMsg = null;
-    try {
-      if (secMode === 'protect') {
-        await protectDocument(
-          doc.path,
-          {
-            user_password: userPw,
-            owner_password: ownerPw,
-            allow_print: allowPrint,
-            allow_copy: allowCopy,
-            allow_modify: allowModify,
-          },
-          out,
-          doc.password,
-        );
-        if (!out.startsWith('preview://')) {
-          await studio.openOrReloadPath(out, userPw || null);
+      if (!saveCopy) {
+        if (await studio.runDocMutation(doc, () => stageWatermark(doc.docId, buildWmOpts()))) {
+          studio.showToast(i18n.msg.stagedToDraftToast); close();
         }
+        return;
+      }
+      const out = await pickSavePdfDialog(`watermarked-${doc.title}`);
+      if (!out) return;
+      await applyWatermark(doc.path, buildWmOpts(), out, doc.password);
+      if (!out.startsWith('preview://')) await studio.openOrReloadPath(out, doc.password);
+      close();
+    } catch (err) { errorMsg = String(err); }
+    finally { running = false; }
+  }
+
+  async function runNumbers(saveCopy = false): Promise<void> {
+    if (!doc) return;
+    running = true; errorMsg = null;
+    try {
+      if (!saveCopy) {
+        if (await studio.runDocMutation(doc, () => stagePageNumbers(doc.docId, buildNumOpts()))) {
+          studio.showToast(i18n.msg.stagedToDraftToast); close();
+        }
+        return;
+      }
+      const out = await pickSavePdfDialog(`numbered-${doc.title}`);
+      if (!out) return;
+      await applyPageNumbers(doc.path, buildNumOpts(), out, doc.password);
+      if (!out.startsWith('preview://')) await studio.openOrReloadPath(out, doc.password);
+      close();
+    } catch (err) { errorMsg = String(err); }
+    finally { running = false; }
+  }
+
+  async function runSecurity(saveCopy = false): Promise<void> {
+    if (!doc) return;
+    const opts = { user_password: userPw, owner_password: ownerPw, allow_print: allowPrint, allow_copy: allowCopy, allow_modify: allowModify };
+    running = true; errorMsg = null;
+    try {
+      if (secMode === 'protect' && !saveCopy) {
+        if (await studio.runDocMutation(doc, () => stageProtectPdf(doc.docId, opts))) {
+          studio.showToast(i18n.msg.stagedToDraftToast); close();
+        }
+        return;
+      }
+      const out = await pickSavePdfDialog(secMode === 'protect' ? `protected-${doc.title}` : `unlocked-${doc.title}`);
+      if (!out) return;
+      if (secMode === 'protect') {
+        await protectDocument(doc.path, opts, out, doc.password);
+        if (!out.startsWith('preview://')) await studio.openOrReloadPath(out, userPw || null);
       } else {
         await unlockDocument(doc.path, unlockPw, out);
         if (!out.startsWith('preview://')) await studio.openOrReloadPath(out, null);
       }
-      studio.showToast(
-        secMode === 'protect' ? i18n.msg.secProtectedSuccess : i18n.msg.secUnlockedSuccess,
-      );
+      studio.showToast(secMode === 'protect' ? i18n.msg.secProtectedSuccess : i18n.msg.secUnlockedSuccess);
       close();
-    } catch (err) {
-      errorMsg = String(err);
-    } finally {
-      running = false;
-    }
+    } catch (err) { errorMsg = String(err); }
+    finally { running = false; }
   }
 
   async function runImagesBuild(): Promise<void> {
@@ -222,12 +202,14 @@
 <dialog
   bind:this={dialogEl}
   use:modalDialog={{ open: studio.toolsModalOpen, onClose: close }}
+  closedby="any"
   class="tools-dialog"
   aria-label={i18n.msg.toolsTitle}
   oncancel={(e) => {
     e.preventDefault();
     close();
   }}
+  onclose={close}
   onpointerdown={(e) => {
     pressedOutside = isOutside(e);
   }}
@@ -262,53 +244,52 @@
 
   <div class="modal-body">
     {#if studio.toolsModalTab === 'watermark'}
-      <label class="field">
-        <span>{i18n.msg.wmTextLabel}</span>
-        <input type="text" bind:value={wmText} />
-      </label>
-      <div class="field-row">
-        <label class="field">
-          <span>{i18n.msg.wmOpacityLabel}: {Math.round(wmOpacity * 100)}%</span>
-          <input type="range" min="0.08" max="0.8" step="0.05" bind:value={wmOpacity} />
-        </label>
-        <label class="field">
-          <span>{i18n.msg.wmAngleLabel}: {wmAngle}°</span>
-          <input type="range" min="-60" max="60" step="5" bind:value={wmAngle} />
-        </label>
+      <div class="preview-split">
+        <div class="tool-fields">
+          <label class="field"><span>{i18n.msg.wmTextLabel}</span><input type="text" bind:value={wmText} /></label>
+          <div class="field-row">
+            <label class="field"><span>{i18n.msg.wmColorLabel}</span><input type="color" bind:value={wmColorHex} /></label>
+            <label class="field"><span>{i18n.msg.wmFontSizeLabel}: {wmFontSize}</span><input type="range" min="18" max="96" step="2" bind:value={wmFontSize} /></label>
+          </div>
+          <div class="field-row">
+            <label class="field"><span>{i18n.msg.wmOpacityLabel}: {Math.round(wmOpacity * 100)}%</span><input type="range" min="0.08" max="0.8" step="0.05" bind:value={wmOpacity} /></label>
+            <label class="field"><span>{i18n.msg.wmAngleLabel}: {wmAngle}°</span><input type="range" min="-60" max="60" step="5" bind:value={wmAngle} /></label>
+          </div>
+          <label class="field"><span>{i18n.msg.wmPagesLabel}</span><input type="text" bind:value={wmPages} placeholder="1-3, 5" /></label>
+        </div>
+        {#if doc}
+          <ToolLivePreview docId={doc.docId} pageIndex={doc.currentPage} mode="watermark" {wmText} {wmOpacity} {wmAngle} {wmColorHex} {wmFontSize} {numPrefix} {numStart} {numPad} {numPos} />
+        {/if}
       </div>
-      <label class="field">
-        <span>{i18n.msg.wmPagesLabel}</span>
-        <input type="text" bind:value={wmPages} placeholder="1-3, 5" />
-      </label>
-      <button type="button" class="btn-primary" disabled={running || !doc || !wmText.trim()} onclick={() => runWatermark()}>
-        {i18n.msg.wmApply}
-      </button>
+      <div class="seg-row">
+        <button type="button" class="btn-primary" disabled={running || !doc || !wmText.trim()} onclick={() => runWatermark()}>{i18n.msg.organizeStageInPlace}</button>
+        <button type="button" class="btn-outline" disabled={running || !doc || !wmText.trim()} onclick={() => void runWatermark(true)}>{i18n.msg.saveAsNewFileBtn}</button>
+      </div>
     {:else if studio.toolsModalTab === 'numbers'}
-      <label class="field">
-        <span>{i18n.msg.numPrefixLabel}</span>
-        <input type="text" bind:value={numPrefix} />
-      </label>
-      <div class="field-row">
-        <label class="field">
-          <span>{i18n.msg.numStartLabel}</span>
-          <input type="number" min="1" bind:value={numStart} />
-        </label>
-        <label class="field">
-          <span>{i18n.msg.numPadLabel}</span>
-          <input type="number" min="1" max="6" bind:value={numPad} />
-        </label>
+      <div class="preview-split">
+        <div class="tool-fields">
+          <label class="field"><span>{i18n.msg.numPrefixLabel}</span><input type="text" bind:value={numPrefix} /></label>
+          <div class="field-row">
+            <label class="field"><span>{i18n.msg.numStartLabel}</span><input type="number" min="1" bind:value={numStart} /></label>
+            <label class="field"><span>{i18n.msg.numPadLabel}</span><input type="number" min="1" max="6" bind:value={numPad} /></label>
+          </div>
+          <label class="field">
+            <span>{i18n.msg.numPosLabel}</span>
+            <select bind:value={numPos}>
+              <option value="BottomCenter">{i18n.msg.numPosBottomCenter}</option>
+              <option value="BottomRight">{i18n.msg.numPosBottomRight}</option>
+              <option value="TopRight">{i18n.msg.numPosTopRight}</option>
+            </select>
+          </label>
+        </div>
+        {#if doc}
+          <ToolLivePreview docId={doc.docId} pageIndex={doc.currentPage} mode="numbers" {wmText} {wmOpacity} {wmAngle} {wmColorHex} {wmFontSize} {numPrefix} {numStart} {numPad} {numPos} />
+        {/if}
       </div>
-      <label class="field">
-        <span>{i18n.msg.numPosLabel}</span>
-        <select bind:value={numPos}>
-          <option value="BottomCenter">{i18n.msg.numPosBottomCenter}</option>
-          <option value="BottomRight">{i18n.msg.numPosBottomRight}</option>
-          <option value="TopRight">{i18n.msg.numPosTopRight}</option>
-        </select>
-      </label>
-      <button type="button" class="btn-primary" disabled={running || !doc} onclick={() => runNumbers()}>
-        {i18n.msg.numApply}
-      </button>
+      <div class="seg-row">
+        <button type="button" class="btn-primary" disabled={running || !doc} onclick={() => runNumbers()}>{i18n.msg.organizeStageInPlace}</button>
+        <button type="button" class="btn-outline" disabled={running || !doc} onclick={() => void runNumbers(true)}>{i18n.msg.saveAsNewFileBtn}</button>
+      </div>
     {:else if studio.toolsModalTab === 'security'}
       <div class="seg-row">
         <button type="button" class="seg-btn" class:selected={secMode === 'protect'} aria-pressed={secMode === 'protect'} onclick={() => (secMode = 'protect')}>
@@ -330,9 +311,14 @@
         <label class="check-row"><input type="checkbox" bind:checked={allowPrint} /><span>{i18n.msg.secAllowPrint}</span></label>
         <label class="check-row"><input type="checkbox" bind:checked={allowCopy} /><span>{i18n.msg.secAllowCopy}</span></label>
         <label class="check-row"><input type="checkbox" bind:checked={allowModify} /><span>{i18n.msg.secAllowModify}</span></label>
-        <button type="button" class="btn-primary" disabled={running || !doc || (!userPw && !ownerPw)} onclick={() => runSecurity()}>
-          {i18n.msg.secApplyProtect}
-        </button>
+        <div class="seg-row">
+          <button type="button" class="btn-primary" disabled={running || !doc || (!userPw && !ownerPw)} onclick={() => runSecurity()}>
+            {i18n.msg.organizeStageInPlace}
+          </button>
+          <button type="button" class="btn-outline" disabled={running || !doc || (!userPw && !ownerPw)} onclick={() => void runSecurity(true)}>
+            {i18n.msg.saveAsNewFileBtn}
+          </button>
+        </div>
       {:else}
         <label class="field">
           <span>{i18n.msg.secUnlockPw}</span>
@@ -392,6 +378,9 @@
   .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-muted); }
   .field input[type="text"], .field input[type="number"], .field input[type="password"], .field select { height: 32px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--border-control); background: var(--bg-desk); color: var(--ink); font-size: 12.5px; }
   .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .preview-split { display: grid; grid-template-columns: 1fr 176px; gap: 12px; align-items: start; }
+  .tool-fields { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+  .field input[type="color"] { width: 100%; height: 32px; padding: 2px; border: 1px solid var(--border-control); border-radius: 7px; background: var(--bg-desk); }
   .seg-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .seg-btn { height: 30px; border-radius: 7px; border: 1px solid var(--border-control); background: var(--bg-desk); color: var(--ink-muted); font-size: 12px; font-weight: 600; cursor: pointer; }
   .seg-btn.selected { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }

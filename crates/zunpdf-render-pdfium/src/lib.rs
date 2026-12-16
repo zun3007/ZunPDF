@@ -4,9 +4,12 @@ pub mod actor;
 pub mod actor_edit;
 pub(crate) mod actor_ops;
 pub mod actor_state;
+pub mod actor_wal;
 pub mod annotations;
+pub mod annotations_crud;
 pub mod cache;
 pub mod compress;
+mod compress_palette;
 pub mod edit_engine;
 mod edit_layout;
 pub mod font_match;
@@ -14,6 +17,7 @@ pub mod forms;
 pub mod legacy_vn;
 pub mod loader;
 pub mod ocr_embed;
+mod office_compare;
 pub mod office_ops;
 pub mod print;
 #[cfg(target_os = "windows")]
@@ -23,23 +27,29 @@ pub mod render;
 pub mod scan_inpaint;
 pub mod search;
 pub mod text;
+pub mod vector_rules;
 
 pub use actor::PdfiumActor;
 pub use actor_edit::MAX_UNDO_REDO_BYTES;
 pub use actor_state::{OpenedFullSummary, OpenedSummary};
+pub use actor_wal::{read_staging_wal, remove_staging_wal, staging_wal_path, write_staging_wal};
 pub use annotations::apply_annotations_native;
+pub use annotations_crud::{list_page_annotations_from_bytes, mutate_annotation_in_bytes};
 pub use cache::{BoundedTileCache, DEFAULT_TILE_CACHE_BYTES, TileCacheStats};
 pub use compress::{
     classify_is_cad_or_lineart, compress_pdf_safe, compute_worst_patch_ssim, quantize_cad_indexed,
 };
-pub use edit_engine::{apply_inline_text_edit, inspect_page_editable_blocks};
+pub use edit_engine::{
+    apply_inline_text_edit, editable_blocks_from_ocr, inspect_page_editable_blocks,
+};
 pub use font_match::{FontMatchSpec, load_matched_vietnamese_font};
 pub use forms::{fill_form_fields, list_form_fields};
 pub use loader::{bind_pdfium, resolve_pdfium_library_path};
-pub use ocr_embed::embed_invisible_text_layer;
+pub use ocr_embed::{embed_invisible_text_layer, embed_ocr_blocks_on_doc};
 pub use office_ops::{
-    apply_page_numbers, apply_stamp_image, apply_watermark, compare_documents, images_to_pdf,
-    organize_pages, remove_white_background,
+    apply_page_numbers, apply_stamp_image, apply_watermark, compare_documents,
+    deskew_scanned_page_in_doc, images_to_pdf, organize_pages, place_stamp_or_signature,
+    remove_white_background,
 };
 pub use print::{
     dispatch_print_job, list_system_printers, prepare_print_frames, print_document_streaming,
@@ -50,11 +60,16 @@ pub use scan_inpaint::{
     pdf_rect_to_image_px_box,
 };
 pub use search::{
-    SearchPageStats, extract_page_links, search_document_unicode, search_page_unicode,
+    SearchPageStats, extract_page_links, search_document_unicode, search_document_unicode_with_ocr,
+    search_page_unicode, search_page_unicode_with_ocr,
 };
 pub use text::{
-    extract_page_text_spans, extract_table_tsv, save_frame_png, search_page_matches,
+    extract_page_text_spans, extract_page_text_spans_with_lines, extract_table_tsv,
+    extract_table_tsv_with_ocr, merge_live_ocr_spans, save_frame_png, search_page_matches,
     split_pdf_native,
+};
+pub use vector_rules::{
+    clamp_bounds_against_ruling_walls, extract_page_ruling_lines, segment_crosses_vertical_wall,
 };
 
 #[cfg(test)]

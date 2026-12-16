@@ -13,7 +13,7 @@ use zunpdf_ocr::{
 };
 use zunpdf_render_pdfium::PdfiumActor;
 use zunpdf_sign::{list_available_certificates, sign_pdf_digital, verify_pdf_signatures};
-use zunpdf_struct::{export_pages_to_docx, export_tables_to_xlsx};
+use zunpdf_struct::{StructuredPageInput, export_structured_to_docx, export_structured_to_xlsx};
 
 fn spawn_actor() -> ZunResult<PdfiumActor> {
     PdfiumActor::spawn(SafetyPolicy::default(), None)
@@ -42,11 +42,13 @@ pub fn run_verify_sig(file: &Path, json: bool) -> ZunResult<()> {
     );
     for entry in &report.entries {
         println!(
-            "  - [{}] {} | {} | valid={} | ur3={}",
+            "  - [{}] {} | {} | valid={} | trust={:?} | tsa={} | ur3={}",
             entry.field_name,
             entry.signer_name,
             entry.algorithm,
             entry.integrity_valid,
+            entry.trust_level,
+            entry.has_tsa_timestamp,
             entry.is_usage_rights_only
         );
     }
@@ -91,7 +93,7 @@ pub fn run_ocr(
     Ok(())
 }
 
-/// Export all extracted Unicode pages to `.docx`.
+/// Export structured PDF pages (tables + reflowed narrative) to `.docx`.
 pub fn run_export_docx(
     file: &Path,
     password: Option<&str>,
@@ -102,14 +104,15 @@ pub fn run_export_docx(
     let opened = actor.open_path(file.to_path_buf(), password.map(str::to_string))?;
     let mut pages = Vec::with_capacity(opened.page_count as usize);
     for idx in 0..opened.page_count {
-        pages.push(actor.extract_text(opened.doc_id, idx)?);
+        let (spans, table_lines) = actor.extract_structured_page(opened.doc_id, idx)?;
+        pages.push(StructuredPageInput {
+            name: format!("Trang_{}", idx + 1),
+            spans,
+            table_lines,
+        });
     }
     let _ = actor.close_doc(opened.doc_id);
-    let title = file.file_stem().map_or_else(
-        || "ZunPDF Export".to_string(),
-        |s| s.to_string_lossy().into_owned(),
-    );
-    let rep = export_pages_to_docx(&pages, &title, output)?;
+    let rep = export_structured_to_docx(&pages, output)?;
     if json {
         return print_json(&rep);
     }
@@ -120,7 +123,7 @@ pub fn run_export_docx(
     Ok(())
 }
 
-/// Export detected spatial tables across pages to `.xlsx`.
+/// Export detected spatial tables and structured grids across pages to `.xlsx`.
 pub fn run_export_xlsx(
     file: PathBuf,
     password: Option<String>,
@@ -129,15 +132,17 @@ pub fn run_export_xlsx(
 ) -> ZunResult<()> {
     let actor = spawn_actor()?;
     let opened = actor.open_path(file, password)?;
-    let mut sheets = Vec::with_capacity(opened.page_count as usize);
+    let mut pages = Vec::with_capacity(opened.page_count as usize);
     for idx in 0..opened.page_count {
-        let tsv = actor.extract_table_tsv(opened.doc_id, idx, None)?;
-        if !tsv.trim().is_empty() {
-            sheets.push((format!("Trang_{}", idx + 1), tsv));
-        }
+        let (spans, table_lines) = actor.extract_structured_page(opened.doc_id, idx)?;
+        pages.push(StructuredPageInput {
+            name: format!("Trang_{}", idx + 1),
+            spans,
+            table_lines,
+        });
     }
     let _ = actor.close_doc(opened.doc_id);
-    let rep = export_tables_to_xlsx(&sheets, output)?;
+    let rep = export_structured_to_xlsx(&pages, output)?;
     if json {
         return print_json(&rep);
     }
@@ -180,7 +185,7 @@ pub fn run_detect_scanned(file: &Path, password: Option<&str>, json: bool) -> Zu
     Ok(())
 }
 
-/// Inspect installed status of on-demand OCR & Interactive Forms add-ons, or install one.
+/// Inspect installed status of on-demand Vietnamese OCR add-on, or install it.
 pub fn run_addons(
     install: Option<AddonId>,
     manifest_url: Option<&str>,

@@ -1,10 +1,11 @@
 export type ThemeMode = 'light' | 'sepia' | 'dark';
 export type ViewMode = 'fit-width' | 'fit-page' | 'two-page' | 'actual';
 export type OfficeLens = 'read' | 'edit' | 'annotate' | 'organize' | 'sign';
-export type SideRailTab = 'thumbs' | 'toc' | 'search' | 'layers';
+export type SideRailTab = 'thumbs' | 'toc' | 'search' | 'layers' | 'attachments';
 export type PrintScaleMode = 'Actual' | 'FitToPage' | 'ShrinkToA4' | 'PosterA3To2A4';
 export type PrintNUp = 'One' | 'Two' | 'Four';
 export type PrintPageSubset = 'All' | 'Odd' | 'Even';
+export type PrintDuplexMode = 'Simplex' | 'LongEdge' | 'ShortEdge';
 
 export interface PdfRect {
   left: number;
@@ -70,6 +71,12 @@ export interface TextSpan {
   font_size_pt: number;
   angle_deg: number;
   char_boxes?: PdfRect[];
+  block_id?: number;
+  column_id?: number;
+  table_id?: number | null;
+  cell_row?: number | null;
+  cell_col?: number | null;
+  cell_rect?: PdfRect | null;
 }
 
 export interface SearchMatch {
@@ -162,6 +169,7 @@ export interface PrintOptions {
   scale: PrintScaleMode;
   n_up: PrintNUp;
   booklet: boolean;
+  duplex?: PrintDuplexMode;
 }
 
 export interface RecentFileEntry {
@@ -203,6 +211,7 @@ export interface DocumentTabState {
   password: string | null;
   pendingRedactions: QueuedRedaction[];
   signaturesCount: number;
+  attachments: AttachmentInfo[];
   isDirty: boolean;
   canUndo: boolean;
   canRedo: boolean;
@@ -326,9 +335,15 @@ export interface CompareReport {
 export type DocumentToolTab = 'watermark' | 'numbers' | 'security' | 'images' | 'export';
 
 export type CertificateSourceKind = 'Pkcs12File' | 'WindowsStore' | 'Pkcs11Token';
+export type SignatureTrustLevel =
+  | 'VerifiedTrusted'
+  | 'ValidSignatureUntrustedCa'
+  | 'TamperedOrPartial'
+  | 'Unknown';
 
 export interface VerifiedSignatureEntry {
   field_name: string;
+  class?: unknown;
   signer_name: string;
   issuer_name: string;
   signing_time: string | null;
@@ -339,6 +354,9 @@ export interface VerifiedSignatureEntry {
   is_usage_rights_only: boolean;
   legacy_sha1_warning: boolean;
   summary_note: string;
+  trust_level?: SignatureTrustLevel;
+  chain_subjects?: string[];
+  has_tsa_timestamp?: boolean;
 }
 
 export interface SignatureVerificationReport {
@@ -367,11 +385,12 @@ export interface DigitalSignRequest {
   pin_or_password: string;
   module_path: string | null;
   slot_id: number | null;
-  reason: string;
-  location: string;
+  reason?: string | null;
+  location?: string | null;
   tsa_url: string | null;
   visible_page_index: number | null;
   visible_rect: [number, number, number, number] | null;
+  stamp_png_bytes?: number[] | null;
 }
 
 export interface DigitalSignResult {
@@ -381,7 +400,7 @@ export interface DigitalSignResult {
   has_timestamp: boolean;
 }
 
-export type AddonId = 'OcrVietnamesePack' | 'InteractiveFormsV8';
+export type AddonId = 'OcrVietnamesePack';
 
 export interface AddonStatus {
   id: AddonId;
@@ -400,6 +419,18 @@ export interface OcrOptions {
   render_dpi: number;
 }
 
+export interface PageOrientationHint {
+  page_index: number;
+  suggested_rotate_deg: number;
+  confidence: number;
+  skew_deg: number;
+}
+
+export interface TableLineSegments {
+  horizontal: PdfRect[];
+  vertical: PdfRect[];
+}
+
 export interface OcrPageReport {
   page_index: number;
   needs_ocr: boolean;
@@ -408,6 +439,47 @@ export interface OcrPageReport {
   tile_count: number;
   block_count: number;
   text_preview: string;
+  table_lines?: TableLineSegments | null;
+  orientation_hint?: PageOrientationHint | null;
+}
+
+export interface OcrAddonProgressEvent {
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  phase: string;
+  error: string | null;
+}
+
+export interface OcrPageReadyEvent {
+  docId: number;
+  pageIndex: number;
+  orientationHint: PageOrientationHint | null;
+  blockCount: number;
+  tableCount: number;
+}
+
+export interface OcrCacheStats {
+  entryCount: number;
+  totalBytes: number;
+  totalMb: number;
+  maxMb: number;
+  cacheDir: string;
+}
+
+export interface WalRecoveryEntry {
+  originalPath: string;
+  walPath: string;
+  walSizeMb: number;
+  modifiedEpochMs: number;
+}
+
+export interface ExtractedAttachmentPayload {
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  savedPath: string | null;
+  bytesBase64: string | null;
 }
 
 export interface OcrDocumentReport {
@@ -476,7 +548,13 @@ export interface AiChatResponse {
   latency_ms: number;
 }
 
-export type AnnotationKind = 'Highlight' | 'Underline' | 'StickyNote' | 'FreeText';
+export type AnnotationKind =
+  | 'Highlight'
+  | 'Underline'
+  | 'Strikethrough'
+  | 'Rectangle'
+  | 'StickyNote'
+  | 'FreeText';
 
 export interface AnnotationSpec {
   page_index: number;
@@ -486,6 +564,45 @@ export interface AnnotationSpec {
   opacity: number;
   contents: string;
   author: string;
+}
+
+export interface PageAnnotationItem {
+  id: string;
+  page_index: number;
+  kind: AnnotationKind;
+  rect: [number, number, number, number];
+  color_rgb: [number, number, number];
+  opacity: number;
+  contents: string;
+  author: string;
+}
+
+export type AnnotationAction = 'Add' | 'Update' | 'Delete';
+
+export interface AnnotationMutationRequest {
+  action: AnnotationAction;
+  page_index: number;
+  annotation_id?: string | null;
+  spec?: AnnotationSpec | null;
+}
+
+export interface PlacedStampObject {
+  uid: string;
+  page_index: number;
+  rect: [number, number, number, number];
+  stamp: SavedStamp;
+  rotationDeg: number;
+  opacity: number;
+}
+
+export interface OcrProgressState {
+  phase: 'idle' | 'downloading' | 'scanning' | 'ready' | 'error';
+  percent: number;
+  downloadedMb: number;
+  totalMb: number;
+  pagesReady: number;
+  totalPages: number;
+  error: string | null;
 }
 
 export interface AnnotationReceipt {
@@ -533,8 +650,27 @@ export interface RecoveryDraft {
   theme: string;
 }
 
+export interface AiChatTurn {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  model?: string;
+  piiCount?: number;
+  createdAt: number;
+}
+
+export interface AiPersistedConfig {
+  provider: AiProviderKind;
+  model: string;
+  baseUrl: string;
+  customSpec: string;
+  maskPii: boolean;
+  customTermsRaw: string;
+}
+
 export interface UnsavedPromptState {
   tabId: string;
   mode: 'close-tab' | 'signed-save';
   closeWindowAfter?: boolean;
+  quitAppAfter?: boolean;
 }

@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Bold, Check, Download, Italic, Minus, Plus, X } from 'lucide-svelte';
+  import { onDestroy } from 'svelte';
+  import { Download } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
   import {
     buildTextEditCommit,
@@ -7,16 +8,20 @@
     makeManualEditBlock,
     rgbTupleToHex,
   } from '../lib/doc_mutations';
+  import {
+    clampEditNormPct,
+    computeMaxBoundWidthPct,
+    makeSingleClickEditBlock,
+    mergeFontChoices,
+    widenBlockMaxRightPt,
+    type TextAlignMode,
+  } from '../lib/edit_helpers';
   import { inspectEditableBlocks, ocrPageEditableBlocks } from '../lib/ipc_edit';
-  import { installAddon } from '../lib/ipc_phase3';
+  import { ensureOcrPack } from '../lib/ipc_stage';
   import { studio } from '../lib/store.svelte';
   import type { EditableTextBlock, PageMetrics, PdfRect } from '../lib/types';
-  import {
-    effectiveBox,
-    nativeRotationDeg,
-    normalizedBoxToPdfRect,
-    projectPdfRectToNormalized,
-  } from '../lib/viewport_math';
+  import { effectiveBox, nativeRotationDeg, normalizedBoxToPdfRect } from '../lib/viewport_math';
+  import EditMiniToolbar from './EditMiniToolbar.svelte';
 
   interface Props {
     docId: number;
@@ -35,11 +40,13 @@
     initialTargetRect = null, onAfterEdit, onAddonInstalled,
   }: Props = $props();
 
-  const FONT_PRESETS = ['Arial', 'Times New Roman', 'Courier New', 'Be Vietnam Pro'];
   let loadSeq = 0;
   let prevPageKey = '';
   let isComposing = $state(false);
-  let inflightCommit: Promise<void> | null = null;
+  let destroyed = false;
+  let inflightCommit: Promise<boolean> | null = null;
+  let transitionChain: Promise<void> = Promise.resolve();
+  onDestroy(() => { destroyed = true; });
 
   let blocks = $state<EditableTextBlock[]>([]);
   let loading = $state(false);
@@ -52,8 +59,11 @@
   let draftFontSizePt = $state(12);
   let draftBold = $state(false);
   let draftItalic = $state(false);
+  let draftAlign = $state<TextAlignMode>('left');
   let draftColorHex = $state('#18181c');
   let dragBox = $state<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  let widening = $state(false);
+  let widenRightPct = $state<number | null>(null);
   let layerEl = $state<HTMLDivElement | null>(null);
   let editorEl = $state<HTMLDivElement | null>(null);
   let toolbarEl = $state<HTMLDivElement | null>(null);
@@ -61,19 +71,7 @@
   const box = $derived(effectiveBox(metric));
   const totalRot = $derived((nativeRotationDeg(metric.rotation) + viewRotation) % 360);
   const pageHeightPt = $derived(Math.max(1, box.top - box.bottom));
-
-  function clampNormPct(rect: PdfRect) {
-    const n = projectPdfRectToNormalized(rect, box, totalRot);
-    const left = Math.max(0, Math.min(1, n.left));
-    const top = Math.max(0, Math.min(1, n.top));
-    const right = Math.max(left, Math.min(1, n.right));
-    const bottom = Math.max(top, Math.min(1, n.bottom));
-    return {
-      leftPct: left * 100, topPct: top * 100,
-      widthPct: Math.max(2, (right - left) * 100),
-      heightPct: Math.max(1.6, (bottom - top) * 100),
-    };
-  }
+  const fontChoices = $derived(mergeFontChoices(studio.systemFonts));
 
   function openEditorForBlock(blk: EditableTextBlock): void {
     activeBlock = blk;
@@ -82,26 +80,31 @@
     draftFontSizePt = Math.max(6, Math.min(72, Math.round(blk.font_size_pt || 12)));
     draftBold = blk.is_bold;
     draftItalic = blk.is_italic;
+    draftAlign = 'left';
+    widenRightPct = null;
     draftColorHex = rgbTupleToHex(blk.text_color_rgb);
+    void studio.ensureSystemFonts();
     queueMicrotask(() => {
       if (editorEl) { editorEl.textContent = blk.text; editorEl.focus(); }
     });
   }
 
-  function maxBoundWidthPct(blk: EditableTextBlock, posLeftPct: number, fallbackWidthPct: number): number {
-    let boundRect: PdfRect;
-    if (totalRot === 90) {
-      boundRect = { ...blk.rect, top: Math.max(blk.rect.top, box.top - 12) };
-    } else if (totalRot === 180) {
-      boundRect = { ...blk.rect, left: Math.min(blk.rect.left, box.left + 12) };
-    } else if (totalRot === 270) {
-      boundRect = { ...blk.rect, bottom: Math.min(blk.rect.bottom, blk.max_bottom_pt) };
-    } else {
-      boundRect = { ...blk.rect, right: Math.max(blk.rect.right, blk.max_right_pt) };
-    }
-    const n = projectPdfRectToNormalized(boundRect, box, totalRot);
-    const rightPct = Math.min(100, Math.max(0, n.right * 100));
-    return Math.min(100 - posLeftPct, Math.max(fallbackWidthPct, rightPct - posLeftPct));
+  function switchOrOpenBlock(blk: EditableTextBlock): void {
+    transitionChain = transitionChain
+      .then(async () => {
+        if (activeBlock && activeBlock.block_id !== blk.block_id) {
+          const ok = await applyActiveEdit();
+          if (!ok) return;
+          await loadEditableBlocks();
+        }
+        if (destroyed) return;
+        const fresh =
+          blocks.find((b) => b.block_id === blk.block_id) ??
+          findOverlappingEditBlock(blocks, blk.rect) ??
+          blk;
+        openEditorForBlock(fresh);
+      })
+      .catch(() => undefined);
   }
 
   async function loadEditableBlocks(): Promise<void> {
@@ -110,16 +113,16 @@
     ocrAddonMissing = false;
     try {
       const vecBlocks = await inspectEditableBlocks(docId, pageIndex);
-      if (seq !== loadSeq) return;
+      if (destroyed || seq !== loadSeq) return;
       if (vecBlocks.length > 0) {
         blocks = vecBlocks;
         return;
       }
       const ocrBlocks = await ocrPageEditableBlocks(docId, pageIndex);
-      if (seq !== loadSeq) return;
+      if (destroyed || seq !== loadSeq) return;
       blocks = ocrBlocks;
     } catch (err) {
-      if (seq !== loadSeq) return;
+      if (destroyed || seq !== loadSeq) return;
       const msg = String(err);
       if (msg.includes('OCR_ADDON_MISSING')) {
         ocrAddonMissing = true;
@@ -128,18 +131,20 @@
         studio.showToast(msg);
       }
     } finally {
-      if (seq === loadSeq) loading = false;
+      if (!destroyed && seq === loadSeq) loading = false;
     }
   }
 
   $effect(() => {
     const pageKey = `${docId}:${pageIndex}`;
     void versionBump;
+    const ready = studio.lastOcrReady;
+    const ocrTriggeredHere = ready && ready.docId === docId && ready.pageIndex === pageIndex;
     if (pageKey !== prevPageKey) {
       prevPageKey = pageKey;
       activeBlock = null;
     }
-    void loadEditableBlocks();
+    if (!activeBlock || ocrTriggeredHere) void loadEditableBlocks();
   });
 
   $effect(() => {
@@ -155,10 +160,10 @@
       studio.registerInlineEditFlusher(owner, null);
       return;
     }
-    studio.registerInlineEditFlusher(owner, () => applyActiveEdit());
+    studio.registerInlineEditFlusher(owner, async () => { await applyActiveEdit(); });
     const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null;
-      if (editorEl?.contains(target) || toolbarEl?.contains(target)) return;
+      const target = event.target as HTMLElement | null;
+      if (editorEl?.contains(target) || toolbarEl?.contains(target) || target?.closest('.edit-block-hit') || target?.closest('.widen-handle')) return;
       void applyActiveEdit();
     };
     window.addEventListener('pointerdown', onPointerDown, true);
@@ -168,9 +173,9 @@
     };
   });
 
-  async function applyActiveEdit(): Promise<void> {
+  async function applyActiveEdit(): Promise<boolean> {
     if (inflightCommit) return inflightCommit;
-    if (!activeBlock || committing) return;
+    if (!activeBlock || committing) return true;
     const blk = activeBlock;
     const nextText = (editorEl?.innerText ?? draftText).replace(/\r\n/g, '\n');
     const unchanged =
@@ -182,20 +187,21 @@
       draftColorHex.toLowerCase() === rgbTupleToHex(blk.text_color_rgb).toLowerCase();
     if (unchanged || (!blk.text && !nextText.trim())) {
       cancelActiveEdit();
-      return;
+      return true;
     }
 
     const commit = buildTextEditCommit(
-      blk, nextText, draftFontFamily, draftFontSizePt, draftBold, draftItalic, draftColorHex,
+      blk, nextText, draftFontFamily, draftFontSizePt, draftBold, draftItalic, draftColorHex, draftAlign,
     );
     committing = true;
-    const run = (async () => {
+    const run = (async (): Promise<boolean> => {
       try {
         const ok = await studio.commitInlineTextEdit(commit, docId);
         if (ok) {
           if (activeBlock?.block_id === blk.block_id) activeBlock = null;
           onAfterEdit?.();
         }
+        return ok;
       } finally {
         committing = false;
         inflightCommit = null;
@@ -203,6 +209,28 @@
     })();
     inflightCommit = run;
     return run;
+  }
+
+  async function deleteActiveBlock(): Promise<void> {
+    if (!activeBlock || committing) return;
+    const blk = activeBlock;
+    if (!blk.text && blk.source_object_indices.length === 0) {
+      cancelActiveEdit();
+      return;
+    }
+    const commit = buildTextEditCommit(
+      blk, '', draftFontFamily, draftFontSizePt, draftBold, draftItalic, draftColorHex,
+    );
+    committing = true;
+    try {
+      const ok = await studio.commitInlineTextEdit(commit, docId);
+      if (ok) {
+        if (activeBlock?.block_id === blk.block_id) activeBlock = null;
+        onAfterEdit?.();
+      }
+    } finally {
+      committing = false;
+    }
   }
 
   function cancelActiveEdit(): void {
@@ -213,7 +241,7 @@
   async function handleInstallOcrPack(): Promise<void> {
     installingAddon = true;
     try {
-      await installAddon('OcrVietnamesePack', '');
+      await ensureOcrPack();
       ocrAddonMissing = false;
       studio.showToast(i18n.msg.addonInstalledOk);
       onAddonInstalled?.();
@@ -235,6 +263,13 @@
   }
 
   function handleLayerPointerMove(event: PointerEvent): void {
+    if (widening && activeBlock && layerEl) {
+      const r = layerEl.getBoundingClientRect();
+      const fx = Math.max(0.05, Math.min(0.99, (event.clientX - r.left) / Math.max(1, r.width)));
+      widenRightPct = fx * 100;
+      activeBlock = widenBlockMaxRightPt(activeBlock, box, totalRot, fx);
+      return;
+    }
     if (!dragBox || !layerEl) return;
     const r = layerEl.getBoundingClientRect();
     dragBox = {
@@ -245,14 +280,21 @@
   }
 
   function handleLayerPointerUp(event: PointerEvent): void {
+    if (widening) {
+      widening = false;
+      return;
+    }
     if (!dragBox) return;
     if (layerEl?.hasPointerCapture(event.pointerId)) layerEl.releasePointerCapture(event.pointerId);
     const { x0, y0, x1, y1 } = dragBox;
     dragBox = null;
-    if (Math.abs(x1 - x0) < 0.02 || Math.abs(y1 - y0) < 0.012) return;
-    const rect = normalizedBoxToPdfRect({ left: x0, top: y0, right: x1, bottom: y1 }, box, totalRot);
     const backdrop = blocks.some((b) => b.backdrop === 'RawScan') ? 'RawScan' : 'VectorDigital';
-    openEditorForBlock(makeManualEditBlock(pageIndex, rect, box, backdrop));
+    if (Math.abs(x1 - x0) < 0.015 && Math.abs(y1 - y0) < 0.012) {
+      switchOrOpenBlock(makeSingleClickEditBlock(pageIndex, x0, y0, box, totalRot, backdrop));
+      return;
+    }
+    const rect = normalizedBoxToPdfRect({ left: x0, top: y0, right: x1, bottom: y1 }, box, totalRot);
+    switchOrOpenBlock(makeManualEditBlock(pageIndex, rect, box, backdrop));
   }
 
   function handleEditorKeydown(event: KeyboardEvent): void {
@@ -273,6 +315,7 @@
   onpointerdown={handleLayerPointerDown}
   onpointermove={handleLayerPointerMove}
   onpointerup={handleLayerPointerUp}
+  onpointercancel={() => { dragBox = null; widening = false; }}
 >
   {#if loading}
     <div class="edit-status-pill" role="status" aria-live="polite">{i18n.msg.editScanDetecting}</div>
@@ -288,14 +331,14 @@
 
   {#each blocks as blk (blk.block_id)}
     {#if activeBlock?.block_id !== blk.block_id}
-      {@const pos = clampNormPct(blk.rect)}
+      {@const pos = clampEditNormPct(blk.rect, box, totalRot)}
       <button
         type="button"
         class="edit-block-hit"
         aria-label={blk.text || i18n.msg.ctxEditLine}
         style:left={`${pos.leftPct}%`} style:top={`${pos.topPct}%`}
         style:width={`${pos.widthPct}%`} style:height={`${pos.heightPct}%`}
-        onclick={() => openEditorForBlock(blk)}
+        onclick={() => switchOrOpenBlock(blk)}
       ></button>
     {/if}
   {/each}
@@ -311,70 +354,60 @@
   {/if}
 
   {#if activeBlock}
-    {@const pos = clampNormPct(activeBlock.rect)}
-    {@const maxWidthPct = Math.min(100 - pos.leftPct, maxBoundWidthPct(activeBlock, pos.leftPct, pos.widthPct))}
+    {@const pos = clampEditNormPct(activeBlock.rect, box, totalRot)}
+    {@const maxWidthPct = Math.min(100 - pos.leftPct, computeMaxBoundWidthPct(activeBlock, box, totalRot, pos.leftPct, pos.widthPct, widenRightPct))}
     {@const scaledFontPx = Math.max(12, Number(((draftFontSizePt / pageHeightPt) * heightPx).toFixed(1)))}
-    {@const toolbarAbove = (pos.topPct * heightPx) / 100 >= 46}
-    {@const spaceBelowPx = ((100 - (pos.topPct + pos.heightPct)) * heightPx) / 100}
+
+    <EditMiniToolbar
+      bind:toolbarEl
+      leftPct={pos.leftPct}
+      topPct={pos.topPct}
+      heightPct={pos.heightPct}
+      {heightPx}
+      {fontChoices}
+      bind:draftFontFamily
+      bind:draftFontSizePt
+      bind:draftBold
+      bind:draftItalic
+      bind:draftAlign
+      bind:draftColorHex
+      {committing}
+      onDelete={() => void deleteActiveBlock()}
+      onApply={() => void applyActiveEdit()}
+      onCancel={cancelActiveEdit}
+    />
 
     <div
-      bind:this={toolbarEl}
-      class="edit-mini-toolbar"
-      role="toolbar"
-      aria-label={i18n.msg.lensEdit}
-      style:left={`clamp(4px, ${pos.leftPct}%, max(4px, calc(100% - 440px)))`}
-      style:top={toolbarAbove ? `calc(${pos.topPct}% - 6px)` : spaceBelowPx >= 46 ? `calc(${pos.topPct + pos.heightPct}% + 6px)` : '8px'}
-      style:transform={toolbarAbove ? 'translateY(-100%)' : 'none'}
-    >
-      <select class="tb-select" aria-label={i18n.msg.editFontFamilyLabel} bind:value={draftFontFamily}>
-        {#if draftFontFamily && !FONT_PRESETS.includes(draftFontFamily)}
-          <option value={draftFontFamily}>{draftFontFamily}</option>
-        {/if}
-        {#each FONT_PRESETS as preset (preset)}
-          <option value={preset}>{preset}</option>
-        {/each}
-      </select>
-      <button type="button" class="tb-btn" aria-label={i18n.msg.editFontSizeDown} onclick={() => (draftFontSizePt = Math.max(6, draftFontSizePt - 1))}>
-        <Minus size={13} />
-      </button>
-      <span class="tb-size">{draftFontSizePt}</span>
-      <button type="button" class="tb-btn" aria-label={i18n.msg.editFontSizeUp} onclick={() => (draftFontSizePt = Math.min(72, draftFontSizePt + 1))}>
-        <Plus size={13} />
-      </button>
-      <button type="button" class="tb-btn" class:pressed={draftBold} aria-pressed={draftBold} aria-label={i18n.msg.editFontBold} onclick={() => (draftBold = !draftBold)}>
-        <Bold size={13} />
-      </button>
-      <button type="button" class="tb-btn" class:pressed={draftItalic} aria-pressed={draftItalic} aria-label={i18n.msg.editFontItalic} onclick={() => (draftItalic = !draftItalic)}>
-        <Italic size={13} />
-      </button>
-      <input type="color" class="tb-color" aria-label={i18n.msg.editColorLabel} bind:value={draftColorHex} />
-      <button type="button" class="tb-action apply" disabled={committing} aria-label={i18n.msg.editApplyBlock} title={`${i18n.msg.editApplyBlock} (Ctrl+Enter)`} onclick={() => void applyActiveEdit()}>
-        <Check size={13} /> <span>{i18n.msg.editApplyBlock}</span>
-      </button>
-      <button type="button" class="tb-btn" disabled={committing} aria-label={i18n.msg.editCancelBlock} title={`${i18n.msg.editCancelBlock} (Esc)`} onclick={cancelActiveEdit}>
-        <X size={13} />
-      </button>
-    </div>
-
-    <div
-      bind:this={editorEl}
-      class="inline-editor"
-      contenteditable="true"
-      role="textbox"
-      tabindex="0"
-      aria-multiline="true"
-      aria-label={i18n.msg.lensEdit}
+      class="inline-editor-wrap"
       style:left={`${pos.leftPct}%`} style:top={`${pos.topPct}%`}
       style:min-width={`${pos.widthPct}%`} style:max-width={`${maxWidthPct}%`} style:min-height={`${pos.heightPct}%`}
-      style:font-family={draftFontFamily} style:font-size={`${scaledFontPx}px`}
-      style:font-weight={draftBold ? '700' : '400'} style:font-style={draftItalic ? 'italic' : 'normal'}
-      style:color={draftColorHex}
-      style:background-color={`rgb(${activeBlock.sampled_bg_rgb[0]}, ${activeBlock.sampled_bg_rgb[1]}, ${activeBlock.sampled_bg_rgb[2]})`}
-      oncompositionstart={() => (isComposing = true)}
-      oncompositionend={() => { isComposing = false; if (editorEl) draftText = editorEl.innerText; }}
-      oninput={(e) => (draftText = (e.currentTarget as HTMLDivElement).innerText)}
-      onkeydown={handleEditorKeydown}
-    ></div>
+    >
+      <div
+        bind:this={editorEl}
+        class="inline-editor"
+        contenteditable="true"
+        role="textbox"
+        tabindex="0"
+        aria-multiline="true"
+        aria-label={i18n.msg.lensEdit}
+        style:font-family={draftFontFamily} style:font-size={`${scaledFontPx}px`}
+        style:font-weight={draftBold ? '700' : '400'} style:font-style={draftItalic ? 'italic' : 'normal'}
+        style:text-align={draftAlign}
+        style:color={draftColorHex}
+        style:background-color={`rgb(${activeBlock.sampled_bg_rgb[0]}, ${activeBlock.sampled_bg_rgb[1]}, ${activeBlock.sampled_bg_rgb[2]})`}
+        oncompositionstart={() => (isComposing = true)}
+        oncompositionend={() => { isComposing = false; if (editorEl) draftText = editorEl.innerText; }}
+        oninput={(e) => (draftText = (e.currentTarget as HTMLDivElement).innerText)}
+        onkeydown={handleEditorKeydown}
+      ></div>
+      <button
+        type="button"
+        class="widen-handle"
+        aria-label={i18n.msg.editWidenBox}
+        title={i18n.msg.editWidenBox}
+        onpointerdown={(e) => { e.stopPropagation(); widening = true; }}
+      ></button>
+    </div>
   {/if}
 </div>
 
@@ -401,27 +434,15 @@
   }
   .edit-block-hit:hover, .edit-block-hit:focus-visible { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
   .edit-drag-box { position: absolute; border: 1.5px dashed var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); pointer-events: none; }
-  .edit-mini-toolbar {
-    position: absolute; z-index: 15; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 4px 6px;
-    max-width: calc(100% - 8px);
-    border-radius: 8px; border: 1px solid var(--border-strong); background-color: var(--bg-chrome); box-shadow: var(--shadow-float);
-  }
-  .tb-select { height: 28px; padding: 0 6px; border: 1px solid var(--border); border-radius: 5px; background-color: var(--bg-paper); color: var(--ink); font-size: 12px; }
-  .tb-btn {
-    width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center;
-    border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--ink); cursor: pointer;
-  }
-  .tb-btn:hover { background-color: var(--bg-chrome-subtle); }
-  .tb-btn.pressed { background-color: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
-  .tb-size { min-width: 22px; text-align: center; font-family: var(--font-mono); font-size: 12px; color: var(--ink); }
-  .tb-color { width: 28px; height: 28px; padding: 0; border: 1px solid var(--border); border-radius: 4px; cursor: pointer; }
-  .tb-action.apply {
-    display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 9px;
-    border: none; border-radius: 5px; background-color: var(--accent); color: var(--accent-ink); font-size: 12px; font-weight: 600; cursor: pointer;
-  }
+  .inline-editor-wrap { position: absolute; z-index: 14; display: flex; align-items: stretch; }
   .inline-editor {
-    position: absolute; z-index: 14; padding: 1px 3px; line-height: 1.15; border: 1.5px solid var(--accent);
+    flex: 1; min-width: 100%; padding: 1px 3px; line-height: 1.15; border: 1.5px solid var(--accent);
     border-radius: 3px; white-space: pre-wrap; word-break: break-word; box-shadow: var(--shadow-paper);
     user-select: text; -webkit-user-select: text;
   }
+  .widen-handle {
+    position: relative; width: 12px; min-width: 12px; padding: 0; border: 1px solid var(--accent); border-left: none;
+    border-radius: 0 4px 4px 0; background: var(--accent-soft); cursor: ew-resize;
+  }
+  .widen-handle::after { content: ''; position: absolute; left: 50%; top: 50%; width: 24px; height: 24px; transform: translate(-50%, -50%); }
 </style>

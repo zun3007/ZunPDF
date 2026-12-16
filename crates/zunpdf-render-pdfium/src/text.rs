@@ -5,8 +5,9 @@ use std::path::Path;
 use image::{ImageFormat, RgbaImage};
 use pdfium_render::prelude::*;
 use zunpdf_core::{
-    PdfRect, PrintPageSubset, RgbaFrame, SearchMatch, SearchOptions, TextSpan, ZunError, ZunResult,
-    atomic_replace_file, cluster_spans_to_tsv, parse_page_ranges,
+    OcrTextBlock, PdfRect, PrintPageSubset, RgbaFrame, SearchMatch, SearchOptions,
+    TableLineSegments, TextSpan, ZunError, ZunResult, atomic_replace_file,
+    cluster_spans_to_tsv_with_lines, detect_tables, order_spans_xy_cut, parse_page_ranges,
 };
 
 use crate::legacy_vn::{
@@ -14,6 +15,7 @@ use crate::legacy_vn::{
     try_combine_vni_pair, unicode_to_legacy_byte,
 };
 use crate::render::{TempFileGuard, maybe_reencrypt_source, open_document_path, temp_output_path};
+use crate::vector_rules::{extract_page_ruling_lines, segment_crosses_vertical_wall};
 
 type PdfiumRect = pdfium_render::prelude::PdfRect;
 
@@ -82,6 +84,12 @@ impl CharRunAcc {
             font_size_pt: self.font_size_pt,
             angle_deg: self.angle_deg,
             char_boxes: trimmed_boxes,
+            block_id: 0,
+            column_id: 0,
+            table_id: None,
+            cell_row: None,
+            cell_col: None,
+            cell_rect: None,
         })
     }
 }
@@ -109,6 +117,7 @@ fn should_break_char_run(
     baseline_pos: f32,
     font_size: f32,
     angle_deg: f32,
+    vertical_walls: &[PdfRect],
 ) -> bool {
     let raw_diff = (angle_deg - run.angle_deg).rem_euclid(360.0);
     let angle_diff = raw_diff.min(360.0 - raw_diff);
@@ -129,6 +138,9 @@ fn should_break_char_run(
             (ch_rect.bottom - run.last_char_rect.top).max(run.last_char_rect.bottom - ch_rect.top);
         return gap_y > gap_limit;
     }
+    if segment_crosses_vertical_wall(run.last_char_rect, ch_rect, vertical_walls) {
+        return true;
+    }
     let gap_x = ch_rect.left - run.last_right;
     let backward_jump = ch_rect.right < run.rect.left - font_size * 0.5;
     backward_jump || gap_x > gap_limit
@@ -138,34 +150,68 @@ fn is_non_degenerate_rect(r: PdfRect) -> bool {
     (r.right - r.left).abs() > 0.01 || (r.top - r.bottom).abs() > 0.01
 }
 
-/// Canonical per-character glyph cell: `loose_bounds` unioned vertically with non-degenerate `tight_bounds`.
+fn clamp_optical_vertical(
+    rect: PdfRect,
+    ch: &PdfPageTextChar<'_>,
+    tight: Option<PdfRect>,
+) -> PdfRect {
+    let angle_deg = ch.angle_degrees().unwrap_or(0.0);
+    if is_vertical_angle(angle_deg) {
+        return rect;
+    }
+    let Ok((_, oy)) = ch.origin() else {
+        return rect;
+    };
+    let sz = ch.scaled_font_size().value.max(2.5);
+    let norm_ang = angle_deg.rem_euclid(360.0);
+    let (opt_bot, opt_top) = if (norm_ang - 180.0).abs() < 25.0 {
+        (oy.value - 0.78 * sz, oy.value + 0.24 * sz)
+    } else {
+        (oy.value - 0.24 * sz, oy.value + 0.78 * sz)
+    };
+    let (clamp_bot, clamp_top) = if let Some(t) = tight.filter(|r| (r.top - r.bottom).abs() > 0.01)
+    {
+        (
+            opt_bot.min(t.bottom - 0.03 * sz),
+            opt_top.max(t.top + 0.03 * sz),
+        )
+    } else {
+        (opt_bot, opt_top)
+    };
+    let new_bot = rect.bottom.max(clamp_bot);
+    let new_top = rect.top.min(clamp_top);
+    if new_top > new_bot + 0.01 {
+        PdfRect::new(rect.left, new_bot, rect.right, new_top)
+    } else {
+        rect
+    }
+}
+
+/// Canonical per-character glyph cell: `loose_bounds` clamped optically to `origin_y` + `tight_bounds`.
 pub(crate) fn char_effective_rect(ch: &PdfPageTextChar<'_>) -> Option<PdfRect> {
     let loose = ch.loose_bounds().ok().map(to_core_rect);
     let tight = ch.tight_bounds().ok().map(to_core_rect);
-    if let Some(l) = loose
+    let raw = if let Some(l) = loose
         && is_non_degenerate_rect(l)
     {
         if let Some(t) = tight
             && (t.top - t.bottom).abs() > 0.01
         {
-            return Some(PdfRect::new(
-                l.left,
-                l.bottom.min(t.bottom),
-                l.right,
-                l.top.max(t.top),
-            ));
+            PdfRect::new(l.left, l.bottom.min(t.bottom), l.right, l.top.max(t.top))
+        } else {
+            l
         }
-        return Some(l);
-    }
-    if let Some(t) = tight
+    } else if let Some(t) = tight
         && is_non_degenerate_rect(t)
     {
-        return Some(t);
-    }
-    None
+        t
+    } else {
+        return None;
+    };
+    Some(clamp_optical_vertical(raw, ch, tight))
 }
 
-fn is_vni_combinable_base(ch: char) -> bool {
+pub(crate) fn is_vni_combinable_base(ch: char) -> bool {
     matches!(
         unicode_to_legacy_byte(ch),
         Some(
@@ -195,8 +241,16 @@ fn try_merge_vni_in_run(
     baseline_pos: f32,
     font_size: f32,
     angle_deg: f32,
+    vertical_walls: &[PdfRect],
 ) -> bool {
-    if should_break_char_run(run, ch_rect, baseline_pos, font_size, angle_deg) {
+    if should_break_char_run(
+        run,
+        ch_rect,
+        baseline_pos,
+        font_size,
+        angle_deg,
+        vertical_walls,
+    ) {
         return false;
     }
     let Some(base) = run.pending_vni_base.take() else {
@@ -237,6 +291,7 @@ fn push_non_ws_char(
     ch: &PdfPageTextChar<'_>,
     uc: char,
     filter_rect: Option<PdfRect>,
+    vertical_walls: &[PdfRect],
 ) {
     let Some(ch_rect) = char_effective_rect(ch) else {
         if let Some(run) = active.as_mut() {
@@ -251,7 +306,15 @@ fn push_non_ws_char(
 
     if matches!(legacy_enc, Some(LegacyVnEncoding::Vni))
         && let Some(run) = active.as_mut()
-        && try_merge_vni_in_run(run, uc, ch_rect, baseline_pos, font_size, angle_deg)
+        && try_merge_vni_in_run(
+            run,
+            uc,
+            ch_rect,
+            baseline_pos,
+            font_size,
+            angle_deg,
+            vertical_walls,
+        )
     {
         return;
     }
@@ -265,9 +328,16 @@ fn push_non_ws_char(
         && is_vni_combinable_base(uc))
     .then_some(uc);
 
-    let break_now = active
-        .as_ref()
-        .is_some_and(|run| should_break_char_run(run, ch_rect, baseline_pos, font_size, angle_deg));
+    let break_now = active.as_ref().is_some_and(|run| {
+        should_break_char_run(
+            run,
+            ch_rect,
+            baseline_pos,
+            font_size,
+            angle_deg,
+            vertical_walls,
+        )
+    });
     if break_now && let Some(done) = active.take().and_then(|r| r.into_span(filter_rect)) {
         spans.push(done);
     }
@@ -301,14 +371,122 @@ fn push_non_ws_char(
     }
 }
 
-/// Extract positioned text runs directly from character stream without duplicating overlapping spans.
-pub fn extract_page_text_spans(
+fn distribute_char_boxes(text: &str, rect: PdfRect, word_boxes: &[[f32; 4]]) -> Vec<PdfRect> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if !word_boxes.is_empty() && words.len() == word_boxes.len() {
+        let mut out = Vec::with_capacity(chars.len());
+        let mut word_idx = 0usize;
+        let mut char_in_word = 0usize;
+        for ch in &chars {
+            if ch.is_whitespace() {
+                let prev_idx = if char_in_word > 0 {
+                    word_idx
+                } else {
+                    word_idx.saturating_sub(1)
+                };
+                let next_idx = if char_in_word > 0 {
+                    (word_idx + 1).min(word_boxes.len() - 1)
+                } else {
+                    word_idx.min(word_boxes.len() - 1)
+                };
+                let prev = word_boxes[prev_idx.min(word_boxes.len() - 1)];
+                let next = word_boxes[next_idx];
+                let x0 = prev[0].max(prev[2]);
+                let x1 = next[0].min(next[2]).max(x0);
+                out.push(PdfRect::new(x0, rect.bottom, x1, rect.top));
+                if char_in_word > 0 {
+                    word_idx = (word_idx + 1).min(word_boxes.len() - 1);
+                    char_in_word = 0;
+                }
+            } else {
+                let wb = word_boxes[word_idx.min(word_boxes.len() - 1)];
+                let wlen = words[word_idx.min(words.len() - 1)].chars().count().max(1);
+                let wl = wb[0].min(wb[2]);
+                let wr = wb[0].max(wb[2]);
+                let step = (wr - wl) / wlen as f32;
+                let cx0 = wl + step * char_in_word as f32;
+                let cx1 = wl + step * (char_in_word + 1) as f32;
+                out.push(PdfRect::new(cx0, wb[1].min(wb[3]), cx1, wb[1].max(wb[3])));
+                char_in_word += 1;
+            }
+        }
+        return out;
+    }
+    let step = rect.width() / chars.len() as f32;
+    (0..chars.len())
+        .map(|i| {
+            PdfRect::new(
+                rect.left + step * i as f32,
+                rect.bottom,
+                rect.left + step * (i + 1) as f32,
+                rect.top,
+            )
+        })
+        .collect()
+}
+
+/// Project cached `DocEntry.ocr_blocks` into `TextSpan`s when native page text is empty,
+/// and annotate + order all spans via `detect_tables` and `order_spans_xy_cut`.
+#[must_use]
+pub fn merge_live_ocr_spans(
+    mut native_spans: Vec<TextSpan>,
+    ocr_blocks: &[OcrTextBlock],
+    table_lines: Option<&TableLineSegments>,
+    filter_rect: Option<PdfRect>,
+) -> Vec<TextSpan> {
+    if native_spans.is_empty() && !ocr_blocks.is_empty() {
+        for blk in ocr_blocks {
+            let trimmed = blk.text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let raw = blk.tight_bbox_pt.unwrap_or(blk.bbox_pt);
+            let rect = PdfRect::new(raw[0], raw[1], raw[2], raw[3]);
+            if let Some(filter) = filter_rect
+                && !rects_overlap_or_center_inside(rect, filter)
+            {
+                continue;
+            }
+            let char_boxes = distribute_char_boxes(trimmed, rect, &blk.word_boxes_pt);
+            native_spans.push(TextSpan {
+                text: trimmed.to_string(),
+                rect,
+                font_size_pt: (rect.height() * 0.85).clamp(3.0, 144.0),
+                angle_deg: blk.angle_deg,
+                char_boxes,
+                block_id: 0,
+                column_id: 0,
+                table_id: None,
+                cell_row: None,
+                cell_col: None,
+                cell_rect: None,
+            });
+        }
+    }
+    let default_lines = TableLineSegments::default();
+    let lines = table_lines.unwrap_or(&default_lines);
+    let _ = detect_tables(lines, &mut native_spans);
+    order_spans_xy_cut(&mut native_spans);
+    native_spans
+}
+
+/// Extract raw native `TextSpan`s and effective ruling lines without running table/XY-cut layout twice.
+pub(crate) fn extract_page_text_spans_raw_with_lines(
     page: &PdfPage<'_>,
     filter_rect: Option<PdfRect>,
-) -> ZunResult<Vec<TextSpan>> {
+    cached_lines: Option<&TableLineSegments>,
+) -> ZunResult<(Vec<TextSpan>, TableLineSegments)> {
     let text_page = page
         .text()
         .map_err(|err| ZunError::PdfOpen(format!("Text load failure: {err}")))?;
+    let lines = match cached_lines {
+        Some(l) => l.clone(),
+        None => extract_page_ruling_lines(page),
+    };
     let mut spans = Vec::new();
     let mut active: Option<CharRunAcc> = None;
 
@@ -349,18 +527,54 @@ pub fn extract_page_text_spans(
             }
             continue;
         }
-        push_non_ws_char(&mut spans, &mut active, &ch, uc, filter_rect);
+        push_non_ws_char(
+            &mut spans,
+            &mut active,
+            &ch,
+            uc,
+            filter_rect,
+            &lines.vertical,
+        );
     }
     if let Some(done) = active.take().and_then(|r| r.into_span(filter_rect)) {
         spans.push(done);
     }
-    Ok(spans)
+    Ok((spans, lines))
+}
+
+/// Extract positioned text runs directly from character stream with ruling-line breaks, table lattice, and XY-cut order.
+pub fn extract_page_text_spans_with_lines(
+    page: &PdfPage<'_>,
+    filter_rect: Option<PdfRect>,
+    cached_lines: Option<&TableLineSegments>,
+) -> ZunResult<Vec<TextSpan>> {
+    let (spans, lines) = extract_page_text_spans_raw_with_lines(page, filter_rect, cached_lines)?;
+    Ok(merge_live_ocr_spans(spans, &[], Some(&lines), filter_rect))
+}
+
+/// Extract positioned text runs directly from character stream without duplicating overlapping spans.
+pub fn extract_page_text_spans(
+    page: &PdfPage<'_>,
+    filter_rect: Option<PdfRect>,
+) -> ZunResult<Vec<TextSpan>> {
+    extract_page_text_spans_with_lines(page, filter_rect, None)
 }
 
 /// Cluster page (or selection) text spans into tab-separated rows ready for Excel paste.
 pub fn extract_table_tsv(page: &PdfPage<'_>, rect: Option<PdfRect>) -> ZunResult<String> {
-    let spans = extract_page_text_spans(page, rect)?;
-    Ok(cluster_spans_to_tsv(&spans))
+    extract_table_tsv_with_ocr(page, rect, None, None)
+}
+
+/// Cluster page (or live-OCR fallback) text spans into tab-separated rows ready for Excel paste.
+pub fn extract_table_tsv_with_ocr(
+    page: &PdfPage<'_>,
+    rect: Option<PdfRect>,
+    ocr_blocks: Option<&[OcrTextBlock]>,
+    table_lines: Option<&TableLineSegments>,
+) -> ZunResult<String> {
+    let (native, lines) = extract_page_text_spans_raw_with_lines(page, rect, table_lines)?;
+    let spans = merge_live_ocr_spans(native, ocr_blocks.unwrap_or(&[]), Some(&lines), rect);
+    Ok(cluster_spans_to_tsv_with_lines(&spans, Some(&lines)))
 }
 
 /// Search a single page and return matches with snippet and segment rects.

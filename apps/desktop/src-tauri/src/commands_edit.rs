@@ -3,6 +3,7 @@
 
 use std::fmt::Display;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use image::{DynamicImage, RgbaImage};
 use serde::{Deserialize, Serialize};
@@ -14,13 +15,13 @@ use zunpdf_core::{
     StampPlacement, TextEditCommit, ZunResult, next_temp_seq,
 };
 use zunpdf_ocr::{
-    OcrRuntimeSession, generate_sliding_tiles, merge_tile_boxes_nms, resolve_addons_root,
-    resolve_ort_library_path,
+    generate_sliding_tiles, merge_tile_boxes_nms, resolve_addons_root, resolve_ort_library_path,
 };
 use zunpdf_render_pdfium::PdfiumActor;
 use zunpdf_render_pdfium::scan_inpaint::{RasterTextStyle, estimate_raster_text_style};
 
 use crate::commands_phase3::validate_ipc_file_path;
+use crate::ocr_scheduler::OcrScheduler;
 use crate::state::AppState;
 
 /// Combined mutation status and refreshed page geometry returned after any document edit.
@@ -136,7 +137,7 @@ pub(crate) fn ocr_block_to_editable(
         is_monospace: false,
         text_color_rgb: st.ink_rgb,
         sampled_bg_rgb: st.paper_rgb,
-        angle_deg: 0.0,
+        angle_deg: blk.angle_deg,
         backdrop: EditBackdropKind::RawScan,
         source_object_indices: Vec::new(),
     }
@@ -207,9 +208,19 @@ pub fn inspect_editable_blocks_cmd(
 #[tauri::command(async)]
 pub fn ocr_page_editable_blocks_cmd(
     state: State<'_, AppState>,
+    scheduler: State<'_, Arc<OcrScheduler>>,
     doc_id: u64,
     page_index: u32,
 ) -> Result<Vec<EditableTextBlock>, String> {
+    let (did, actor) = (DocumentId(doc_id), &state.actor);
+    if actor
+        .get_page_ocr_blocks(did, page_index)
+        .is_ok_and(|blocks| !blocks.is_empty())
+    {
+        return actor
+            .editable_blocks_from_cached_ocr(did, page_index)
+            .map_err(err_str);
+    }
     let ocr_dir = resolve_addons_root().join("ocr");
     let ready = resolve_ort_library_path().is_some()
         && ["det.onnx", "rec_vi.onnx", "dict_vi.txt"]
@@ -218,7 +229,6 @@ pub fn ocr_page_editable_blocks_cmd(
     if !ready {
         return Err("OCR_ADDON_MISSING".to_string());
     }
-    let (did, actor) = (DocumentId(doc_id), &state.actor);
     let meta = actor.page_metrics(did, page_index).map_err(err_str)?;
     let frame = actor
         .render_page_for_ocr(did, page_index, 220.0)
@@ -235,19 +245,20 @@ pub fn ocr_page_editable_blocks_cmd(
     px_tx.dpi = 220.0 * (frame.width as f32 / px_tx.viewport_size_px().0.max(1) as f32);
 
     let dyn_img = DynamicImage::ImageRgba8(rgba);
-    let mut sess = OcrRuntimeSession::load().map_err(err_str)?;
     let target_box = meta
         .media_box
         .intersect(meta.crop_box)
         .unwrap_or(meta.media_box);
     let rot_deg = meta.rotation.as_degrees() as u16;
-    let mut raw_blocks = Vec::new();
-    for tile in generate_sliding_tiles(dyn_img.width(), dyn_img.height(), 1280, 256) {
-        let inferred = sess
-            .infer_tile(&dyn_img, tile, rot_deg, 0.0, target_box)
-            .map_err(err_str)?;
-        raw_blocks.extend(inferred);
-    }
+    let raw_blocks = scheduler
+        .with_session(|sess| {
+            let mut blocks = Vec::new();
+            for tile in generate_sliding_tiles(dyn_img.width(), dyn_img.height(), 1280, 256) {
+                blocks.extend(sess.infer_tile(&dyn_img, tile, rot_deg, 0.0, target_box)?);
+            }
+            Ok(blocks)
+        })
+        .map_err(err_str)?;
     let merged = merge_tile_boxes_nms(raw_blocks, 0.45);
     let rgba_ref = dyn_img
         .as_rgba8()
@@ -296,6 +307,7 @@ pub fn stage_stamp_bytes_cmd(
     page_index: u32,
     stamp_png: Vec<u8>,
     rect_pt: [f32; 4],
+    total_rotation_deg: Option<i16>,
 ) -> Result<EditMutationPayload, String> {
     let placement = StampPlacement {
         page_index,
@@ -305,7 +317,7 @@ pub fn stage_stamp_bytes_cmd(
         opacity: 1.0,
     };
     stage_op(&state, doc_id, "stamp", |a, i, o| {
-        a.apply_stamp_file(i, None, stamp_png, placement, o)
+        a.apply_stamp_file_with_rotation(i, None, stamp_png, placement, total_rotation_deg, o)
     })
 }
 
@@ -356,12 +368,24 @@ pub fn list_doc_form_fields_cmd(
     a.list_form_fields(in_path, None).map_err(err_str)
 }
 
+fn sync_doc_password(state: &AppState, did: DocumentId) {
+    if let Ok(pw) = state.actor.current_doc_password(did)
+        && let Ok(mut docs) = state.docs.lock()
+        && let Some(meta) = docs.get_mut(&did)
+    {
+        meta.password = pw;
+    }
+}
+
 #[tauri::command(async)]
 pub fn undo_document_cmd(
     state: State<'_, AppState>,
     doc_id: u64,
 ) -> Result<EditMutationPayload, String> {
-    map_mut(state.actor.undo_document(DocumentId(doc_id)))
+    let did = DocumentId(doc_id);
+    let payload = map_mut(state.actor.undo_document(did))?;
+    sync_doc_password(&state, did);
+    Ok(payload)
 }
 
 #[tauri::command(async)]
@@ -369,7 +393,10 @@ pub fn redo_document_cmd(
     state: State<'_, AppState>,
     doc_id: u64,
 ) -> Result<EditMutationPayload, String> {
-    map_mut(state.actor.redo_document(DocumentId(doc_id)))
+    let did = DocumentId(doc_id);
+    let payload = map_mut(state.actor.redo_document(did))?;
+    sync_doc_password(&state, did);
+    Ok(payload)
 }
 
 pub(crate) fn save_document_inner(

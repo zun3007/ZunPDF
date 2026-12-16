@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use zunpdf_core::{
-    AiProviderKind, AnnotationKind, CompressPreset, PageNumberPosition, PrintNUp, PrintScaleMode,
+    AiProviderKind, AnnotationKind, CompressPreset, PageNumberPosition, PrintDuplexMode, PrintNUp,
+    PrintScaleMode,
 };
 
 #[derive(Parser)]
@@ -53,6 +54,23 @@ impl From<NUpArg> for PrintNUp {
             NUpArg::One => Self::One,
             NUpArg::Two => Self::Two,
             NUpArg::Four => Self::Four,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum DuplexArg {
+    Simplex,
+    LongEdge,
+    ShortEdge,
+}
+
+impl From<DuplexArg> for PrintDuplexMode {
+    fn from(value: DuplexArg) -> Self {
+        match value {
+            DuplexArg::Simplex => Self::Simplex,
+            DuplexArg::LongEdge => Self::LongEdge,
+            DuplexArg::ShortEdge => Self::ShortEdge,
         }
     }
 }
@@ -166,7 +184,6 @@ pub(crate) enum FormsSubcommand {
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum AddonArg {
     OcrVi,
-    FormsV8,
 }
 
 #[derive(Subcommand)]
@@ -274,6 +291,8 @@ pub(crate) enum Commands {
         scale: ScaleArg,
         #[arg(long, value_enum, default_value_t = NUpArg::One)]
         n_up: NUpArg,
+        #[arg(long, value_enum, default_value_t = DuplexArg::Simplex)]
+        duplex: DuplexArg,
         #[arg(long)]
         password: Option<String>,
         #[arg(long)]
@@ -545,7 +564,7 @@ pub(crate) enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Check or install optional OCR and Interactive Forms add-ons
+    /// Check or install the optional Vietnamese OCR add-on
     Addons {
         #[arg(long, value_enum)]
         install: Option<AddonArg>,

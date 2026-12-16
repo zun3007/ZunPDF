@@ -1,6 +1,5 @@
 <script lang="ts">
   import { i18n } from '../i18n/index.svelte';
-  import { dataUrlToPngBytes } from '../lib/ipc_office';
   import { studio } from '../lib/store.svelte';
   import type { PageMetrics, PdfRect } from '../lib/types';
   import { effectiveBox, nativeRotationDeg } from '../lib/viewport_math';
@@ -17,7 +16,6 @@
   let dragBox = $state<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   let stampTapStart = $state<{ x: number; y: number } | null>(null);
   let hoverPos = $state<{ fx: number; fy: number } | null>(null);
-  let stagingStamp = $state(false);
 
   const box = $derived(effectiveBox(metric));
   const totalRot = $derived((nativeRotationDeg(metric.rotation) + viewRotation) % 360);
@@ -26,10 +24,13 @@
     if (!stamp || !hoverPos || studio.activeLens !== 'sign') return null;
     const pageW = Math.max(1, box.right - box.left);
     const pageH = Math.max(1, box.top - box.bottom);
+    const swap = totalRot === 90 || totalRot === 270;
+    const dispW = swap ? pageH : pageW;
+    const dispH = swap ? pageW : pageH;
     const wPt = studio.stampWidthPt;
     const hPt = Math.round(wPt * (stamp.heightPt / Math.max(1, stamp.widthPt)));
-    const wPct = Math.min(80, (wPt / pageW) * 100);
-    const hPct = Math.min(80, (hPt / pageH) * 100);
+    const wPct = Math.min(80, (wPt / dispW) * 100);
+    const hPct = Math.min(80, (hPt / dispH) * 100);
     return {
       dataUrl: stamp.dataUrl,
       label: stamp.label,
@@ -108,7 +109,7 @@
       stampTapStart = null;
       if (dist < 8) {
         const { fx, fy } = eventNormPos(e);
-        void placeStampAt(fx, fy);
+        placeStampAt(fx, fy);
       }
       return;
     }
@@ -166,30 +167,28 @@
     }
   }
 
-  async function placeStampAt(fx: number, fy: number): Promise<void> {
+  function placeStampAt(fx: number, fy: number): void {
     const stamp = studio.activeStampToPlace;
-    if (!stamp || stagingStamp) return;
-    stagingStamp = true;
-    try {
-      const center = normFracToPdfPoint(fx, fy);
-      const w = studio.stampWidthPt;
-      const h = Math.round(w * (stamp.heightPt / Math.max(1, stamp.widthPt)));
-      const pngBytes = await dataUrlToPngBytes(stamp.dataUrl);
-      const ok = await studio.stageTabStamp(pageIndex, pngBytes, [
-        center.x - w / 2,
-        center.y - h / 2,
-        center.x + w / 2,
-        center.y + h / 2,
-      ]);
-      if (ok) {
-        studio.activeStampToPlace = null;
-        hoverPos = null;
-      }
-    } catch (err) {
-      studio.showToast(String(err));
-    } finally {
-      stagingStamp = false;
-    }
+    if (!stamp) return;
+    const pageW = Math.max(1, box.right - box.left);
+    const pageH = Math.max(1, box.top - box.bottom);
+    const swap = totalRot === 90 || totalRot === 270;
+    const dispW = swap ? pageH : pageW;
+    const dispH = swap ? pageW : pageH;
+    const wPt = studio.stampWidthPt;
+    const hPt = Math.round(wPt * (stamp.heightPt / Math.max(1, stamp.widthPt)));
+    const halfFx = Math.min(0.4, (wPt / dispW) * 0.5);
+    const halfFy = Math.min(0.4, (hPt / dispH) * 0.5);
+    const p0 = normFracToPdfPoint(Math.max(0, fx - halfFx), Math.max(0, fy - halfFy));
+    const p1 = normFracToPdfPoint(Math.min(1, fx + halfFx), Math.min(1, fy + halfFy));
+    studio.addPlacedStamp(pageIndex, [
+      Math.min(p0.x, p1.x),
+      Math.min(p0.y, p1.y),
+      Math.max(p0.x, p1.x),
+      Math.max(p0.y, p1.y),
+    ], stamp);
+    studio.activeStampToPlace = null;
+    hoverPos = null;
   }
 </script>
 
@@ -208,23 +207,6 @@
       {@const pct = pdfRectToOverlayPct(rBox.rect)}
       <div class="redact-preview" style:left={`${pct.left}%`} style:top={`${pct.top}%`} style:width={`${pct.width}%`} style:height={`${pct.height}%`}>
         {#if rBox.label}<span>{rBox.label}</span>{/if}
-      </div>
-    {/each}
-
-    {#each studio.pendingAnnotations.filter((a) => a.page_index === pageIndex) as ann (ann.uid)}
-      {@const pct = pdfRectToOverlayPct({ left: ann.rect[0], bottom: ann.rect[1], right: ann.rect[2], top: ann.rect[3] })}
-      {@const rgb = `${ann.color_rgb[0]}, ${ann.color_rgb[1]}, ${ann.color_rgb[2]}`}
-      <div
-        class="annot-preview"
-        class:underline={ann.kind === 'Underline'}
-        class:note={ann.kind === 'StickyNote' || ann.kind === 'FreeText'}
-        style:left={`${pct.left}%`} style:top={`${pct.top}%`} style:width={`${pct.width}%`} style:height={`${pct.height}%`}
-        style:border-color={`rgb(${rgb})`}
-        style:background={ann.kind === 'Highlight' ? `rgba(${rgb}, 0.35)` : ann.kind === 'FreeText' ? 'rgba(255, 252, 232, 0.9)' : `rgba(${rgb}, 0.16)`}
-      >
-        {#if (ann.kind === 'StickyNote' || ann.kind === 'FreeText') && ann.contents}
-          <span class="annot-label">{ann.contents}</span>
-        {/if}
       </div>
     {/each}
   {/if}
@@ -268,10 +250,6 @@
   }
   .redact-preview.drafting { background: rgba(185, 28, 28, 0.24); }
   .redact-preview.annot-draft { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 22%, transparent); }
-  .annot-preview { position: absolute; pointer-events: none; border: 1px solid transparent; border-radius: 2px; overflow: hidden; }
-  .annot-preview.underline { border-width: 0 0 2.5px 0; background: transparent !important; }
-  .annot-preview.note { border-width: 1.5px; padding: 2px 4px; color: #161a1e; font-size: 10.5px; font-weight: 500; }
-  .annot-label { display: -webkit-box; line-clamp: 2; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
   .sig-spot-preview { position: absolute; pointer-events: none; border: 2px dashed var(--accent); background: color-mix(in srgb, var(--accent) 22%, transparent); border-radius: 4px; }
   .stamp-ghost { position: absolute; pointer-events: none; opacity: 0.65; object-fit: contain; filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.2)); }
 </style>

@@ -1,21 +1,27 @@
 //! Office document mutators: page organizer, images-to-PDF, white-bg cutout stamps,
 //! Vietnamese-safe watermarks/page numbering, and visual/text document comparison.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use image::{DynamicImage, GenericImageView, RgbaImage};
+use image::codecs::jpeg::JpegEncoder;
+use image::{DynamicImage, ExtendedColorType, GenericImageView, Rgba, RgbaImage};
 use pdfium_render::prelude::*;
 use zunpdf_core::{
-    CompareReport, PageDiffSummary, PageNumberOptions, PageNumberPosition, PageOpSpec,
-    PageTransform, PdfRect, Point2D, PrintPageSubset, RgbaFrame, SafetyPolicy, StampPlacement,
-    WatermarkOptions, ZunError, ZunResult, atomic_replace_file, parse_page_ranges,
+    PageNumberOptions, PageNumberPosition, PageOpSpec, PageTransform, PdfRect, Point2D,
+    PrintPageSubset, SafetyPolicy, StampPlacement, WatermarkOptions, ZunError, ZunResult,
+    atomic_replace_file, parse_page_ranges,
 };
 
-use crate::render::{
-    TempFileGuard, extract_page_text, inspect_page_metrics, maybe_reencrypt_source,
-    open_document_path, render_page_rgba, temp_output_path,
+pub use crate::office_compare::{
+    CompareSide, compare_documents, compare_documents_summary, compare_page_diff,
 };
+use crate::render::{
+    TempFileGuard, inspect_page_metrics, maybe_reencrypt_source, open_document_path,
+    render_page_rgba_options, temp_output_path,
+};
+use crate::text::to_core_rect;
 
 type PdfiumColor = pdfium_render::prelude::PdfColor;
 
@@ -261,6 +267,27 @@ pub fn apply_stamp_image(
     placement: &StampPlacement,
     output: &Path,
 ) -> ZunResult<()> {
+    place_stamp_or_signature(
+        pdfium,
+        input,
+        password,
+        stamp_bytes,
+        placement,
+        None,
+        output,
+    )
+}
+
+/// Place a signature or red seal image upright under cumulative page/viewport `total_rotation_deg` (`0/90/180/270`).
+pub fn place_stamp_or_signature(
+    pdfium: &Pdfium,
+    input: &Path,
+    password: Option<&str>,
+    stamp_bytes: &[u8],
+    placement: &StampPlacement,
+    total_rotation_deg: Option<i32>,
+    output: &Path,
+) -> ZunResult<()> {
     let loaded = image::load_from_memory(stamp_bytes)
         .map_err(|err| ZunError::InvalidArgument(format!("Stamp image decode failed: {err}")))?;
     let mut rgba = loaded.to_rgba8();
@@ -284,8 +311,20 @@ pub fn apply_stamp_image(
         placement.rect.right,
         placement.rect.top,
     );
-    let w = norm.width().max(8.0);
-    let h = norm.height().max(8.0);
+    let eff_rot = {
+        let page = doc
+            .pages()
+            .get(idx_i32)
+            .map_err(|err| ZunError::PdfOpen(err.to_string()))?;
+        let metrics = inspect_page_metrics(&page, placement.page_index);
+        let raw = total_rotation_deg.unwrap_or_else(|| metrics.rotation.as_degrees());
+        ((raw.rem_euclid(360) + 45) / 90 * 90) % 360
+    };
+    let (w, h) = if eff_rot == 90 || eff_rot == 270 {
+        (norm.height().max(8.0), norm.width().max(8.0))
+    } else {
+        (norm.width().max(8.0), norm.height().max(8.0))
+    };
 
     let img_obj =
         PdfPageImageObject::new_with_size(&doc, &clean_dyn, PdfPoints::new(w), PdfPoints::new(h))
@@ -295,8 +334,6 @@ pub fn apply_stamp_image(
             .pages()
             .get(idx_i32)
             .map_err(|err| ZunError::PdfOpen(err.to_string()))?;
-        let metrics = inspect_page_metrics(&page, placement.page_index);
-        let rot_deg = metrics.rotation.as_degrees() as f32;
         let anchor = Point2D {
             x: f32::midpoint(norm.left, norm.right),
             y: f32::midpoint(norm.bottom, norm.top),
@@ -305,7 +342,7 @@ pub fn apply_stamp_image(
             .objects_mut()
             .add_image_object(img_obj)
             .map_err(|err| ZunError::PdfOpen(err.to_string()))?;
-        place_centered_and_rotated(&mut placed, rot_deg, anchor)?;
+        place_centered_and_rotated(&mut placed, eff_rot as f32, anchor)?;
         page.regenerate_content()
             .map_err(|err| ZunError::PdfOpen(err.to_string()))?;
     }
@@ -494,252 +531,191 @@ pub fn apply_page_numbers(
     Ok(applied)
 }
 
-fn diff_text_lines(left: &str, right: &str) -> (Vec<String>, Vec<String>) {
-    let mut left_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut right_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for line in left.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        *left_counts.entry(line.to_string()).or_insert(0) += 1;
+fn bilinear_sample_rgba(src: &RgbaImage, x: f64, y: f64) -> Rgba<u8> {
+    let (w, h) = src.dimensions();
+    if x < 0.0 || y < 0.0 || x >= f64::from(w) || y >= f64::from(h) {
+        return Rgba([255, 255, 255, 255]);
     }
-    for line in right.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        *right_counts.entry(line.to_string()).or_insert(0) += 1;
+    let x0 = (x.floor() as u32).min(w - 1);
+    let y0 = (y.floor() as u32).min(h - 1);
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = x - f64::from(x0);
+    let fy = y - f64::from(y0);
+    let p00 = src.get_pixel(x0, y0).0;
+    let p10 = src.get_pixel(x1, y0).0;
+    let p01 = src.get_pixel(x0, y1).0;
+    let p11 = src.get_pixel(x1, y1).0;
+    let mut out = [255_u8; 4];
+    for c in 0..4 {
+        let v0 = f64::from(p00[c]) * (1.0 - fx) + f64::from(p10[c]) * fx;
+        let v1 = f64::from(p01[c]) * (1.0 - fx) + f64::from(p11[c]) * fx;
+        out[c] = (v0 * (1.0 - fy) + v1 * fy).round().clamp(0.0, 255.0) as u8;
     }
-    let mut added = Vec::new();
-    let mut removed = Vec::new();
-    for (line, &rc) in &right_counts {
-        let lc = left_counts.get(line).copied().unwrap_or(0);
-        if rc > lc && added.len() < 12 {
-            added.push(line.clone());
-        }
-    }
-    for (line, &lc) in &left_counts {
-        let rc = right_counts.get(line).copied().unwrap_or(0);
-        if lc > rc && removed.len() < 12 {
-            removed.push(line.clone());
-        }
-    }
-    (added, removed)
+    Rgba(out)
 }
 
-fn build_visual_diff_frame(
-    left: Option<&RgbaFrame>,
-    right: Option<&RgbaFrame>,
-) -> (RgbaFrame, f32) {
-    let w = left
-        .map_or(0, |f| f.width)
-        .max(right.map_or(0, |f| f.width))
-        .max(1);
-    let h = left
-        .map_or(0, |f| f.height)
-        .max(right.map_or(0, |f| f.height))
-        .max(1);
-    let mut pixels = vec![255_u8; (w as usize) * (h as usize) * 4];
-    let mut diff_count = 0_u64;
-    let total = u64::from(w) * u64::from(h);
+fn rotate_rgba_deskew(src: &RgbaImage, skew_deg: f32) -> RgbaImage {
+    let (w, h) = src.dimensions();
+    if w == 0 || h == 0 || !skew_deg.is_finite() || skew_deg.abs() < 0.05 {
+        return src.clone();
+    }
+    let mut dst = RgbaImage::from_pixel(w, h, Rgba([255, 255, 255, 255]));
+    let (cx, cy) = (f64::from(w) * 0.5, f64::from(h) * 0.5);
+    let (sin_a, cos_a) = f64::from((-skew_deg).to_radians()).sin_cos();
+    for dy in 0..h {
+        let fy = f64::from(dy) - cy;
+        for dx in 0..w {
+            let fx = f64::from(dx) - cx;
+            let sx = fx * cos_a - fy * sin_a + cx;
+            let sy = fx * sin_a + fy * cos_a + cy;
+            dst.put_pixel(dx, dy, bilinear_sample_rgba(src, sx, sy));
+        }
+    }
+    dst
+}
 
-    for y in 0..h {
-        for x in 0..w {
-            let lpx = sample_or_white(left, x, y);
-            let rpx = sample_or_white(right, x, y);
-            let delta = (i16::from(lpx[0]) - i16::from(rpx[0])).abs()
-                + (i16::from(lpx[1]) - i16::from(rpx[1])).abs()
-                + (i16::from(lpx[2]) - i16::from(rpx[2])).abs();
-            let off = ((y as usize) * (w as usize) + (x as usize)) * 4;
-            if delta > 45 {
-                diff_count += 1;
-                pixels[off] = 204;
-                pixels[off + 1] = 48;
-                pixels[off + 2] = 36;
-                pixels[off + 3] = 255;
-            } else {
-                // Dim matched base lines softly so red diffs pop unmistakably.
-                let gray = ((u16::from(rpx[0]) + u16::from(rpx[1]) + u16::from(rpx[2])) / 3) as u8;
-                let soft = 170 + (gray / 3);
-                pixels[off] = soft;
-                pixels[off + 1] = soft;
-                pixels[off + 2] = soft;
-                pixels[off + 3] = 255;
+pub(crate) fn encode_rgba_as_jpeg(rgba: &RgbaImage, quality: u8) -> ZunResult<Vec<u8>> {
+    let (w, h) = rgba.dimensions();
+    let rgb = DynamicImage::ImageRgba8(rgba.clone()).to_rgb8();
+    let mut buf = Vec::new();
+    JpegEncoder::new_with_quality(&mut buf, quality)
+        .encode(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+        .map_err(|e| ZunError::Structural(format!("Deskew JPEG encode failed: {e}")))?;
+    Ok(buf)
+}
+
+fn deskew_rendered_fallback<'a>(
+    doc: &PdfDocument<'a>,
+    page: &mut PdfPage<'a>,
+    visible: PdfRect,
+    skew_deg: f32,
+) -> ZunResult<()> {
+    let orig_rot = page.rotation().unwrap_or(PdfPageRenderRotation::None);
+    let frame = render_page_rgba_options(page, 200.0, &SafetyPolicy::default(), false)?;
+    let rgba = RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
+        .ok_or_else(|| ZunError::Structural("Rendered deskew frame mismatch".into()))?;
+    let rotated = rotate_rgba_deskew(&rgba, skew_deg);
+    let jpeg = encode_rgba_as_jpeg(&rotated, 92)?;
+    let mut new_img = PdfPageImageObject::new_from_jpeg_reader(doc, Cursor::new(&jpeg))
+        .map_err(|e| ZunError::PdfOpen(format!("Deskew JPEG embed failed: {e}")))?;
+    let swap_axes = matches!(
+        orig_rot,
+        PdfPageRenderRotation::Degrees90 | PdfPageRenderRotation::Degrees270
+    );
+    let (target_w, target_h) = if swap_axes {
+        (visible.height(), visible.width())
+    } else {
+        (visible.width(), visible.height())
+    };
+    if orig_rot != PdfPageRenderRotation::None {
+        page.set_rotation(PdfPageRenderRotation::None);
+        if swap_axes {
+            let upright_box =
+                pdfium_render::prelude::PdfRect::new_from_values(0.0, 0.0, target_h, target_w);
+            let _ = page.boundaries_mut().set_media(upright_box);
+            let _ = page.boundaries_mut().set_crop(upright_box);
+        }
+    }
+    let (ox, oy) = if swap_axes {
+        (0.0, 0.0)
+    } else {
+        (visible.left, visible.bottom)
+    };
+    let mat = PdfMatrix::new(target_w, 0.0, 0.0, target_h, ox, oy);
+    new_img
+        .reset_matrix(mat)
+        .map_err(|e| ZunError::PdfOpen(e.to_string()))?;
+    let objs = page.objects_mut();
+    for idx in (0..objs.len()).rev() {
+        let _ = objs.remove_object_at_index(idx);
+    }
+    objs.add_image_object(new_img)
+        .map_err(|e| ZunError::PdfOpen(e.to_string()))?;
+    Ok(())
+}
+
+/// Rotate a scanned page's raster by `-skew_deg` in-place, removing stale invisible OCR text.
+pub fn deskew_scanned_page_in_doc(
+    doc: &mut PdfDocument<'_>,
+    page_index: u32,
+    skew_deg: f32,
+) -> ZunResult<()> {
+    if !skew_deg.is_finite() {
+        return Err(ZunError::InvalidArgument(
+            "Invalid non-finite skew_deg for deskew".into(),
+        ));
+    }
+    let idx_i32 = i32::try_from(page_index)
+        .map_err(|_| ZunError::InvalidArgument(format!("Page index overflow: {page_index}")))?;
+    let mut page = doc
+        .pages()
+        .get(idx_i32)
+        .map_err(|e| ZunError::PdfOpen(e.to_string()))?;
+    let metrics = inspect_page_metrics(&page, page_index);
+    let visible = metrics
+        .media_box
+        .intersect(metrics.crop_box)
+        .unwrap_or(metrics.media_box);
+
+    let mut best_img: Option<(usize, f32, PdfMatrix, RgbaImage)> = None;
+    for idx in 0..page.objects().len() {
+        let Ok(obj) = page.objects().get(idx) else {
+            continue;
+        };
+        let Some(img) = obj.as_image_object() else {
+            continue;
+        };
+        let Ok(bounds) = obj.bounds() else { continue };
+        let area = to_core_rect(bounds.to_rect()).area();
+        if best_img.as_ref().is_some_and(|(_, ba, _, _)| area <= *ba) {
+            continue;
+        }
+        let Ok(mat) = img.matrix() else { continue };
+        let Ok(dimg) = img
+            .get_raw_image()
+            .or_else(|_| img.get_processed_image(doc))
+        else {
+            continue;
+        };
+        best_img = Some((idx, area, mat, dimg.to_rgba8()));
+    }
+
+    let stale_tr3: Vec<usize> = (0..page.objects().len())
+        .filter(|&idx| {
+            page.objects().get(idx).is_ok_and(|o| {
+                o.as_text_object().is_some_and(|t| {
+                    matches!(
+                        t.render_mode(),
+                        PdfPageTextRenderMode::Invisible | PdfPageTextRenderMode::InvisibleClipping
+                    )
+                })
+            })
+        })
+        .collect();
+
+    if let Some((img_idx, area, mat, rgba)) = best_img
+        && area >= visible.area().max(1.0) * 0.50
+    {
+        let rotated = rotate_rgba_deskew(&rgba, skew_deg);
+        let jpeg = encode_rgba_as_jpeg(&rotated, 92)?;
+        let mut new_img = PdfPageImageObject::new_from_jpeg_reader(doc, Cursor::new(&jpeg))
+            .map_err(|e| ZunError::PdfOpen(format!("Deskew JPEG embed failed: {e}")))?;
+        new_img
+            .reset_matrix(mat)
+            .map_err(|e| ZunError::PdfOpen(e.to_string()))?;
+        let objs = page.objects_mut();
+        let _ = objs.remove_object_at_index(img_idx);
+        objs.insert_object_at_index(img_idx, PdfPageObject::Image(new_img))
+            .map_err(|e| ZunError::PdfOpen(e.to_string()))?;
+        for idx in stale_tr3.into_iter().rev() {
+            if idx != img_idx {
+                let _ = objs.remove_object_at_index(idx);
             }
         }
-    }
-    let pct = if total > 0 {
-        (diff_count as f32 / total as f32) * 100.0
     } else {
-        0.0
-    };
-    (
-        RgbaFrame {
-            width: w,
-            height: h,
-            stride: w * 4,
-            pixels,
-        },
-        pct,
-    )
-}
-
-fn sample_or_white(frame: Option<&RgbaFrame>, x: u32, y: u32) -> [u8; 3] {
-    let Some(f) = frame else {
-        return [255, 255, 255];
-    };
-    if x >= f.width || y >= f.height {
-        return [255, 255, 255];
+        deskew_rendered_fallback(doc, &mut page, visible, skew_deg)?;
     }
-    let off = ((y as usize) * (f.width as usize) + (x as usize)) * 4;
-    [f.pixels[off], f.pixels[off + 1], f.pixels[off + 2]]
-}
-
-fn compare_page_pair(
-    left_doc: &PdfDocument<'_>,
-    right_doc: &PdfDocument<'_>,
-    idx: u32,
-    dpi: f32,
-    policy: &SafetyPolicy,
-) -> (PageDiffSummary, RgbaFrame) {
-    let left_pages = left_doc.pages().len().max(0) as u32;
-    let right_pages = right_doc.pages().len().max(0) as u32;
-    let lp = (idx < left_pages)
-        .then(|| {
-            left_doc
-                .pages()
-                .get(i32::try_from(idx).unwrap_or(i32::MAX))
-                .ok()
-        })
-        .flatten();
-    let rp = (idx < right_pages)
-        .then(|| {
-            right_doc
-                .pages()
-                .get(i32::try_from(idx).unwrap_or(i32::MAX))
-                .ok()
-        })
-        .flatten();
-
-    let lt = lp
-        .as_ref()
-        .and_then(|p| extract_page_text(p).ok())
-        .unwrap_or_default();
-    let rt = rp
-        .as_ref()
-        .and_then(|p| extract_page_text(p).ok())
-        .unwrap_or_default();
-    let (added_lines, removed_lines) = diff_text_lines(&lt, &rt);
-    let has_text_diff = !added_lines.is_empty() || !removed_lines.is_empty();
-
-    let lf = lp
-        .as_ref()
-        .and_then(|p| render_page_rgba(p, dpi, policy).ok());
-    let rf = rp
-        .as_ref()
-        .and_then(|p| render_page_rgba(p, dpi, policy).ok());
-    let (diff_frame, visual_diff_pct) = build_visual_diff_frame(lf.as_ref(), rf.as_ref());
-
-    (
-        PageDiffSummary {
-            page_index: idx,
-            has_text_diff,
-            visual_diff_pct,
-            added_lines,
-            removed_lines,
-        },
-        diff_frame,
-    )
-}
-
-/// File path and optional open password for one side of a PDF comparison.
-#[derive(Clone, Copy)]
-pub struct CompareSide<'a> {
-    pub path: &'a Path,
-    pub password: Option<&'a str>,
-}
-
-/// Compare two PDFs page-by-page without retaining per-page RGBA buffers in memory.
-pub fn compare_documents_summary(
-    pdfium: &Pdfium,
-    left: CompareSide<'_>,
-    right: CompareSide<'_>,
-    dpi: f32,
-    policy: &SafetyPolicy,
-) -> ZunResult<CompareReport> {
-    let left_doc = open_document_path(pdfium, left.path, left.password)?;
-    let right_doc = open_document_path(pdfium, right.path, right.password)?;
-    let left_pages = left_doc.pages().len().max(0) as u32;
-    let right_pages = right_doc.pages().len().max(0) as u32;
-    let max_pages = left_pages.max(right_pages);
-
-    let mut summaries = Vec::with_capacity(max_pages as usize);
-    let mut changed_pages = 0_u32;
-    for idx in 0..max_pages {
-        let (summary, _) = compare_page_pair(&left_doc, &right_doc, idx, dpi, policy);
-        if summary.has_text_diff || summary.visual_diff_pct > 0.05 {
-            changed_pages += 1;
-        }
-        summaries.push(summary);
-    }
-
-    Ok(CompareReport {
-        left_pages,
-        right_pages,
-        changed_pages,
-        pages: summaries,
-    })
-}
-
-/// Render only one page's visual diff overlay frame between two PDFs.
-pub fn compare_page_diff(
-    pdfium: &Pdfium,
-    left: CompareSide<'_>,
-    right: CompareSide<'_>,
-    page_index: u32,
-    dpi: f32,
-    policy: &SafetyPolicy,
-) -> ZunResult<RgbaFrame> {
-    let left_doc = open_document_path(pdfium, left.path, left.password)?;
-    let right_doc = open_document_path(pdfium, right.path, right.password)?;
-    let max_pages =
-        (left_doc.pages().len().max(0) as u32).max(right_doc.pages().len().max(0) as u32);
-    if page_index >= max_pages {
-        return Err(ZunError::InvalidArgument(format!(
-            "Page {page_index} not found in comparison (total {max_pages})"
-        )));
-    }
-    let (_, diff_frame) = compare_page_pair(&left_doc, &right_doc, page_index, dpi, policy);
-    Ok(diff_frame)
-}
-
-/// Compare two PDFs page-by-page, returning structured diffs and per-page visual diff frames.
-pub fn compare_documents(
-    pdfium: &Pdfium,
-    left_path: &Path,
-    right_path: &Path,
-    dpi: f32,
-    policy: &SafetyPolicy,
-) -> ZunResult<(CompareReport, Vec<(u32, RgbaFrame)>)> {
-    let left_doc = open_document_path(pdfium, left_path, None)?;
-    let right_doc = open_document_path(pdfium, right_path, None)?;
-    let left_pages = left_doc.pages().len().max(0) as u32;
-    let right_pages = right_doc.pages().len().max(0) as u32;
-    let max_pages = left_pages.max(right_pages);
-
-    let mut summaries = Vec::with_capacity(max_pages as usize);
-    let mut diff_frames = Vec::with_capacity(max_pages as usize);
-    let mut changed_pages = 0_u32;
-
-    for idx in 0..max_pages {
-        let (summary, diff_frame) = compare_page_pair(&left_doc, &right_doc, idx, dpi, policy);
-        if summary.has_text_diff || summary.visual_diff_pct > 0.05 {
-            changed_pages += 1;
-        }
-        diff_frames.push((idx, diff_frame));
-        summaries.push(summary);
-    }
-
-    Ok((
-        CompareReport {
-            left_pages,
-            right_pages,
-            changed_pages,
-            pages: summaries,
-        },
-        diff_frames,
-    ))
+    page.regenerate_content()
+        .map_err(|e| ZunError::PdfOpen(e.to_string()))
 }

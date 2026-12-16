@@ -7823,7 +7823,7 @@ dependencies = [
 
 [[package]]
 name = "zunpdf-ai"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "genai",
  "reqwest 0.13.5",
@@ -7836,7 +7836,7 @@ dependencies = [
 
 [[package]]
 name = "zunpdf-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "clap",
  "serde",
@@ -7851,7 +7851,7 @@ dependencies = [
 
 [[package]]
 name = "zunpdf-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -7861,11 +7861,12 @@ dependencies = [
 
 [[package]]
 name = "zunpdf-desktop"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "image",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -7885,7 +7886,7 @@ dependencies = [
 
 [[package]]
 name = "zunpdf-ocr"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "image",
  "lopdf 0.48.0",
@@ -7904,7 +7905,7 @@ dependencies = [
 
 [[package]]
 name = "zunpdf-oracle"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "clap",
  "pdfium-render",
@@ -7918,7 +7919,7 @@ dependencies = [
 
 [[package]]
 name = "zunpdf-render-pdfium"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "color_quant",
  "flate2",
@@ -7935,7 +7936,7 @@ dependencies = [
 
 [[package]]
 name = "zunpdf-sign"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cryptoki",
  "der",
@@ -7957,7 +7958,7 @@ dependencies = [
 
 [[package]]
 name = "zunpdf-struct"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "flate2",
  "getrandom 0.4.4",

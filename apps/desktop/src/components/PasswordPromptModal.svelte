@@ -26,6 +26,7 @@
   });
 
   function close(): void {
+    if (busy) return;
     pw = '';
     studio.dismissPasswordPrompt();
   }
@@ -52,17 +53,19 @@
 <dialog
   bind:this={dialogEl}
   use:modalDialog={{ open: Boolean(prompt), onClose: close }}
+  closedby={busy ? 'none' : 'any'}
   class="pw-dialog"
   aria-label={i18n.msg.passwordDialogTitle}
   oncancel={(e) => {
     e.preventDefault();
-    close();
+    if (!busy) close();
   }}
+  onclose={() => { if (!busy) close(); }}
   onpointerdown={(e) => {
     pressedOutside = isOutside(e);
   }}
   onpointerup={(e) => {
-    if (pressedOutside && isOutside(e)) close();
+    if (pressedOutside && isOutside(e) && !busy) close();
     pressedOutside = false;
   }}
 >
@@ -75,7 +78,7 @@
           <p>{i18n.msg.passwordDialogHint.replace('{name}', fileName)}</p>
         </div>
       </div>
-      <button type="button" class="close-btn" onclick={() => close()} aria-label={i18n.msg.cancel}>
+      <button type="button" class="close-btn" disabled={busy} onclick={() => close()} aria-label={i18n.msg.cancel}>
         <X size={16} />
       </button>
     </header>
@@ -98,7 +101,7 @@
     </div>
 
     <footer class="modal-foot">
-      <button type="button" class="btn-outline" onclick={() => close()}>{i18n.msg.cancel}</button>
+      <button type="button" class="btn-outline" disabled={busy} onclick={() => close()}>{i18n.msg.cancel}</button>
       <button type="submit" class="btn-primary" disabled={busy || !pw}>
         {i18n.msg.passwordUnlockOpen}
       </button>

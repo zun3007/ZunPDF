@@ -1,6 +1,6 @@
 //! Windows per-user Default Apps registration (`HKCU\Software\RegisteredApplications` + Capabilities).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Format the shell `open` command string for associating `.pdf` files with this executable.
 #[must_use]
@@ -27,6 +27,72 @@ pub fn is_legacy_zunpdf_command(cmd: &str) -> bool {
     lower.contains("zunpdf-desktop.exe") || lower.contains("\\zunpdf\\")
 }
 
+fn norm_win_prefix(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// Pure helper checking if `exe_path` resides inside a standard installed folder
+/// (`ProgramFiles`, `%LOCALAPPDATA%\Programs`, or NSIS `currentUser` `%LOCALAPPDATA%\ZunPDF`).
+#[must_use]
+pub fn is_installed_location(
+    exe_path: &Path,
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+    local_programs: Option<&Path>,
+) -> bool {
+    let exe_norm = norm_win_prefix(exe_path);
+    let local_nsis = local_programs
+        .and_then(|p| p.parent())
+        .map(|local_app| local_app.join("ZunPDF"));
+    [
+        program_files,
+        program_files_x86,
+        local_programs,
+        local_nsis.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|root| {
+        let r = norm_win_prefix(root);
+        !r.is_empty() && (exe_norm == r || exe_norm.starts_with(&format!("{r}\\")))
+    })
+}
+
+/// Detect whether the running executable is a portable build (never overwrite HKCU `ProgId` paths).
+#[must_use]
+pub fn is_portable_exe(exe_path: &Path) -> bool {
+    if exe_path
+        .parent()
+        .is_some_and(|dir| dir.join("zunpdf-portable.flag").is_file())
+    {
+        return true;
+    }
+    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let pf86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+    let local_progs = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Programs"));
+    !is_installed_location(
+        exe_path,
+        pf.as_deref(),
+        pf86.as_deref(),
+        local_progs.as_deref(),
+    )
+}
+
+/// Check whether a `UserChoice\ProgId` string identifies `ZunPDF` as the default `.pdf` handler.
+#[must_use]
+pub fn is_zunpdf_prog_id(prog_id: Option<&str>) -> bool {
+    let Some(raw) = prog_id.map(str::trim) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    lower == "zunpdf.document"
+        || lower == "applications\\zunpdf-desktop.exe"
+        || lower.starts_with("zunpdf.")
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win32_reg {
@@ -34,19 +100,22 @@ mod win32_reg {
     use std::os::windows::ffi::OsStrExt as _;
     use std::path::Path;
 
-    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_SUCCESS, HWND};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
         REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW,
         RegQueryValueExW, RegSetValueExW,
     };
     use windows::Win32::UI::Shell::{
-        SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify,
+        OAIF_ALLOW_REGISTRATION, OAIF_REGISTER_EXT, OPENASINFO, SHCNE_ASSOCCHANGED, SHCNF_FLUSH,
+        SHCNF_IDLIST, SHChangeNotify, SHOpenWithDialog,
     };
     use windows::core::{HSTRING, PCWSTR};
 
     use super::{
         build_app_paths_key, build_icon_value, build_open_command, is_legacy_zunpdf_command,
+        is_zunpdf_prog_id,
     };
 
     const APP_DESC: &str = "ZunPDF - Fast, private PDF viewer, editor & signer";
@@ -158,7 +227,8 @@ mod win32_reg {
         if q2 != ERROR_SUCCESS {
             return None;
         }
-        let (chunks, _) = buf.as_chunks::<2>();
+        let valid_len = (byte_len as usize).min(buf.len());
+        let (chunks, _) = buf[..valid_len].as_chunks::<2>();
         let u16s: Vec<u16> = chunks
             .iter()
             .map(|c| u16::from_le_bytes(*c))
@@ -329,9 +399,50 @@ mod win32_reg {
         }
         Ok(())
     }
+
+    pub fn is_default_pdf_handler() -> bool {
+        let prog_id = query_hkcu_sz(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.pdf\\UserChoice",
+            Some("ProgId"),
+        );
+        is_zunpdf_prog_id(prog_id.as_deref())
+    }
+
+    struct ComApartmentGuard(bool);
+
+    impl Drop for ComApartmentGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: Paired with `CoInitializeEx` returning `S_OK` / `S_FALSE` on the same thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    pub fn open_with_pdf_dialog(parent_hwnd: Option<isize>) -> Result<(), String> {
+        // SAFETY: Initializes STA COM for the shell modal dialog on this thread if not already initialized.
+        let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let _com_guard = ComApartmentGuard(com_hr.is_ok());
+
+        let sample_name = HSTRING::from("document.pdf");
+        let info = OPENASINFO {
+            pcszFile: PCWSTR(sample_name.as_ptr()),
+            pcszClass: PCWSTR::null(),
+            oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT,
+        };
+        let hwnd = parent_hwnd.map(|raw| HWND(raw as *mut std::ffi::c_void));
+        // SAFETY: `info` points to a stack `OPENASINFO` whose `sample_name` `HSTRING` outlives the modal call.
+        let res = unsafe { SHOpenWithDialog(hwnd, &raw const info) };
+        match res {
+            Ok(()) => Ok(()),
+            Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => Ok(()),
+            Err(err) => Err(format!("SHOpenWithDialog failed: {err}")),
+        }
+    }
 }
 
-/// Register the running executable under `HKCU\Software\RegisteredApplications` for Windows Default Apps.
+/// Register the running executable under `HKCU\Software\RegisteredApplications` for Windows Default Apps,
+/// skipping portable launches (`zunpdf-portable.flag` or outside installed directories).
 pub fn register_current_exe() -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -339,10 +450,67 @@ pub fn register_current_exe() -> Result<(), String> {
         if !exe.is_file() {
             return Err("Current executable path does not exist".to_string());
         }
+        if is_portable_exe(&exe) {
+            return Ok(());
+        }
         win32_reg::register_exe_path(&exe)
     }
     #[cfg(not(windows))]
     {
+        Ok(())
+    }
+}
+
+/// Check if `ZunPDF` is currently selected in Windows `UserChoice` for `.pdf` files.
+#[must_use]
+pub fn is_default_pdf_handler() -> bool {
+    #[cfg(windows)]
+    {
+        win32_reg::is_default_pdf_handler()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Open the native Win32 `SHOpenWithDialog` for `.pdf` registration, falling back to Windows Settings
+/// (`ms-settings:defaultapps`) only on a non-canceled OS error.
+pub fn open_default_pdf_picker(app: Option<&tauri::AppHandle>) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use tauri::Manager as _;
+        let _ = register_current_exe();
+        let parent_hwnd = app
+            .and_then(|h| h.get_webview_window("main"))
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| h.0 as isize);
+        match win32_reg::open_with_pdf_dialog(parent_hwnd) {
+            Ok(()) => Ok(()),
+            Err(dialog_err) => {
+                if let Some(handle) = app {
+                    use tauri_plugin_opener::OpenerExt as _;
+                    handle
+                        .opener()
+                        .open_url(
+                            "ms-settings:defaultapps?registeredAppUser=ZunPDF",
+                            None::<&str>,
+                        )
+                        .or_else(|_| {
+                            handle
+                                .opener()
+                                .open_url("ms-settings:defaultapps", None::<&str>)
+                        })
+                        .map_err(|e| format!("{dialog_err}; fallback failed: {e}"))
+                } else {
+                    Err(dialog_err)
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
         Ok(())
     }
 }

@@ -32,6 +32,7 @@
   let lastInitDocKey = '';
   let lastInitTabId = '';
   let draggingUid = $state<string | null>(null);
+  let dropTargetUid = $state<string | null>(null);
   let pendingDrag: { uid: string; startX: number; startY: number } | null = null;
   let saving = $state(false);
   let showToolsMenu = $state(false);
@@ -90,6 +91,7 @@
     if (!doc) return;
     saveTabOrganizeCards(doc.tabId, `${doc.docId}:${doc.pageCount}:${doc.versionBump}`, nextItems);
     studio.organizeDraftsByTab = { ...studio.organizeDraftsByTab, [doc.tabId]: organizeCardsToOps(nextItems) };
+    studio.markDirtyAndSyncWal(doc.tabId);
   }
 
   function clearOrganizeDraft(): void {
@@ -154,6 +156,7 @@
     }
     if (!draggingUid) return;
     const hoverUid = findCardUidUnderPointer(e.clientX, e.clientY);
+    dropTargetUid = hoverUid && hoverUid !== draggingUid ? hoverUid : null;
     if (hoverUid && hoverUid !== draggingUid) items = reorderSelectionByUid(items, selectedUids, draggingUid, hoverUid);
   }
 
@@ -165,6 +168,7 @@
     }
     pendingDrag = null;
     draggingUid = null;
+    dropTargetUid = null;
   }
 
   function toggleCheckboxSelect(e: MouseEvent, uid: string): void {
@@ -348,7 +352,7 @@
           <article
             use:observeCardNode data-card-uid={card.uid} class="page-card"
             class:deleted={card.deleted} class:is-current={!card.sourcePath && card.sourcePageIndex === doc.currentPage}
-            class:is-dragging={draggingUid === card.uid} class:is-selected={selectedUids.has(card.uid)}
+            class:is-dragging={draggingUid === card.uid} class:is-drop-target={dropTargetUid === card.uid} class:is-selected={selectedUids.has(card.uid)}
             animate:flip={{ duration: reducedMotion ? 0 : 220, easing: cubicOut }}
             in:scale={{ duration: reducedMotion ? 0 : 170, start: 0.94 }}
             onpointerdown={(e) => startPointerCandidate(e, card.uid)}
@@ -403,6 +407,7 @@
   .page-card { position: relative; display: flex; flex-direction: column; gap: 10px; padding: 8px; border-radius: 14px; border: 1.5px solid var(--border); background-color: var(--bg-chrome); cursor: grab; touch-action: none; transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 160ms ease, border-color 140ms ease, opacity 140ms ease; }
   .page-card:hover { border-color: var(--accent); transform: translateY(-2px); box-shadow: var(--shadow-paper); }
   .page-card.is-dragging { cursor: grabbing; transform: scale(1.03); border-color: var(--accent); box-shadow: var(--shadow-float); z-index: 20; opacity: 0.92; }
+  .page-card.is-drop-target { border-style: dashed; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
   .page-card.is-current, .page-card.is-selected { border-color: var(--accent); box-shadow: var(--shadow-paper); }
   .page-card.is-selected { background: var(--accent-soft); }
   .page-card.deleted { opacity: 0.45; border-style: dashed; }

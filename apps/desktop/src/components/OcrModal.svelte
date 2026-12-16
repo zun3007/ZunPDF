@@ -3,7 +3,8 @@
   import { i18n } from '../i18n/index.svelte';
   import { modalDialog } from '../lib/a11y';
   import { pickSavePdfDialog } from '../lib/ipc_office';
-  import { installAddon, listAddons, runOcrDocument } from '../lib/ipc_phase3';
+  import { listAddons, runOcrDocument } from '../lib/ipc_phase3';
+  import { ensureOcrPack } from '../lib/ipc_stage';
   import { studio } from '../lib/store.svelte';
   import type { AddonStatus, OcrDocumentReport } from '../lib/types';
 
@@ -47,6 +48,7 @@
   }
 
   function close(): void {
+    if (running || installingPack) return;
     errorMsg = null;
     studio.ocrModalOpen = false;
   }
@@ -55,7 +57,7 @@
     installingPack = true;
     errorMsg = null;
     try {
-      const updated = await installAddon('OcrVietnamesePack', '');
+      const updated = await ensureOcrPack();
       ocrPackReady = Boolean(updated.installed);
       if (ocrPackReady) studio.showToast(i18n.msg.addonInstalledOk);
     } catch (err) {
@@ -99,7 +101,7 @@
 <dialog
   bind:this={dialogEl}
   use:modalDialog={{ open: studio.ocrModalOpen, onClose: close }}
-  closedby="any"
+  closedby={running || installingPack ? 'none' : 'any'}
   aria-labelledby="ocr-modal-title"
   class="ocr-dialog"
   oncancel={(e) => {
@@ -111,12 +113,12 @@
   onpointerup={(e) => {
     const outside = pressedOutside && isOutside(e);
     pressedOutside = false;
-    if (outside) close();
+    if (outside && !running && !installingPack) close();
   }}
 >
   <header class="modal-head">
     <div class="head-title"><ScanText size={16} /> <h2 id="ocr-modal-title" class="modal-title">{i18n.msg.ocrTitle}</h2></div>
-    <button type="button" class="close-btn" onclick={close} aria-label={i18n.msg.cancel}><X size={15} /></button>
+    <button type="button" class="close-btn" disabled={running || installingPack} onclick={close} aria-label={i18n.msg.cancel}><X size={15} /></button>
   </header>
   <div class="modal-body">
     <p class="hint-text">{i18n.msg.ocrDesc}</p>
@@ -126,6 +128,11 @@
         <button type="button" class="btn-soft" disabled={installingPack} onclick={() => installOcrPackNow()}>
           {installingPack ? i18n.msg.addonInstalling : i18n.msg.ocrQuickInstallBtn}
         </button>
+        {#if studio.ocrAddonProgress && studio.ocrAddonProgress.phase === 'downloading'}
+          <span class="tabular-nums">
+            {i18n.msg.ocrLiveDownloading.replace('{pct}', String(Math.round(studio.ocrAddonProgress.percent)))}
+          </span>
+        {/if}
       </div>
     {/if}
     <label class="field-label">
@@ -145,8 +152,8 @@
     {#if errorMsg}<p class="err-text">{errorMsg}</p>{/if}
   </div>
   <footer class="modal-foot">
-    <button type="button" class="btn-outline" onclick={close}>{i18n.msg.cancel}</button>
-    <button type="button" class="btn-primary" disabled={running || !ocrPackReady} onclick={() => startOcr()}>
+    <button type="button" class="btn-outline" disabled={running || installingPack} onclick={close}>{i18n.msg.cancel}</button>
+    <button type="button" class="btn-primary" disabled={running || installingPack || !ocrPackReady} onclick={() => startOcr()}>
       {running ? i18n.msg.ocrRunning : i18n.msg.ocrStartBtn}
     </button>
   </footer>
@@ -158,6 +165,7 @@
   .head-title { display: flex; align-items: center; gap: 8px; font-size: 14px; }
   .modal-title { margin: 0; font-size: 14px; font-weight: 600; }
   .close-btn { width: 28px; height: 28px; border: none; border-radius: 6px; background: transparent; color: var(--ink-muted); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+  .close-btn:disabled, .btn-outline:disabled { opacity: 0.45; cursor: not-allowed; }
   .modal-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
   .hint-text { margin: 0; font-size: 12.5px; color: var(--ink-muted); line-height: 1.45; }
   .pack-warn { padding: 10px; border-radius: 8px; border: 1px solid var(--warn-ink); background: var(--warn-soft); color: var(--warn-ink); font-size: 12px; display: flex; flex-direction: column; gap: 8px; }

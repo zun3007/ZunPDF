@@ -9,16 +9,16 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Response;
 use tauri::{AppHandle, Manager, State};
-use tauri_plugin_opener::OpenerExt;
 use zunpdf_core::{
     AttachmentInfo, DocumentId, EncryptionInfo, OcgLayer, PageMetrics, PdfRect, PrintOptions,
     PrinterInfo, RenderPriority, SearchMatch, SignatureClass, TextSpan, TocEntry,
     atomic_replace_file, next_temp_seq,
 };
 use zunpdf_render_pdfium::{PdfiumActor, list_system_printers};
-use zunpdf_struct::{inspect_structure, load_document_tolerant, patch_ocg_visibility};
+use zunpdf_struct::{inspect_structure, load_document_tolerant_bytes, patch_ocg_visibility};
 
 use crate::commands_phase3::validate_ipc_file_path;
+use crate::ocr_scheduler::OcrScheduler;
 use crate::state::{AppState, OpenDocMeta};
 
 #[derive(Serialize)]
@@ -158,7 +158,12 @@ pub fn open_document(
 }
 
 #[tauri::command(async)]
-pub fn close_document(state: State<'_, AppState>, doc_id: u64) -> Result<(), String> {
+pub fn close_document(
+    state: State<'_, AppState>,
+    scheduler: State<'_, Arc<OcrScheduler>>,
+    doc_id: u64,
+) -> Result<(), String> {
+    scheduler.cancel_doc(doc_id);
     let id = DocumentId(doc_id);
     if let Ok(mut guard) = state.docs.lock() {
         guard.remove(&id);
@@ -239,6 +244,42 @@ pub fn search_document(
         .map_err(|e| e.to_string())
 }
 
+type OcgMutationPrep = (
+    Arc<Mutex<()>>,
+    Option<String>,
+    HashMap<(u32, u16), bool>,
+    Vec<OcgLayer>,
+);
+
+fn prepare_ocg_mutation(
+    state: &AppState,
+    id: DocumentId,
+    obj_num: u32,
+    obj_gen: u16,
+    visible: bool,
+) -> Result<OcgMutationPrep, String> {
+    let mut guard = state
+        .docs
+        .lock()
+        .map_err(|e| format!("Doc state poisoned: {e}"))?;
+    let meta = guard
+        .get_mut(&id)
+        .ok_or_else(|| format!("Unknown DocumentId({})", id.0))?;
+    meta.ocg_seq = meta.ocg_seq.saturating_add(1);
+    meta.ocg_overrides.insert((obj_num, obj_gen), visible);
+    for layer in &mut meta.layers {
+        if layer.object_id == (obj_num, obj_gen) {
+            layer.visible = visible;
+        }
+    }
+    Ok((
+        Arc::clone(&meta.ocg_lock),
+        meta.password.clone(),
+        meta.ocg_overrides.clone(),
+        meta.layers.clone(),
+    ))
+}
+
 #[tauri::command(async)]
 pub fn toggle_ocg_layer(
     state: State<'_, AppState>,
@@ -248,48 +289,23 @@ pub fn toggle_ocg_layer(
     visible: bool,
 ) -> Result<Vec<OcgLayer>, String> {
     let id = DocumentId(doc_id);
-    let ocg_lock = {
-        let guard = state
-            .docs
-            .lock()
-            .map_err(|e| format!("Doc state poisoned: {e}"))?;
-        let meta = guard
-            .get(&id)
-            .ok_or_else(|| format!("Unknown DocumentId({doc_id})"))?;
-        Arc::clone(&meta.ocg_lock)
-    };
+    let (ocg_lock, password, overrides, updated_layers) =
+        prepare_ocg_mutation(&state, id, obj_num, obj_gen, visible)?;
     let _serial_guard = ocg_lock
         .lock()
         .map_err(|e| format!("OCG lock poisoned: {e}"))?;
 
-    let (path, password, overrides, updated_layers) = {
-        let mut guard = state
-            .docs
-            .lock()
-            .map_err(|e| format!("Doc state poisoned: {e}"))?;
-        let meta = guard
-            .get_mut(&id)
-            .ok_or_else(|| format!("Unknown DocumentId({doc_id})"))?;
-        meta.ocg_seq = meta.ocg_seq.saturating_add(1);
-        meta.ocg_overrides.insert((obj_num, obj_gen), visible);
-        for layer in &mut meta.layers {
-            if layer.object_id == (obj_num, obj_gen) {
-                layer.visible = visible;
-            }
-        }
-        (
-            meta.path.clone(),
-            meta.password.clone(),
-            meta.ocg_overrides.clone(),
-            meta.layers.clone(),
-        )
-    };
-
-    let loaded = match password.as_deref() {
-        Some(p) => load_document_tolerant(&path, &[p]),
-        None => load_document_tolerant(&path, &[]),
-    }
-    .map_err(|e| e.to_string())?;
+    let (bytes, path, _) = state
+        .actor
+        .current_doc_bytes(id)
+        .map_err(|e| e.to_string())?;
+    let label = path.display().to_string();
+    let pws: Vec<&str> = password
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .into_iter()
+        .collect();
+    let loaded = load_document_tolerant_bytes(&bytes, &label, &pws).map_err(|e| e.to_string())?;
     let patched = patch_ocg_visibility(&loaded.doc, &overrides).map_err(|e| e.to_string())?;
     state
         .actor
@@ -351,19 +367,7 @@ pub fn print_document(
 
 #[tauri::command(async)]
 pub fn open_default_apps_settings(app: AppHandle) -> Result<(), String> {
-    if let Err(err) = crate::win_default_app::register_current_exe() {
-        eprintln!("Warning: could not refresh Windows Default Apps registration: {err}");
-    }
-    app.opener()
-        .open_url(
-            "ms-settings:defaultapps?registeredAppUser=ZunPDF",
-            None::<&str>,
-        )
-        .or_else(|_| {
-            app.opener()
-                .open_url("ms-settings:defaultapps", None::<&str>)
-        })
-        .map_err(|e| e.to_string())
+    crate::win_default_app::open_default_pdf_picker(Some(&app))
 }
 
 #[tauri::command]

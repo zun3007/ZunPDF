@@ -16,7 +16,8 @@
       lastCheckedKey = '';
       return;
     }
-    const key = `${doc.docId}:${doc.versionBump}`;
+    const ocrSeq = studio.lastOcrReady?.docId === doc.docId ? studio.lastOcrReady.seq : 0;
+    const key = `${doc.docId}:${doc.versionBump}:${ocrSeq}`;
     if (key === lastCheckedKey) return;
     lastCheckedKey = key;
     let canceled = false;

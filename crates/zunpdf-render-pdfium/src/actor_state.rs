@@ -1,12 +1,14 @@
 //! Persistent `PdfDocument` cache, OCG epoch isolation, and render tile lookup for `PdfiumActor`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use image::RgbaImage;
 use pdfium_render::prelude::*;
 use zunpdf_core::{
-    DocumentId, PageMetrics, PageRotation, PrintOptions, RgbaFrame, SafetyPolicy, SearchMatch,
+    DocumentId, OcrTextBlock, PageMetrics, PageOrientationHint, PageRotation, PrintOptions,
+    ProtectOptions, RgbaFrame, SafetyPolicy, SearchMatch, SearchOptions, TableLineSegments,
     TileKey, TocEntry, ZunError, ZunResult,
 };
 
@@ -18,9 +20,10 @@ use crate::render::{
     extract_page_text, extract_toc_safe, inspect_page_metrics, merge_pdfs_native,
     open_document_path, render_page_rgba_options,
 };
+use crate::search::search_document_unicode_with_ocr;
 use crate::text::{
-    extract_page_text_spans, extract_table_tsv, save_frame_png, search_page_matches,
-    split_pdf_native,
+    extract_page_text_spans_raw_with_lines, extract_table_tsv_with_ocr, merge_live_ocr_spans,
+    save_frame_png, split_pdf_native,
 };
 
 /// Summary returned synchronously upon opening a document on the actor thread.
@@ -38,17 +41,37 @@ pub struct OpenedFullSummary {
     pub toc: Vec<TocEntry>,
 }
 
+#[derive(Clone)]
+pub(crate) struct HistoryFrame {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) ocr_blocks: HashMap<u32, Vec<OcrTextBlock>>,
+    pub(crate) table_lines: HashMap<u32, TableLineSegments>,
+    pub(crate) orientation_hints: HashMap<u32, PageOrientationHint>,
+    pub(crate) ocr_embedded_pages: HashSet<u32>,
+    pub(crate) password: Option<String>,
+    pub(crate) protect_options: Option<ProtectOptions>,
+    pub(crate) initial_owner_locked: bool,
+}
+
 pub(crate) struct DocEntry {
     pub(crate) path: PathBuf,
     pub(crate) password: Option<String>,
+    pub(crate) initial_owner_locked: bool,
+    pub(crate) protect_options: Option<ProtectOptions>,
     pub(crate) patched_bytes: Option<Vec<u8>>,
     pub(crate) open_doc: Option<PdfDocument<'static>>,
     pub(crate) ocg_epoch: u64,
     pub(crate) page_count: u32,
     pub(crate) is_dirty: bool,
     pub(crate) clean_undo_depth: Option<usize>,
-    pub(crate) undo_stack: VecDeque<Vec<u8>>,
-    pub(crate) redo_stack: VecDeque<Vec<u8>>,
+    pub(crate) undo_stack: VecDeque<HistoryFrame>,
+    pub(crate) redo_stack: VecDeque<HistoryFrame>,
+    pub(crate) ocr_blocks: HashMap<u32, Vec<OcrTextBlock>>,
+    pub(crate) table_lines: HashMap<u32, TableLineSegments>,
+    pub(crate) orientation_hints: HashMap<u32, PageOrientationHint>,
+    pub(crate) ocr_embedded_pages: HashSet<u32>,
+    pub(crate) base_scan_rasters: HashMap<u32, RgbaImage>,
+    pub(crate) scan_working_rasters: HashMap<u32, RgbaImage>,
 }
 
 impl DocEntry {
@@ -192,6 +215,9 @@ impl ActorState {
     ) -> ZunResult<OpenedSummary> {
         let doc = open_document_path(self.pdfium, &path, password.as_deref())?;
         let page_count = doc.pages().len().max(0) as u32;
+        let initial_owner_locked = password.as_deref().is_none_or(str::is_empty)
+            && zunpdf_struct::inspect_structure(&path, &[])
+                .is_ok_and(|s| s.encryption.is_encrypted);
         self.next_doc_id += 1;
         let doc_id = DocumentId(self.next_doc_id);
         self.docs.insert(
@@ -199,6 +225,8 @@ impl ActorState {
             DocEntry {
                 path,
                 password,
+                initial_owner_locked,
+                protect_options: None,
                 patched_bytes: None,
                 open_doc: Some(doc),
                 ocg_epoch: 0,
@@ -207,6 +235,12 @@ impl ActorState {
                 clean_undo_depth: Some(0),
                 undo_stack: VecDeque::new(),
                 redo_stack: VecDeque::new(),
+                ocr_blocks: HashMap::new(),
+                table_lines: HashMap::new(),
+                orientation_hints: HashMap::new(),
+                ocr_embedded_pages: HashSet::new(),
+                base_scan_rasters: HashMap::new(),
+                scan_working_rasters: HashMap::new(),
             },
         );
         Ok(OpenedSummary { doc_id, page_count })
@@ -376,24 +410,19 @@ impl ActorState {
         match_case: bool,
         max_matches: usize,
     ) -> ZunResult<Vec<SearchMatch>> {
+        let (ocr_blocks, table_lines) = {
+            let entry = self.docs.get(&doc_id).ok_or_else(|| {
+                ZunError::InvalidArgument(format!("Unknown DocumentId({})", doc_id.0))
+            })?;
+            (entry.ocr_blocks.clone(), entry.table_lines.clone())
+        };
         let doc = self.ensure_open_doc(doc_id)?;
-        let total = doc.pages().len().max(0) as u32;
-        let mut all = Vec::new();
-        for page_index in 0..total {
-            if all.len() >= max_matches {
-                break;
-            }
-            let idx_i32 = i32::try_from(page_index).unwrap_or(i32::MAX);
-            let page = doc
-                .pages()
-                .get(idx_i32)
-                .map_err(|err| ZunError::PdfOpen(err.to_string()))?;
-            let remaining = max_matches.saturating_sub(all.len());
-            all.extend(search_page_matches(
-                &page, page_index, query, match_case, remaining,
-            )?);
-        }
-        Ok(all)
+        let opts = SearchOptions {
+            match_case,
+            match_diacritics: true,
+            max_matches,
+        };
+        Ok(search_document_unicode_with_ocr(doc, query, &opts, &ocr_blocks, &table_lines)?.matches)
     }
 
     pub(crate) fn handle_apply_ocg_patch(
@@ -531,6 +560,18 @@ impl ActorState {
         None
     }
 
+    pub(crate) fn cached_page_ocr(
+        &self,
+        doc_id: DocumentId,
+        page_index: u32,
+    ) -> (Option<Vec<OcrTextBlock>>, Option<TableLineSegments>) {
+        let entry = self.docs.get(&doc_id);
+        (
+            entry.and_then(|e| e.ocr_blocks.get(&page_index)).cloned(),
+            entry.and_then(|e| e.table_lines.get(&page_index)).cloned(),
+        )
+    }
+
     fn execute_text_ops(&mut self, task: ActorTask) -> Option<ActorTask> {
         match task {
             ActorTask::ExportPagePng {
@@ -559,7 +600,23 @@ impl ActorState {
                 page_index,
                 reply,
             } => {
-                let _ = reply.send(self.handle_page_action(doc_id, page_index, extract_page_text));
+                let (ocr, lines) = self.cached_page_ocr(doc_id, page_index);
+                let res = self.handle_page_action(doc_id, page_index, |page| {
+                    let native = extract_page_text(page)?;
+                    if native.trim().is_empty()
+                        && let Some(blocks) = ocr.as_deref()
+                        && !blocks.is_empty()
+                    {
+                        let spans = merge_live_ocr_spans(Vec::new(), blocks, lines.as_ref(), None);
+                        return Ok(spans
+                            .into_iter()
+                            .map(|s| s.text)
+                            .collect::<Vec<_>>()
+                            .join("\n"));
+                    }
+                    Ok(native)
+                });
+                let _ = reply.send(res);
             }
             ActorTask::ExtractTextSpans {
                 doc_id,
@@ -567,9 +624,18 @@ impl ActorState {
                 filter_rect,
                 reply,
             } => {
-                let _ = reply.send(self.handle_page_action(doc_id, page_index, |page| {
-                    extract_page_text_spans(page, filter_rect)
-                }));
+                let (ocr, lines) = self.cached_page_ocr(doc_id, page_index);
+                let res = self.handle_page_action(doc_id, page_index, |page| {
+                    let (native, used_lines) =
+                        extract_page_text_spans_raw_with_lines(page, filter_rect, lines.as_ref())?;
+                    Ok(merge_live_ocr_spans(
+                        native,
+                        ocr.as_deref().unwrap_or(&[]),
+                        Some(&used_lines),
+                        filter_rect,
+                    ))
+                });
+                let _ = reply.send(res);
             }
             ActorTask::ExtractTableTsv {
                 doc_id,
@@ -577,10 +643,11 @@ impl ActorState {
                 rect,
                 reply,
             } => {
-                let _ =
-                    reply.send(self.handle_page_action(doc_id, page_index, |page| {
-                        extract_table_tsv(page, rect)
-                    }));
+                let (ocr, lines) = self.cached_page_ocr(doc_id, page_index);
+                let res = self.handle_page_action(doc_id, page_index, |page| {
+                    extract_table_tsv_with_ocr(page, rect, ocr.as_deref(), lines.as_ref())
+                });
+                let _ = reply.send(res);
             }
             ActorTask::SearchDoc {
                 doc_id,

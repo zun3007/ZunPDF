@@ -2,12 +2,12 @@
 
 use std::io::Cursor;
 
-use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, ExtendedColorType, RgbaImage};
+use image::{DynamicImage, RgbaImage};
 use pdfium_render::prelude::*;
 use unicode_normalization::UnicodeNormalization;
 use zunpdf_core::{
-    EditBackdropKind, EditableTextBlock, PdfRect, SafetyPolicy, TextEditCommit, ZunError, ZunResult,
+    EditBackdropKind, EditableTextBlock, OcrTextBlock, PdfRect, SafetyPolicy, TableLineSegments,
+    TextEditCommit, ZunError, ZunResult,
 };
 
 use crate::edit_layout::{
@@ -16,12 +16,14 @@ use crate::edit_layout::{
     line_step_vector, measure_first_line_visual_top, p_ctx, pt, rotated_baseline_anchor,
 };
 use crate::font_match::{FontMatchSpec, load_matched_vietnamese_font};
+use crate::office_ops::encode_rgba_as_jpeg;
 use crate::render::{inspect_page_metrics, render_page_rgba_options};
 use crate::scan_inpaint::{
     composite_optical_glyphs, estimate_raster_text_style, image_px_to_pdf_point,
     inpaint_paper_patch, pdf_rect_to_image_px_box,
 };
 use crate::text::{to_core_rect, union_rects};
+use crate::vector_rules::{clamp_bounds_against_ruling_walls, extract_page_ruling_lines};
 
 type PdfiumColor = pdfium_render::prelude::PdfColor;
 
@@ -162,18 +164,102 @@ pub fn inspect_page_editable_blocks(
     let scan_img = (metrics.union_img_coverage >= 0.55)
         .then(|| find_scan_image(doc, page, min_area, None))
         .flatten();
+    let ruling_lines = extract_page_ruling_lines(page);
     let pieces: Vec<_> = extract_text_pieces(page)
         .into_iter()
         .filter(|p| !p.is_invisible || scan_img.is_some())
         .collect();
-    let paras = cluster_paragraphs(cluster_lines(pieces));
+    let paras = cluster_paragraphs(cluster_lines(pieces, &ruling_lines.vertical));
     let mut blocks: Vec<_> = paras
         .iter()
         .enumerate()
         .map(|(i, p)| build_editable_block(i, page_index, page_box, p, scan_img.as_ref()))
         .collect();
-    compute_collision_bounds(&mut blocks, page_box);
+    compute_collision_bounds(&mut blocks, page_box, Some(&ruling_lines));
     Ok(blocks)
+}
+
+/// Synthesize editable blocks from cached live OCR blocks when the PDF has no committed `Tr 3` layer yet.
+#[must_use]
+pub fn editable_blocks_from_ocr(
+    doc: &PdfDocument<'_>,
+    page: &PdfPage<'_>,
+    page_index: u32,
+    ocr_blocks: &[OcrTextBlock],
+    cached_lines: Option<&TableLineSegments>,
+) -> Vec<EditableTextBlock> {
+    let metrics = inspect_page_metrics(page, page_index);
+    let page_box = metrics
+        .media_box
+        .intersect(metrics.crop_box)
+        .unwrap_or(metrics.media_box);
+    let min_area = metrics.media_box.area().max(1.0) * 0.55;
+    let scan_img = (metrics.union_img_coverage >= 0.55)
+        .then(|| find_scan_image(doc, page, min_area, None))
+        .flatten();
+    let owned_lines;
+    let ruling_lines = if let Some(l) = cached_lines {
+        l
+    } else {
+        owned_lines = extract_page_ruling_lines(page);
+        &owned_lines
+    };
+    let mut out = Vec::new();
+    for blk in ocr_blocks {
+        let trimmed = blk.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let raw = blk.tight_bbox_pt.unwrap_or(blk.bbox_pt);
+        let rect = PdfRect::new(raw[0], raw[1], raw[2], raw[3]);
+        let rot_90 = matches!(
+            metrics.rotation,
+            zunpdf_core::PageRotation::Deg90 | zunpdf_core::PageRotation::Deg270
+        ) || (blk.angle_deg.abs() - 90.0).abs() < 25.0;
+        let span = if rot_90 { rect.width() } else { rect.height() };
+        let font_size = (span * 0.85).clamp(4.0, 96.0);
+        let local_scan;
+        let matched_scan = if scan_img.is_some() {
+            scan_img.as_ref()
+        } else {
+            local_scan = find_scan_image(doc, page, 0.0, Some(rect));
+            local_scan.as_ref()
+        };
+        let (text_color_rgb, sampled_bg_rgb, backdrop) = if let Some((_, mat, rgba)) = matched_scan
+        {
+            if let Some(px_box) = pdf_rect_to_image_px_box(mat, rgba.width(), rgba.height(), rect) {
+                let st = estimate_raster_text_style(rgba, px_box);
+                (st.ink_rgb, st.paper_rgb, EditBackdropKind::PreOcredScan)
+            } else {
+                ([24, 24, 28], [255, 255, 255], EditBackdropKind::RawScan)
+            }
+        } else {
+            ([24, 24, 28], [255, 255, 255], EditBackdropKind::RawScan)
+        };
+        let block_id = format!("p{page_index}_ocr_{}", out.len());
+        out.push(EditableTextBlock {
+            block_id,
+            page_index,
+            rect,
+            max_right_pt: page_box.right,
+            max_bottom_pt: page_box.bottom,
+            text: trimmed.to_string(),
+            font_family: "Arial".to_string(),
+            font_size_pt: font_size,
+            line_height_pt: font_size * 1.22,
+            is_bold: false,
+            is_italic: false,
+            is_serif: false,
+            is_monospace: false,
+            text_color_rgb,
+            sampled_bg_rgb,
+            angle_deg: blk.angle_deg,
+            source_object_indices: Vec::new(),
+            backdrop,
+        });
+    }
+    compute_collision_bounds(&mut out, page_box, Some(ruling_lines));
+    out
 }
 
 fn obj_overlaps_orig(obj: &PdfPageObject<'_>, orig: PdfRect) -> bool {
@@ -418,12 +504,7 @@ fn replace_scan_image_and_tr3<'a>(
     commit: &TextEditCommit,
 ) -> ZunResult<()> {
     let ((img_idx, img_matrix, rgba), (tr3_font, anchor)) = (img, tr3);
-    let (iw, ih) = (rgba.width(), rgba.height());
-    let rgb = DynamicImage::ImageRgba8(rgba).to_rgb8();
-    let mut jpeg_buf = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg_buf, 90)
-        .encode(rgb.as_raw(), iw, ih, ExtendedColorType::Rgb8)
-        .map_err(|e| ZunError::Structural(format!("JPEG encode failed: {e}")))?;
+    let jpeg_buf = encode_rgba_as_jpeg(&rgba, 90)?;
     let mut new_img = p_ctx(
         PdfPageImageObject::new_from_jpeg_reader(doc, Cursor::new(&jpeg_buf)),
         "JPEG embed",
@@ -513,11 +594,30 @@ fn apply_scan_edit<'a>(
     ascent_pt: f32,
     layout: &WrappedLayout,
     commit: &TextEditCommit,
+    mut base_raster: Option<&mut Option<RgbaImage>>,
+    working_raster: Option<&mut Option<RgbaImage>>,
 ) -> ZunResult<()> {
-    let Some((img_idx, img_matrix, mut rgba)) =
+    let Some((img_idx, img_matrix, page_rgba)) =
         find_scan_image(doc, page, 0.0, Some(commit.orig_rect))
     else {
         return apply_vector_edit(doc, page, visual_font, ascent_pt, layout, commit);
+    };
+    if let Some(slot) = base_raster.as_deref_mut()
+        && slot.is_none()
+    {
+        *slot = Some(page_rgba.clone());
+    }
+    let mut rgba = if let Some(Some(cached)) = working_raster.as_deref()
+        && cached.dimensions() == page_rgba.dimensions()
+    {
+        cached.clone()
+    } else if let Some(Some(base)) = base_raster.as_deref()
+        && base.dimensions() == page_rgba.dimensions()
+        && working_raster.as_deref().is_some_and(Option::is_none)
+    {
+        base.clone()
+    } else {
+        page_rgba
     };
     let (iw, ih, er) = (rgba.width(), rgba.height(), commit.orig_rect);
     let erase_rect = PdfRect::new(er.left - 1.0, er.bottom - 1.0, er.right + 1.0, er.top + 1.0);
@@ -550,6 +650,9 @@ fn apply_scan_edit<'a>(
             composite_optical_glyphs(&mut rgba, draw_box_px, &cov, ink);
         }
     }
+    if let Some(slot) = working_raster {
+        *slot = Some(rgba.clone());
+    }
     replace_scan_image_and_tr3(
         doc,
         page,
@@ -567,6 +670,18 @@ pub fn apply_inline_text_edit(
     page_index: u32,
     commit: &TextEditCommit,
 ) -> ZunResult<()> {
+    apply_inline_text_edit_with_scan_cache(pdfium, doc, page_index, commit, None, None)
+}
+
+/// Apply an inline edit while preserving a pristine `base_raster` and lossless `working_raster` across edits.
+pub fn apply_inline_text_edit_with_scan_cache(
+    pdfium: &Pdfium,
+    doc: &mut PdfDocument<'_>,
+    page_index: u32,
+    commit: &TextEditCommit,
+    base_raster: Option<&mut Option<RgbaImage>>,
+    working_raster: Option<&mut Option<RgbaImage>>,
+) -> ZunResult<()> {
     let normalized_text: String = commit.new_text.nfc().collect();
     let spec = FontMatchSpec {
         family: commit.font_family.as_deref(),
@@ -576,19 +691,35 @@ pub fn apply_inline_text_edit(
         is_italic: commit.is_italic,
     };
     let visual_font = load_matched_vietnamese_font(doc, &spec);
-    let layout = layout_wrapped_text(doc, &normalized_text, visual_font, commit);
+    let idx_i32 = i32::try_from(page_index)
+        .map_err(|_| ZunError::InvalidArgument(format!("Page index overflow: {page_index}")))?;
+    let mut effective_commit = commit.clone();
+    {
+        let page_ref = p_ctx(doc.pages().get(idx_i32), "Page load")?;
+        let lines = extract_page_ruling_lines(&page_ref);
+        clamp_bounds_against_ruling_walls(
+            effective_commit.orig_rect,
+            &mut effective_commit.max_right_pt,
+            &mut effective_commit.max_bottom_pt,
+            &lines,
+        );
+    }
+    let layout = layout_wrapped_text(doc, &normalized_text, visual_font, &effective_commit);
     let ascent_pt = doc
         .fonts()
         .get(visual_font)
         .and_then(|f| f.ascent(pt(layout.font_size_pt)).ok())
         .map_or(layout.font_size_pt * 0.78, |p| p.value.max(1.0));
-    let idx_i32 = i32::try_from(page_index)
-        .map_err(|_| ZunError::InvalidArgument(format!("Page index overflow: {page_index}")))?;
     let mut page = p_ctx(doc.pages().get(idx_i32), "Page load")?;
-    match commit.backdrop {
-        EditBackdropKind::VectorDigital => {
-            apply_vector_edit(doc, &mut page, visual_font, ascent_pt, &layout, commit)
-        }
+    match effective_commit.backdrop {
+        EditBackdropKind::VectorDigital => apply_vector_edit(
+            doc,
+            &mut page,
+            visual_font,
+            ascent_pt,
+            &layout,
+            &effective_commit,
+        ),
         EditBackdropKind::PreOcredScan | EditBackdropKind::RawScan => apply_scan_edit(
             pdfium,
             doc,
@@ -597,7 +728,9 @@ pub fn apply_inline_text_edit(
             visual_font,
             ascent_pt,
             &layout,
-            commit,
+            &effective_commit,
+            base_raster,
+            working_raster,
         ),
     }
 }

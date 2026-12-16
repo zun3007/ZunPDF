@@ -1,60 +1,40 @@
 import { i18n } from '../i18n/index.svelte';
 import {
-  applyMutationPayloadToTab,
-  applySaveStatusToTab,
-  buildFormUpdatesFromDraft,
-  buildRecoveryDraftPayload,
-  createDocumentTabState,
-  mergeFormFieldsIntoDraft,
-  omitTabRecord,
-  prependRecentFile,
-  readStored,
-  readStoredJsonList,
-  writeStored,
-  writeStoredJson,
-  type FormFieldDraftMap,
+  applyMutationPayloadToTab, applyReloadedDocumentToTab, applySearchResponseToTab,
+  buildFormUpdatesFromDraft, buildRecoveryDraftPayload, createDocumentTabState,
+  mergeFormFieldsIntoDraft, omitTabRecord, prependRecentFile, readStored,
+  readStoredJsonList, writeStored, writeStoredJson, type FormFieldDraftMap,
 } from './doc_mutations';
 import {
-  closeDocument,
-  loadRecoveryDraft,
-  openDocument,
-  pickPdfFilesDialog,
-  saveRecoveryDraft,
-  setTrayWarmPreference,
-  toggleOcgLayer,
+  IS_TAURI_BRIDGE, closeDocument, openDocument, pickPdfFilesDialog,
+  saveRecoveryDraft, setTrayWarmPreference, toggleOcgLayer,
 } from './ipc';
 import {
-  applyInlineTextEdit,
-  redoDocument,
-  saveDocument,
-  searchDocumentV2,
-  stageAnnotations,
-  stageFormFields,
-  stageOrganize,
-  stageStampBytes,
-  undoDocument,
+  applyInlineTextEdit, redoDocument, searchDocumentV2, stageAnnotations,
+  stageFormFields, stageOrganize, stageStampBytes, undoDocument,
 } from './ipc_edit';
 import { pickSavePdfDialog } from './ipc_office';
+import {
+  cancelDocOcr, discardDocWal, mutateAnnotation, reprioritizeOcr,
+  scheduleLiveAutoOcr, stageDeskewPage,
+} from './ipc_stage';
+import { pageTotalRotationDeg, rotateDataUrlPngBytes } from './object_canvas_math';
+import { clearTabOrganizeCards } from './organize_dnd';
+import { studioCaches } from './studio_caches.svelte';
+import {
+  flushTabDraftsHelper, resetAllTabLayersHelper, saveTabDocumentHelper,
+} from './studio_helpers';
+import {
+  applyOcrAddonProgressEvent, applyOcrPageReadyEvent, cancelWalSyncForDoc,
+  checkStartupWalRecoveries, initStudioRuntimeListeners, restoreRecoveryDraftHelper,
+  scheduleWalSyncForDoc,
+} from './studio_ocr_wal';
 import type {
-  AnnotationKind,
-  AnnotationSpec,
-  DocumentTabState,
-  DocumentToolTab,
-  EditMutationPayload,
-  FormFieldInfo,
-  FormFieldUpdate,
-  OfficeLens,
-  PageOpSpec,
-  PdfRect,
-  QueuedRedaction,
-  RecentFileEntry,
-  RedactionRegion,
-  SavedStamp,
-  SideRailTab,
-  TextEditCommit,
-  ThemeMode,
-  UnsavedPromptState,
-  ViewMode,
+  AnnotationKind, AnnotationMutationRequest, AnnotationSpec, DocumentTabState, DocumentToolTab,
+  EditMutationPayload, FormFieldInfo, FormFieldUpdate, OcrAddonProgressEvent, OcrProgressState,
+  OfficeLens, PageAnnotationItem, PageOpSpec, PageOrientationHint, PdfRect, PlacedStampObject,
+  QueuedRedaction, RecentFileEntry, RedactionRegion, SavedStamp, SideRailTab, TextEditCommit,
+  ThemeMode, UnsavedPromptState, ViewMode, WalRecoveryEntry,
 } from './types';
 
 export type AnnotateMode = 'redact' | AnnotationKind;
@@ -84,11 +64,13 @@ class StudioStore {
   toolsModalOpen = $state<boolean>(false);
   toolsModalTab = $state<DocumentToolTab>('watermark');
   ocrModalOpen = $state<boolean>(false);
+  mergeModalOpen = $state<boolean>(false);
   settingsModalOpen = $state<boolean>(false);
   aiEnabled = $state<boolean>(readStored<string>('zunpdf-ai-enabled', 'false') === 'true');
   aiDrawerOpen = $state<boolean>(false);
   autoUpdateEnabled = $state<boolean>(readStored<string>('zunpdf-autoupdate', 'true') === 'true');
   availableUpdateVersion = $state<string | null>(null);
+  updateBannerDismissed = $state<boolean>(false);
   compareModeOpen = $state<boolean>(false);
   compareLeftPath = $state<string>('preview://contract-2026.pdf');
   compareRightPath = $state<string>('');
@@ -116,12 +98,20 @@ class StudioStore {
   private pendingInlineFlush: { owner: string; fn: () => Promise<void> } | null = null;
   private inflightFlush: Promise<void> | null = null;
 
+  initRuntimeListeners(): () => void {
+    return initStudioRuntimeListeners({
+      onOpenFile: (path) => void this.openPath(path),
+      onRequestOpenDialog: () => void this.openDialogAndFiles(),
+      onTrayWarmChanged: (warm) => { this.trayWarmMode = warm; },
+      onOcrAddonProgress: (ev) => applyOcrAddonProgressEvent(ev),
+      onOcrPageReady: (ev) => applyOcrPageReadyEvent(ev, this.tabs, (tab) => void this.rerunSearchForTab(tab)),
+      onTrayRequestQuit: () => void this.handleTrayRequestQuit(),
+    });
+  }
+
   registerInlineEditFlusher(owner: string, fn: (() => Promise<void>) | null): void {
-    if (fn) {
-      this.pendingInlineFlush = { owner, fn };
-    } else if (this.pendingInlineFlush?.owner === owner) {
-      this.pendingInlineFlush = null;
-    }
+    if (fn) this.pendingInlineFlush = { owner, fn };
+    else if (this.pendingInlineFlush?.owner === owner) this.pendingInlineFlush = null;
   }
 
   private async flushInlineEdit(): Promise<void> {
@@ -135,13 +125,33 @@ class StudioStore {
   }
 
   async guardWindowClose(): Promise<boolean> {
-    await this.flushInlineEdit();
+    await this.flushAllDrafts();
     if (this.trayWarmMode) return true;
     const dirty = this.tabs.find((t) => t.isDirty);
     if (!dirty) return true;
     this.activeTabId = dirty.tabId;
     this.unsavedPrompt = { tabId: dirty.tabId, mode: 'close-tab', closeWindowAfter: true };
     return false;
+  }
+
+  async handleTrayRequestQuit(): Promise<void> {
+    for (const tab of this.tabs) {
+      await this.flushAllDrafts(tab);
+    }
+    const dirty = this.tabs.find((t) => t.isDirty);
+    if (dirty) {
+      this.activeTabId = dirty.tabId;
+      this.unsavedPrompt = { tabId: dirty.tabId, mode: 'close-tab', closeWindowAfter: true, quitAppAfter: true };
+      return;
+    }
+    await this.quitApplication();
+  }
+
+  async quitApplication(): Promise<void> {
+    if (IS_TAURI_BRIDGE) {
+      const { exit } = await import('@tauri-apps/plugin-process');
+      await exit(0);
+    }
   }
 
   get activeDoc(): DocumentTabState | null {
@@ -161,15 +171,11 @@ class StudioStore {
 
   removeSavedStamp(id: string): void {
     this.savedStamps = this.savedStamps.filter((s) => s.id !== id);
-    if (this.activeStampToPlace?.id === id) {
-      this.activeStampToPlace = null;
-    }
+    if (this.activeStampToPlace?.id === id) this.activeStampToPlace = null;
     writeStoredJson('zunpdf-stamps', this.savedStamps);
   }
 
-  get pendingRedactions(): QueuedRedaction[] {
-    return this.activeDoc?.pendingRedactions ?? [];
-  }
+  get pendingRedactions(): QueuedRedaction[] { return this.activeDoc?.pendingRedactions ?? []; }
 
   queueRedactionRegion(region: RedactionRegion): void {
     const doc = this.activeDoc;
@@ -185,30 +191,26 @@ class StudioStore {
   }
 
   clearPendingRedactions(): void {
-    const doc = this.activeDoc;
-    if (!doc) return;
-    doc.pendingRedactions = [];
+    if (this.activeDoc) this.activeDoc.pendingRedactions = [];
   }
 
   openCompareWorkspace(leftPath?: string): void {
-    if (leftPath) {
-      this.compareLeftPath = leftPath;
-    } else if (this.activeDoc) {
-      this.compareLeftPath = this.activeDoc.path;
-    }
+    if (leftPath) this.compareLeftPath = leftPath;
+    else if (this.activeDoc) this.compareLeftPath = this.activeDoc.path;
     this.compareRightPath = '';
     this.compareModeOpen = true;
   }
 
+  async openPrintDialog(): Promise<void> {
+    await this.flushAllDrafts(this.activeDoc);
+    if (this.activeDoc) this.printDialogOpen = true;
+  }
+
   showToast(message: string): void {
     this.toastText = message;
-    if (this.toastTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(this.toastTimer);
-    }
+    if (this.toastTimer !== null && typeof window !== 'undefined') window.clearTimeout(this.toastTimer);
     if (typeof window !== 'undefined') {
-      this.toastTimer = window.setTimeout(() => {
-        this.toastText = null;
-      }, 2600);
+      this.toastTimer = window.setTimeout(() => { this.toastText = null; }, 2600);
     }
   }
 
@@ -224,32 +226,28 @@ class StudioStore {
 
   toggleNightPaperTint(): void {
     this.nightPaperTint = !this.nightPaperTint;
-    if (typeof document !== 'undefined') {
-      document.documentElement.dataset.nightPaper = String(this.nightPaperTint);
-    }
+    if (typeof document !== 'undefined') document.documentElement.dataset.nightPaper = String(this.nightPaperTint);
     writeStored('zunpdf-night-paper', String(this.nightPaperTint));
   }
 
   async openPath(path: string, password?: string): Promise<void> {
     const existing = this.tabs.find((t) => t.path === path);
-    if (existing) {
-      this.activeTabId = existing.tabId;
-      return;
-    }
+    if (existing) { this.activeTabId = existing.tabId; return; }
     try {
       const payload = await openDocument(path, password);
       const tab = createDocumentTabState(payload, password);
-      const tabId = tab.tabId;
       this.tabs = [...this.tabs, tab];
-      this.activeTabId = tabId;
+      this.activeTabId = tab.tabId;
       void this.persistRecoveryDraft();
-      if (tab.layers.length > 0 && this.sideRailTab === 'layers') {
-        this.sideRailOpen = true;
-      }
+      if (tab.layers.length > 0 && this.sideRailTab === 'layers') this.sideRailOpen = true;
       this.recordRecentFile(payload.path, payload.title, payload.file_size_mb);
-      if (this.passwordPrompt?.path === path) {
-        this.passwordPrompt = null;
-      }
+      if (this.passwordPrompt?.path === path) this.passwordPrompt = null;
+      studioCaches.setDocOcrProgress(tab.docId, {
+        phase: 'idle', percent: 0, downloadedMb: 0, totalMb: 0,
+        pagesReady: 0, totalPages: tab.pageCount, error: null,
+      });
+      void scheduleLiveAutoOcr(tab.docId, tab.currentPage).catch(() => undefined);
+      void checkStartupWalRecoveries([tab], (t, mut) => { applyMutationPayloadToTab(t, mut); });
     } catch (err) {
       const msg = String(err);
       if (msg.toLowerCase().includes('password')) {
@@ -260,47 +258,24 @@ class StudioStore {
     }
   }
 
-  dismissPasswordPrompt(): void {
-    this.passwordPrompt = null;
-  }
+  dismissPasswordPrompt(): void { this.passwordPrompt = null; }
 
   async submitPasswordPrompt(password: string): Promise<void> {
     const prompt = this.passwordPrompt;
-    if (!prompt) return;
-    await this.openPath(prompt.path, password);
+    if (prompt) await this.openPath(prompt.path, password);
   }
 
   async reloadTabsForPath(path: string, password?: string | null): Promise<void> {
-    const matching = this.tabs.filter((t) => t.path === path);
-    for (const tab of matching) {
+    for (const tab of this.tabs.filter((t) => t.path === path)) {
       const effectivePw = password !== undefined ? password : tab.password;
       try {
         const payload = await openDocument(path, effectivePw ?? undefined);
         const oldDocId = tab.docId;
-        tab.docId = payload.doc_id;
-        tab.title = payload.title;
-        tab.pageCount = payload.page_count;
-        tab.metrics = payload.metrics;
-        tab.toc = payload.toc;
-        tab.layers = payload.layers;
-        tab.isEncrypted = payload.encryption.is_encrypted;
-        tab.anyStripSliced = payload.metrics.some((m) => m.is_strip_sliced);
-        tab.fileSizeMb = payload.file_size_mb;
-        tab.password = payload.encryption.is_encrypted ? (effectivePw ?? null) : null;
-        tab.currentPage = Math.max(0, Math.min(tab.currentPage, Math.max(0, payload.page_count - 1)));
-        tab.splitPageIndex =
-          tab.splitPageIndex !== null && tab.splitPageIndex < payload.page_count
-            ? tab.splitPageIndex
-            : null;
-        tab.signaturesCount = payload.signatures.length;
-        tab.isDirty = false;
-        tab.canUndo = false;
-        tab.canRedo = false;
-        tab.versionBump += 1;
+        applyReloadedDocumentToTab(tab, payload, effectivePw);
+        void cancelDocOcr(oldDocId).catch(() => undefined);
         await closeDocument(oldDocId).catch(() => undefined);
-      } catch (err) {
-        this.showToast(String(err));
-      }
+        void scheduleLiveAutoOcr(tab.docId, tab.currentPage).catch(() => undefined);
+      } catch (err) { this.showToast(String(err)); }
     }
   }
 
@@ -316,58 +291,47 @@ class StudioStore {
 
   async openDialogAndFiles(): Promise<void> {
     try {
-      const paths = await pickPdfFilesDialog();
-      for (const p of paths) {
-        await this.openPath(p);
-      }
-    } catch (err) {
-      this.showToast(String(err));
-    }
+      for (const p of await pickPdfFilesDialog()) await this.openPath(p);
+    } catch (err) { this.showToast(String(err)); }
   }
 
   async closeTab(tabId: string, forceDiscard = false): Promise<void> {
-    if (!forceDiscard) await this.flushInlineEdit();
     const target = this.tabs.find((t) => t.tabId === tabId);
     if (!target) return;
+    if (!forceDiscard) await this.flushAllDrafts(target);
     if (target.isDirty && !forceDiscard) {
       this.activeTabId = tabId;
       this.unsavedPrompt = { tabId, mode: 'close-tab' };
       return;
     }
+    cancelWalSyncForDoc(target.docId);
+    void cancelDocOcr(target.docId).catch(() => undefined);
+    studioCaches.clearDocOcrProgress(target.docId);
+    if (forceDiscard) void discardDocWal(target.docId, target.path).catch(() => undefined);
     await closeDocument(target.docId).catch(() => undefined);
     const remaining = this.tabs.filter((t) => t.tabId !== tabId);
     this.tabs = remaining;
     this.pendingAnnotationsByTab = omitTabRecord(this.pendingAnnotationsByTab, tabId);
     this.organizeDraftsByTab = omitTabRecord(this.organizeDraftsByTab, tabId);
     this.formDraftsByTab = omitTabRecord(this.formDraftsByTab, tabId);
-    if (this.unsavedPrompt?.tabId === tabId) {
-      this.unsavedPrompt = null;
-    }
-    if (this.activeTabId === tabId) {
-      this.activeTabId = remaining.at(-1)?.tabId ?? 'home';
-    }
+    clearTabOrganizeCards(tabId);
+    studioCaches.clearTab(tabId);
+    if (this.unsavedPrompt?.tabId === tabId) this.unsavedPrompt = null;
+    if (this.activeTabId === tabId) this.activeTabId = remaining.at(-1)?.tabId ?? 'home';
     void this.persistRecoveryDraft();
   }
 
-  async requestCloseTab(tabId: string, forceDiscard = false): Promise<void> {
-    return this.closeTab(tabId, forceDiscard);
-  }
-
-  dismissUnsavedPrompt(): void {
-    this.unsavedPrompt = null;
-  }
+  async requestCloseTab(tabId: string, forceDiscard = false): Promise<void> { return this.closeTab(tabId, forceDiscard); }
+  dismissUnsavedPrompt(): void { this.unsavedPrompt = null; }
 
   async setActiveTab(tabId: string): Promise<void> {
-    if (this._activeTabId !== tabId) {
-      await this.flushInlineEdit();
-    }
+    if (this._activeTabId !== tabId) await this.flushInlineEdit();
     this._activeTabId = tabId;
     this.scheduleRecoveryDraftSave();
   }
 
   get pendingAnnotations(): QueuedAnnotation[] {
-    const doc = this.activeDoc;
-    return doc ? (this.pendingAnnotationsByTab[doc.tabId] ?? []) : [];
+    return this.activeDoc ? (this.pendingAnnotationsByTab[this.activeDoc.tabId] ?? []) : [];
   }
 
   queueAnnotation(spec: AnnotationSpec): void {
@@ -375,35 +339,36 @@ class StudioStore {
     if (!doc) return;
     const uid = `ann-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const prev = this.pendingAnnotationsByTab[doc.tabId] ?? [];
-    this.pendingAnnotationsByTab = {
-      ...this.pendingAnnotationsByTab,
-      [doc.tabId]: [...prev, { ...spec, uid }],
-    };
+    this.pendingAnnotationsByTab = { ...this.pendingAnnotationsByTab, [doc.tabId]: [...prev, { ...spec, uid }] };
+    studioCaches.selectedObjectUid = uid;
+    this.markDirtyAndSyncWal(doc.tabId);
   }
 
   removePendingAnnotation(uid: string): void {
     const doc = this.activeDoc;
     if (!doc) return;
     const prev = this.pendingAnnotationsByTab[doc.tabId] ?? [];
-    this.pendingAnnotationsByTab = {
-      ...this.pendingAnnotationsByTab,
-      [doc.tabId]: prev.filter((a) => a.uid !== uid),
-    };
+    this.pendingAnnotationsByTab = { ...this.pendingAnnotationsByTab, [doc.tabId]: prev.filter((a) => a.uid !== uid) };
+    if (studioCaches.selectedObjectUid === uid) studioCaches.selectedObjectUid = null;
+  }
+
+  updatePendingAnnotation(uid: string, patch: Partial<AnnotationSpec>): void {
+    const doc = this.activeDoc;
+    if (!doc) return;
+    const prev = this.pendingAnnotationsByTab[doc.tabId] ?? [];
+    this.pendingAnnotationsByTab = { ...this.pendingAnnotationsByTab, [doc.tabId]: prev.map((a) => (a.uid === uid ? { ...a, ...patch } : a)) };
+    this.markDirtyAndSyncWal(doc.tabId);
   }
 
   clearPendingAnnotations(): void {
-    const doc = this.activeDoc;
-    if (!doc) return;
-    this.pendingAnnotationsByTab = {
-      ...this.pendingAnnotationsByTab,
-      [doc.tabId]: [],
-    };
+    if (this.activeDoc) this.pendingAnnotationsByTab = { ...this.pendingAnnotationsByTab, [this.activeDoc.tabId]: [] };
   }
 
   setCurrentPage(pageIndex: number): void {
     const doc = this.activeDoc;
     if (!doc) return;
     doc.currentPage = Math.max(0, Math.min(pageIndex, doc.pageCount - 1));
+    void reprioritizeOcr(doc.docId, doc.currentPage).catch(() => undefined);
     this.scheduleRecoveryDraftSave();
   }
 
@@ -414,13 +379,12 @@ class StudioStore {
     doc.currentPage = clamped;
     this.scrollSeq += 1;
     doc.scrollTarget = { pageIndex: clamped, rect, seq: this.scrollSeq };
+    void reprioritizeOcr(doc.docId, clamped).catch(() => undefined);
     this.scheduleRecoveryDraftSave();
   }
 
   triggerSearchFocus(): void {
-    if (this.activeLens === 'organize') {
-      this.activeLens = 'read';
-    }
+    if (this.activeLens === 'organize') this.activeLens = 'read';
     this.sideRailOpen = true;
     this.sideRailTab = 'search';
     this.focusSearchSeq += 1;
@@ -430,9 +394,7 @@ class StudioStore {
     const doc = this.activeDoc;
     if (!doc) return;
     doc.viewMode = mode;
-    if (mode !== 'two-page') {
-      doc.zoom = 1;
-    }
+    if (mode !== 'two-page') doc.zoom = 1;
     this.scheduleRecoveryDraftSave();
   }
 
@@ -469,9 +431,7 @@ class StudioStore {
       return;
     }
     this.splitViewEnabled = !this.splitViewEnabled;
-    if (this.splitViewEnabled && doc.splitPageIndex === null) {
-      doc.splitPageIndex = doc.currentPage;
-    }
+    if (this.splitViewEnabled && doc.splitPageIndex === null) doc.splitPageIndex = doc.currentPage;
   }
 
   async toggleLayer(objNum: number, objGen: number, visible: boolean): Promise<void> {
@@ -480,113 +440,65 @@ class StudioStore {
     try {
       doc.layers = await toggleOcgLayer(doc.docId, objNum, objGen, visible);
       doc.versionBump += 1;
-    } catch (err) {
-      this.showToast(String(err));
-    }
+    } catch (err) { this.showToast(String(err)); }
   }
 
   async resetAllLayers(): Promise<void> {
     const doc = this.activeDoc;
     if (!doc || doc.layers.length === 0) return;
-    try {
-      for (const layer of doc.layers) {
-        if (!layer.visible) {
-          doc.layers = await toggleOcgLayer(doc.docId, layer.object_id[0], layer.object_id[1], true);
-        }
-      }
-      doc.versionBump += 1;
-    } catch (err) {
-      this.showToast(String(err));
-    }
+    try { await resetAllTabLayersHelper(doc); }
+    catch (err) { this.showToast(String(err)); }
   }
 
-  async runSearch(
-    query: string,
-    matchCase?: boolean,
-    matchDiacritics?: boolean,
-  ): Promise<void> {
+  async rerunSearchForTab(doc: DocumentTabState): Promise<void> {
+    if (!doc.searchQuery.trim()) { applySearchResponseToTab(doc, null); return; }
+    try {
+      const res = await searchDocumentV2(doc.docId, doc.searchQuery, doc.searchMatchCase, doc.searchMatchDiacritics);
+      applySearchResponseToTab(doc, res);
+    } catch { /* Silent background search refresh */ }
+  }
+
+  async runSearch(query: string, matchCase?: boolean, matchDiacritics?: boolean): Promise<void> {
     const doc = this.activeDoc;
     if (!doc) return;
-    const mc = matchCase ?? doc.searchMatchCase;
-    const md = matchDiacritics ?? doc.searchMatchDiacritics;
     doc.searchQuery = query;
-    doc.searchMatchCase = mc;
-    doc.searchMatchDiacritics = md;
-    if (!query.trim()) {
-      doc.searchResults = [];
-      doc.activeSearchMatchIndex = 0;
-      doc.searchTruncated = false;
-      doc.searchTotalDocChars = 0;
-      doc.searchUnicodeErrorRatio = 0;
-      doc.searchHasLegacyEncoding = false;
-      return;
-    }
+    doc.searchMatchCase = matchCase ?? doc.searchMatchCase;
+    doc.searchMatchDiacritics = matchDiacritics ?? doc.searchMatchDiacritics;
+    if (!query.trim()) { applySearchResponseToTab(doc, null); return; }
     try {
-      const res = await searchDocumentV2(doc.docId, query, mc, md);
-      doc.searchResults = res.matches;
-      doc.searchTruncated = res.truncated;
-      doc.searchTotalDocChars = res.total_doc_chars;
-      doc.searchUnicodeErrorRatio = res.unicode_map_error_ratio;
-      doc.searchHasLegacyEncoding = res.has_legacy_encoding;
-      doc.activeSearchMatchIndex = 0;
-      if (doc.searchResults.length > 0) {
-        const first = doc.searchResults[0];
-        this.jumpToPage(first.page_index, first.rects[0]);
-      }
-    } catch (err) {
-      this.showToast(String(err));
-    }
+      const res = await searchDocumentV2(doc.docId, query, doc.searchMatchCase, doc.searchMatchDiacritics);
+      applySearchResponseToTab(doc, res);
+      if (doc.searchResults.length > 0) this.jumpToPage(doc.searchResults[0].page_index, doc.searchResults[0].rects[0]);
+    } catch (err) { this.showToast(String(err)); }
   }
 
   stepSearchMatch(delta: number): void {
     const doc = this.activeDoc;
     if (!doc || doc.searchResults.length === 0) return;
     const total = doc.searchResults.length;
-    const nextIdx = ((doc.activeSearchMatchIndex + delta) % total + total) % total;
-    doc.activeSearchMatchIndex = nextIdx;
-    const hit = doc.searchResults[nextIdx];
+    doc.activeSearchMatchIndex = ((doc.activeSearchMatchIndex + delta) % total + total) % total;
+    const hit = doc.searchResults[doc.activeSearchMatchIndex];
     this.jumpToPage(hit.page_index, hit.rects[0]);
   }
 
   scheduleRecoveryDraftSave(): void {
     if (typeof window === 'undefined') return;
-    if (this.recoveryTimer !== null) {
-      window.clearTimeout(this.recoveryTimer);
-    }
-    this.recoveryTimer = window.setTimeout(() => {
-      this.recoveryTimer = null;
-      void this.persistRecoveryDraft();
-    }, 450);
+    if (this.recoveryTimer !== null) window.clearTimeout(this.recoveryTimer);
+    this.recoveryTimer = window.setTimeout(() => { this.recoveryTimer = null; void this.persistRecoveryDraft(); }, 450);
   }
 
   async persistRecoveryDraft(): Promise<void> {
-    const draft = buildRecoveryDraftPayload(this.tabs, this.activeDoc?.path ?? null, this.theme);
-    await saveRecoveryDraft(draft);
+    await saveRecoveryDraft(buildRecoveryDraftPayload(this.tabs, this.activeDoc?.path ?? null, this.theme));
   }
 
   async restoreRecoveryDraft(): Promise<void> {
-    const draft = await loadRecoveryDraft();
-    if (!draft || draft.tabs.length === 0) return;
-    if (draft.theme === 'light' || draft.theme === 'sepia' || draft.theme === 'dark') {
-      this.setTheme(draft.theme);
-    }
-    for (const entry of draft.tabs) {
-      await this.openPath(entry.path);
-      const tab = this.tabs.find((t) => t.path === entry.path);
-      if (tab) {
-        tab.zoom = Math.max(0.25, Math.min(4.0, entry.zoom || 1));
-        tab.viewRotation = ([0, 90, 180, 270].includes(entry.rotation) ? entry.rotation : 0) as 0 | 90 | 180 | 270;
-        if (entry.page_index > 0) {
-          this.jumpToPage(entry.page_index);
-        }
-      }
-    }
-    if (draft.active_path) {
-      const target = this.tabs.find((t) => t.path === draft.active_path);
-      if (target) {
-        this.activeTabId = target.tabId;
-      }
-    }
+    await restoreRecoveryDraftHelper({
+      getTabs: () => this.tabs,
+      setTheme: (t) => this.setTheme(t),
+      openPath: (p) => this.openPath(p),
+      jumpToPage: (p) => this.jumpToPage(p),
+      setActiveTabId: (id) => { this.activeTabId = id; },
+    });
   }
 
   dismissDefaultBanner(): void {
@@ -596,11 +508,10 @@ class StudioStore {
 
   async toggleTrayWarmMode(): Promise<void> {
     const prev = this.trayWarmMode;
-    const next = !prev;
-    this.trayWarmMode = next;
+    this.trayWarmMode = !prev;
     try {
-      await setTrayWarmPreference(next);
-      this.showToast(next ? i18n.msg.trayWarm : i18n.msg.trayToggleLabel);
+      await setTrayWarmPreference(this.trayWarmMode);
+      this.showToast(this.trayWarmMode ? i18n.msg.trayWarm : i18n.msg.trayToggleLabel);
     } catch (err) {
       this.trayWarmMode = prev;
       this.showToast(String(err));
@@ -619,52 +530,111 @@ class StudioStore {
   }
 
   setLens(lens: OfficeLens): void {
-    if (this.activeLens === 'edit' && lens !== 'edit') {
-      void this.flushInlineEdit();
-    }
+    if (this.activeLens !== lens && this.activeDoc) void this.flushAllDrafts(this.activeDoc);
     this.activeLens = lens;
-    if (lens !== 'edit') {
-      this.editTargetHint = null;
-    }
-    if (lens === 'annotate' || lens === 'sign') {
-      this.aiDrawerOpen = false;
-    }
+    if (lens !== 'edit') this.editTargetHint = null;
+    if (lens === 'annotate' || lens === 'sign') this.aiDrawerOpen = false;
+  }
+
+  get handMode(): boolean { return studioCaches.handMode; }
+  set handMode(v: boolean) { studioCaches.handMode = v; }
+  get ocrProgress(): OcrProgressState { return studioCaches.getDocOcrProgress(this.activeDoc?.docId ?? null); }
+  set ocrProgress(v: OcrProgressState) { studioCaches.ocrProgress = v; }
+  get ocrAddonProgress(): OcrAddonProgressEvent | null { return studioCaches.ocrAddonProgress; }
+  get lastOcrReady() { return studioCaches.lastOcrReady; }
+  get walRecoveries(): WalRecoveryEntry[] { return studioCaches.walRecoveries; }
+  get orientationHints(): Record<number, PageOrientationHint> { return this.activeDoc ? (studioCaches.orientationHintsByTab[this.activeDoc.tabId] ?? {}) : {}; }
+  get placedStamps(): PlacedStampObject[] { return studioCaches.getPlacedStamps(this.activeDoc?.tabId ?? null); }
+  get selectedObjectUid(): string | null { return studioCaches.selectedObjectUid; }
+  set selectedObjectUid(uid: string | null) { studioCaches.selectedObjectUid = uid; }
+  get systemFonts(): string[] { return studioCaches.systemFonts; }
+
+  toggleHandMode(next?: boolean): void { studioCaches.handMode = next ?? !studioCaches.handMode; }
+
+  markDirtyAndSyncWal(tabId?: string): void {
+    const doc = tabId ? (this.tabs.find((t) => t.tabId === tabId) ?? null) : this.activeDoc;
+    if (!doc) return;
+    doc.isDirty = true;
+    scheduleWalSyncForDoc(doc.docId);
+  }
+
+  async flushAllDrafts(targetTab?: DocumentTabState | null): Promise<void> {
+    await this.flushInlineEdit();
+    const doc = targetTab ?? this.activeDoc;
+    if (!doc) return;
+    await flushTabDraftsHelper({
+      docId: doc.docId,
+      pageCount: doc.pageCount,
+      isDirty: doc.isDirty,
+      formUpdates: buildFormUpdatesFromDraft(this.formDraftsByTab[doc.tabId]),
+      pendingAnnotations: this.pendingAnnotationsByTab[doc.tabId] ?? [],
+      placedStamps: studioCaches.getPlacedStamps(doc.tabId),
+      organizeOps: this.organizeDraftsByTab[doc.tabId] ?? [],
+      stageForms: (u) => this.runDocMutation(doc, () => stageFormFields(doc.docId, u, false)),
+      stageAnnots: (a) => this.runDocMutation(doc, () => stageAnnotations(doc.docId, a)),
+      stageStamp: (p, bytes, rect) => this.runDocMutation(doc, () => stageStampBytes(doc.docId, p, bytes, rect, pageTotalRotationDeg(doc.metrics, p, doc.viewRotation))),
+      stageOrg: (ops) => this.runDocMutation(doc, () => stageOrganize(doc.docId, ops)),
+      rotatePngFromDataUrl: rotateDataUrlPngBytes,
+      onClearAnnots: () => { this.pendingAnnotationsByTab = { ...this.pendingAnnotationsByTab, [doc.tabId]: [] }; },
+      onClearStamp: (uid) => studioCaches.removePlacedStamp(doc.tabId, uid),
+      onClearOrganize: () => {
+        this.organizeDraftsByTab = omitTabRecord(this.organizeDraftsByTab, doc.tabId);
+        clearTabOrganizeCards(doc.tabId);
+      },
+    });
+  }
+
+  loadDocFormFields(docId: number, versionBump: number): Promise<FormFieldInfo[]> { return studioCaches.loadDocFormFields(docId, versionBump); }
+  loadPageAnnotations(docId: number, versionBump: number, pageIndex: number): Promise<PageAnnotationItem[]> { return studioCaches.loadPageAnnotations(docId, versionBump, pageIndex); }
+  ensureSystemFonts(): Promise<string[]> { return studioCaches.ensureSystemFonts(); }
+  addPlacedStamp(pageIndex: number, rect: [number, number, number, number], stamp: SavedStamp): PlacedStampObject | null {
+    if (!this.activeDoc) return null;
+    const obj = studioCaches.addPlacedStamp(this.activeDoc.tabId, pageIndex, rect, stamp);
+    this.markDirtyAndSyncWal(this.activeDoc.tabId);
+    return obj;
+  }
+  updatePlacedStamp(uid: string, rect: [number, number, number, number]): void {
+    if (!this.activeDoc) return;
+    studioCaches.updatePlacedStamp(this.activeDoc.tabId, uid, rect);
+    this.markDirtyAndSyncWal(this.activeDoc.tabId);
+  }
+  rotatePlacedStamp(uid: string, deltaDeg: number): void {
+    if (!this.activeDoc) return;
+    studioCaches.rotatePlacedStamp(this.activeDoc.tabId, uid, deltaDeg);
+    this.markDirtyAndSyncWal(this.activeDoc.tabId);
+  }
+  removePlacedStamp(uid: string): void { if (this.activeDoc) studioCaches.removePlacedStamp(this.activeDoc.tabId, uid); }
+  async mutateTabAnnotation(request: AnnotationMutationRequest): Promise<boolean> {
+    return this.activeDoc ? this.runDocMutation(this.activeDoc, () => mutateAnnotation(this.activeDoc!.docId, request)) : false;
+  }
+  async applyDocDeskew(pageIndex: number, skewDeg: number | null = null): Promise<boolean> {
+    if (!this.activeDoc) return false;
+    const ok = await this.runDocMutation(this.activeDoc, () => stageDeskewPage(this.activeDoc!.docId, pageIndex, skewDeg));
+    if (ok) this.showToast(i18n.msg.deskewDoneToast);
+    return ok;
   }
 
   ensureFormDrafts(tabId: string, fields: FormFieldInfo[]): void {
-    this.formDraftsByTab = {
-      ...this.formDraftsByTab,
-      [tabId]: mergeFormFieldsIntoDraft(this.formDraftsByTab[tabId], fields),
-    };
+    this.formDraftsByTab = { ...this.formDraftsByTab, [tabId]: mergeFormFieldsIntoDraft(this.formDraftsByTab[tabId], fields) };
   }
-
   setFormFieldDraft(tabId: string, fieldName: string, value: string, checked: boolean): void {
     const prev = this.formDraftsByTab[tabId] ?? {};
-    this.formDraftsByTab = {
-      ...this.formDraftsByTab,
-      [tabId]: { ...prev, [fieldName]: { value, checked } },
-    };
+    this.formDraftsByTab = { ...this.formDraftsByTab, [tabId]: { ...prev, [fieldName]: { value, checked } } };
+    this.markDirtyAndSyncWal(tabId);
   }
 
-  private async runDocMutation(
-    doc: DocumentTabState,
-    action: () => Promise<EditMutationPayload>,
-  ): Promise<boolean> {
+  async runDocMutation(doc: DocumentTabState, action: () => Promise<EditMutationPayload>): Promise<boolean> {
     try {
       const payload = await action();
       applyMutationPayloadToTab(doc, payload);
+      if (payload.status.is_dirty) scheduleWalSyncForDoc(doc.docId);
+      if (doc.searchQuery.trim()) void this.rerunSearchForTab(doc);
       return true;
-    } catch (err) {
-      this.showToast(String(err));
-      return false;
-    }
+    } catch (err) { this.showToast(String(err)); return false; }
   }
 
   async commitInlineTextEdit(commit: TextEditCommit, docIdOverride?: number): Promise<boolean> {
-    const doc =
-      docIdOverride !== undefined
-        ? (this.tabs.find((t) => t.docId === docIdOverride) ?? null)
-        : this.activeDoc;
+    const doc = docIdOverride !== undefined ? (this.tabs.find((t) => t.docId === docIdOverride) ?? null) : this.activeDoc;
     if (!doc) return false;
     const ok = await this.runDocMutation(doc, () => applyInlineTextEdit(doc.docId, commit));
     if (ok) this.editTargetHint = null;
@@ -677,25 +647,16 @@ class StudioStore {
     const list = specs ?? this.pendingAnnotations;
     if (list.length === 0) return false;
     const ok = await this.runDocMutation(doc, () => stageAnnotations(doc.docId, list));
-    if (ok && !specs) {
-      this.clearPendingAnnotations();
-    }
+    if (ok && !specs) this.clearPendingAnnotations();
     return ok;
   }
 
-  async stageTabStamp(
-    pageIndex: number,
-    stampPng: Uint8Array,
-    rectPt: [number, number, number, number],
-  ): Promise<boolean> {
+  async stageTabStamp(pageIndex: number, stampPng: Uint8Array, rectPt: [number, number, number, number], totalRotationDeg?: number): Promise<boolean> {
     const doc = this.activeDoc;
     if (!doc) return false;
-    const ok = await this.runDocMutation(doc, () =>
-      stageStampBytes(doc.docId, pageIndex, stampPng, rectPt),
-    );
-    if (ok) {
-      this.showToast(i18n.msg.stampStagedToast);
-    }
+    const rot = totalRotationDeg ?? pageTotalRotationDeg(doc.metrics, pageIndex, doc.viewRotation);
+    const ok = await this.runDocMutation(doc, () => stageStampBytes(doc.docId, pageIndex, stampPng, rectPt, rot));
+    if (ok) this.showToast(i18n.msg.stampStagedToast);
     return ok;
   }
 
@@ -713,9 +674,7 @@ class StudioStore {
     const list = ops ?? this.organizeDraftsByTab[doc.tabId] ?? [];
     if (list.length === 0) return false;
     const ok = await this.runDocMutation(doc, () => stageOrganize(doc.docId, list));
-    if (ok && !ops) {
-      this.organizeDraftsByTab = omitTabRecord(this.organizeDraftsByTab, doc.tabId);
-    }
+    if (ok && !ops) this.organizeDraftsByTab = omitTabRecord(this.organizeDraftsByTab, doc.tabId);
     return ok;
   }
 
@@ -736,23 +695,25 @@ class StudioStore {
   }
 
   async saveActiveDoc(forceOverwrite = false): Promise<boolean> {
-    await this.flushInlineEdit();
+    await this.flushAllDrafts();
     const doc = this.activeDoc;
     if (!doc) return false;
     if (doc.signaturesCount > 0 && !forceOverwrite) {
-      this.unsavedPrompt = { tabId: doc.tabId, mode: 'signed-save' };
+      const prev = this.unsavedPrompt?.tabId === doc.tabId ? this.unsavedPrompt : null;
+      this.unsavedPrompt = {
+        tabId: doc.tabId,
+        mode: 'signed-save',
+        closeWindowAfter: prev?.closeWindowAfter,
+        quitAppAfter: prev?.quitAppAfter,
+      };
       return false;
     }
     try {
-      const status = await saveDocument(doc.docId, null);
-      applySaveStatusToTab(doc, status);
+      await saveTabDocumentHelper(doc, null);
       if (this.unsavedPrompt?.tabId === doc.tabId) this.unsavedPrompt = null;
       this.showToast(i18n.msg.savedInPlaceToast);
       return true;
-    } catch (err) {
-      this.showToast(String(err));
-      return false;
-    }
+    } catch (err) { this.showToast(String(err)); return false; }
   }
 
   private recordRecentFile(path: string, title: string, fileSizeMb: number): void {
@@ -761,31 +722,24 @@ class StudioStore {
   }
 
   async saveActiveDocAs(): Promise<boolean> {
-    await this.flushInlineEdit();
+    await this.flushAllDrafts();
     const doc = this.activeDoc;
     if (!doc) return false;
     try {
       const outPath = await pickSavePdfDialog(doc.title || 'document.pdf');
       if (!outPath) return false;
-      const status = await saveDocument(doc.docId, outPath);
-      applySaveStatusToTab(doc, status, outPath);
+      await saveTabDocumentHelper(doc, outPath);
       if (this.unsavedPrompt?.tabId === doc.tabId) this.unsavedPrompt = null;
       this.recordRecentFile(doc.path, doc.title, doc.fileSizeMb);
       void this.persistRecoveryDraft();
       this.showToast(i18n.msg.savedInPlaceToast);
       return true;
-    } catch (err) {
-      this.showToast(String(err));
-      return false;
-    }
+    } catch (err) { this.showToast(String(err)); return false; }
   }
 
   toggleAiDrawer(): void {
-    const next = !this.aiDrawerOpen;
-    this.aiDrawerOpen = next;
-    if (next && (this.activeLens === 'annotate' || this.activeLens === 'sign')) {
-      this.activeLens = 'read';
-    }
+    this.aiDrawerOpen = !this.aiDrawerOpen;
+    if (this.aiDrawerOpen && (this.activeLens === 'annotate' || this.activeLens === 'sign')) this.activeLens = 'read';
   }
 }
 

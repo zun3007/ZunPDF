@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use pdfium_render::prelude::*;
 use zunpdf_core::{
-    CycleGuard, PageMetrics, PageRotation, PageTransform, PdfRect, RgbaFrame, SafetyPolicy,
-    TocEntry, ZunError, ZunResult, atomic_replace_file, compute_union_coverage,
+    CycleGuard, PageMetrics, PageRotation, PageTransform, PdfRect, Point2D, PxRect, RgbaFrame,
+    SafetyPolicy, TocEntry, ZunError, ZunResult, atomic_replace_file, compute_union_coverage,
     detect_strip_slicing, next_temp_seq,
 };
 
@@ -65,17 +65,23 @@ pub fn open_document_path<'a>(
 /// Inspect lightweight page geometry (`MediaBox`, `CropBox`, `Rotate`, `UserUnit`) without scanning page objects.
 #[must_use]
 pub fn inspect_page_geometry(page: &PdfPage<'_>, page_index: u32) -> PageMetrics {
+    let rotation = page
+        .rotation()
+        .map_or(PageRotation::Deg0, rotation_from_pdfium);
     let media_box = page.boundaries().media().map_or_else(
-        |_| PdfRect::new(0.0, 0.0, page.width().value, page.height().value),
+        |_| {
+            let (pw, ph) = (page.width().value, page.height().value);
+            match rotation {
+                PageRotation::Deg90 | PageRotation::Deg270 => PdfRect::new(0.0, 0.0, ph, pw),
+                PageRotation::Deg0 | PageRotation::Deg180 => PdfRect::new(0.0, 0.0, pw, ph),
+            }
+        },
         |b| rect_from_pdfium(b.bounds),
     );
     let crop_box = page
         .boundaries()
         .crop()
         .map_or(media_box, |b| rect_from_pdfium(b.bounds));
-    let rotation = page
-        .rotation()
-        .map_or(PageRotation::Deg0, rotation_from_pdfium);
     let visible = media_box.intersect(crop_box).unwrap_or(media_box);
     let (vis_w, vis_h) = match rotation {
         PageRotation::Deg90 | PageRotation::Deg270 => (visible.height(), visible.width()),
@@ -128,9 +134,64 @@ pub fn inspect_page_metrics(page: &PdfPage<'_>, page_index: u32) -> PageMetrics 
             image_rects.push(rect_from_pdfium(bounds.to_rect()));
         }
     }
-    metrics.union_img_coverage = compute_union_coverage(metrics.media_box, &image_rects);
-    metrics.is_strip_sliced = detect_strip_slicing(metrics.media_box, &image_rects);
+    let visible = metrics
+        .media_box
+        .intersect(metrics.crop_box)
+        .unwrap_or(metrics.media_box);
+    metrics.union_img_coverage = compute_union_coverage(visible, &image_rects);
+    metrics.is_strip_sliced = detect_strip_slicing(visible, &image_rects);
     metrics
+}
+
+/// Build the canonical `PageTransform` honoring `MediaBox ∩ CropBox` offset, rotation, and `UserUnit`.
+#[must_use]
+pub fn page_transform(page: &PdfPage<'_>, dpi: f32) -> PageTransform {
+    let metrics = inspect_page_geometry(page, 0);
+    PageTransform::new(
+        metrics.media_box,
+        metrics.crop_box,
+        metrics.rotation,
+        metrics.user_unit,
+        dpi,
+    )
+}
+
+/// Build a `PageTransform` calibrated to actual rendered pixel dimensions `(rendered_w, rendered_h)`.
+#[must_use]
+pub fn rendered_page_transform(
+    page: &PdfPage<'_>,
+    rendered_w: u32,
+    rendered_h: u32,
+    requested_dpi: f32,
+) -> PageTransform {
+    let mut tx = page_transform(page, requested_dpi);
+    let (raw_w, raw_h) = tx.viewport_size_px();
+    if raw_w > 0 && raw_h > 0 && (rendered_w != raw_w || rendered_h != raw_h) {
+        let sx = rendered_w as f32 / raw_w as f32;
+        let sy = rendered_h as f32 / raw_h as f32;
+        tx.dpi = (tx.dpi * sx.min(sy)).max(1.0);
+    }
+    tx
+}
+
+/// Convert rendered pixel rectangle back into PDF user-space points (handling `CropBox != MediaBox` & rotation).
+#[must_use]
+pub fn px_rect_to_pdf_rect(tx: PageTransform, px: PxRect) -> PdfRect {
+    let p0 = tx.px_to_pdf_point(Point2D {
+        x: px.left,
+        y: px.top,
+    });
+    let p1 = tx.px_to_pdf_point(Point2D {
+        x: px.right,
+        y: px.bottom,
+    });
+    PdfRect::new(p0.x, p0.y, p1.x, p1.y)
+}
+
+/// Convert a PDF user-space rectangle into rendered pixel coordinates (handling `CropBox != MediaBox` & rotation).
+#[must_use]
+pub fn pdf_rect_to_px_rect(tx: PageTransform, rect: PdfRect) -> PxRect {
+    tx.pdf_rect_to_px(rect)
 }
 
 /// Render a full page to true RGBA pixel buffer with configurable `lcd_text`, clamping oversized rasters safely.
@@ -153,8 +214,7 @@ pub fn render_page_rgba_options(
     let (target_w, target_h) = clamp_render_dimensions(raw_w, raw_h, policy.max_tile_bytes);
 
     let config = PdfRenderConfig::new()
-        .set_target_width(target_w)
-        .set_maximum_height(target_h)
+        .set_fixed_size(target_w, target_h)
         .render_form_data(true)
         .render_annotations(true)
         .use_lcd_text_rendering(lcd_text);
@@ -384,6 +444,20 @@ pub(crate) fn maybe_reencrypt_bytes(bytes: Vec<u8>, password: Option<&str>) -> Z
 /// password), re-encryption assigns a fresh random owner password and intentionally enforces
 /// `allow_print = true`, `allow_copy = true`, and `allow_modify = false`, because the original
 /// owner password and permission bits cannot be recovered from the PDF encryption dictionary.
+pub(crate) fn encrypt_owner_locked_bytes(bytes: &[u8]) -> ZunResult<Vec<u8>> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos());
+    let opts = zunpdf_core::ProtectOptions {
+        user_password: String::new(),
+        owner_password: format!("ZunOwnerLock_{nanos}_{}", std::process::id()),
+        allow_print: true,
+        allow_copy: true,
+        allow_modify: false,
+    };
+    zunpdf_struct::encrypt_pdf_bytes_aes256(bytes, &opts)
+}
+
 pub(crate) fn maybe_reencrypt_source(
     bytes: Vec<u8>,
     input_path: &Path,
@@ -397,17 +471,7 @@ pub(crate) fn maybe_reencrypt_source(
     if !owner_locked {
         return Ok(bytes);
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(1, |d| d.as_nanos());
-    let opts = zunpdf_core::ProtectOptions {
-        user_password: String::new(),
-        owner_password: format!("ZunOwnerLock_{nanos}_{}", std::process::id()),
-        allow_print: true,
-        allow_copy: true,
-        allow_modify: false,
-    };
-    zunpdf_struct::encrypt_pdf_bytes_aes256(&bytes, &opts)
+    encrypt_owner_locked_bytes(&bytes)
 }
 
 /// Build a collision-resistant sibling `.zunpdf.tmp` path for atomic file writes.

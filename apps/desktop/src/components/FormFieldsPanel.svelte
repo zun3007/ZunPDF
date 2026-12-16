@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Check, CheckSquare, RefreshCw, Save } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
-  import { exportStagedForms, listDocFormFields } from '../lib/ipc_edit';
+  import { exportStagedForms } from '../lib/ipc_edit';
   import { fillFormFields, pickSavePdfDialog } from '../lib/ipc_office';
   import { studio } from '../lib/store.svelte';
   import type { FormFieldInfo, FormFieldUpdate } from '../lib/types';
@@ -31,6 +31,7 @@
   let saving = $state(false);
   let flattenOnSave = $state(false);
   let loadedKey = '';
+  let refreshSeq = 0;
 
   const doc = $derived(studio.activeDoc);
 
@@ -70,16 +71,19 @@
   }
 
   async function refreshFields(tabId: string, docId: number): Promise<void> {
+    const seq = ++refreshSeq;
     loading = true;
     try {
-      const list = await listDocFormFields(docId);
+      const list = await studio.loadDocFormFields(docId, doc?.versionBump ?? 0);
+      if (seq !== refreshSeq || doc?.tabId !== tabId || doc?.docId !== docId) return;
       studio.ensureFormDrafts(tabId, list);
       entries = buildFormEntries(list);
     } catch (err) {
+      if (seq !== refreshSeq || doc?.tabId !== tabId || doc?.docId !== docId) return;
       entries = [];
       studio.showToast(String(err));
     } finally {
-      loading = false;
+      if (seq === refreshSeq) loading = false;
     }
   }
 

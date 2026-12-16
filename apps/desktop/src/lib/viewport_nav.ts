@@ -147,7 +147,7 @@ export function computePostZoomScroll(anchor: ZoomAnchor, newLayout: ViewportLay
 }
 
 export async function loadPageLinksCached(
-  cache: Record<string, PdfLinkRegion[]>,
+  getCache: () => Record<string, PdfLinkRegion[]>,
   pending: Set<string>,
   docId: number,
   versionBump: number,
@@ -156,13 +156,13 @@ export async function loadPageLinksCached(
   stillCurrent: () => boolean,
 ): Promise<void> {
   const key = `${docId}:${versionBump}:${pageIndex}`;
-  if (key in cache || pending.has(key)) return;
+  if (key in getCache() || pending.has(key)) return;
   pending.add(key);
   try {
     const links = await extractPageLinks(docId, pageIndex);
-    if (stillCurrent()) onReady(upsertBoundedCache(cache, key, links, 24));
+    if (stillCurrent()) onReady(upsertBoundedCache(getCache(), key, links, 32));
   } catch {
-    if (stillCurrent()) onReady(upsertBoundedCache(cache, key, [], 24));
+    if (stillCurrent()) onReady(upsertBoundedCache(getCache(), key, [], 32));
   } finally {
     pending.delete(key);
   }

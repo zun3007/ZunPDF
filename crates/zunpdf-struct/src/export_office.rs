@@ -1,7 +1,6 @@
 //! Pure-Rust OOXML export (`.docx` and `.xlsx`) preserving Vietnamese UTF-8 text safely.
 
 use std::collections::HashSet;
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -9,8 +8,22 @@ use std::path::{Path, PathBuf};
 use zip::CompressionMethod;
 use zip::write::{SimpleFileOptions, ZipWriter};
 use zunpdf_core::{
-    OfficeExportFormat, OfficeExportReport, ZunError, ZunResult, atomic_replace_file, next_temp_seq,
+    TableLineSegments, TextSpan, ZunError, ZunResult, atomic_replace_file, next_temp_seq,
 };
+
+pub use crate::export_docx::{export_pages_to_docx, export_structured_to_docx};
+pub use crate::export_xlsx::{
+    ParsedOfficeNumber, export_structured_to_xlsx, export_tables_to_xlsx, parse_office_number,
+    parse_rfc4180_tsv,
+};
+
+/// Positioned page input for layout-faithful `.docx` / `.xlsx` OOXML export.
+#[derive(Debug, Clone, Default)]
+pub struct StructuredPageInput {
+    pub name: String,
+    pub spans: Vec<TextSpan>,
+    pub table_lines: TableLineSegments,
+}
 
 struct AtomicTempGuard {
     path: PathBuf,
@@ -38,7 +51,7 @@ fn temp_sibling_path(target: &Path) -> PathBuf {
     target.with_file_name(format!(".{name}.{pid}.{nanos}.{seq}.zunpdf.tmp"))
 }
 
-fn escape_xml(raw: &str) -> String {
+pub(crate) fn escape_xml(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 16);
     for ch in raw.chars() {
         match ch {
@@ -54,7 +67,10 @@ fn escape_xml(raw: &str) -> String {
     out
 }
 
-fn write_zip_entries(entries: &[(&str, String)], out_path: &Path) -> ZunResult<u64> {
+pub(crate) fn write_zip_entries<K: AsRef<str>, V: AsRef<str>>(
+    entries: &[(K, V)],
+    out_path: &Path,
+) -> ZunResult<u64> {
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -71,9 +87,11 @@ fn write_zip_entries(entries: &[(&str, String)], out_path: &Path) -> ZunResult<u
         let mut zip = ZipWriter::new(file);
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         for (name, body) in entries {
-            zip.start_file(*name, opts)
-                .map_err(|e| ZunError::InvalidArgument(format!("OOXML zip entry {name}: {e}")))?;
-            zip.write_all(body.as_bytes())?;
+            let entry_name = name.as_ref();
+            zip.start_file(entry_name, opts).map_err(|e| {
+                ZunError::InvalidArgument(format!("OOXML zip entry {entry_name}: {e}"))
+            })?;
+            zip.write_all(body.as_ref().as_bytes())?;
         }
         let finished = zip
             .finish()
@@ -86,114 +104,11 @@ fn write_zip_entries(entries: &[(&str, String)], out_path: &Path) -> ZunResult<u
     Ok(std::fs::metadata(out_path)?.len())
 }
 
-fn build_docx_document_xml(pages: &[String], title: &str) -> String {
-    let mut body = String::with_capacity(pages.iter().map(String::len).sum::<usize>() + 512);
-    body.push_str(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-<w:body>"#,
-    );
-
-    if !title.trim().is_empty() {
-        let _ = write!(
-            body,
-            "<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
-            escape_xml(title.trim())
-        );
-    }
-
-    if pages.is_empty() {
-        body.push_str("<w:p><w:r><w:t></w:t></w:r></w:p>");
-    } else {
-        for (idx, page_text) in pages.iter().enumerate() {
-            if idx > 0 {
-                body.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>");
-            }
-            for line in page_text.lines() {
-                let cleaned = line.trim_end();
-                if cleaned.is_empty() {
-                    body.push_str("<w:p/>");
-                } else {
-                    let _ = write!(
-                        body,
-                        "<w:p><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
-                        escape_xml(cleaned)
-                    );
-                }
-            }
-        }
-    }
-
-    body.push_str(
-        "<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/></w:sectPr></w:body></w:document>",
-    );
-    body
-}
-
-/// Export extracted Unicode text pages into a valid Word `.docx` OOXML package.
-pub fn export_pages_to_docx(
-    pages: &[String],
-    title: &str,
-    out_path: &Path,
-) -> ZunResult<OfficeExportReport> {
-    let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
-  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
-</Types>"#.to_string();
-
-    let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
-</Relationships>"#.to_string();
-
-    let doc_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
-</Relationships>"#.to_string();
-
-    let styles = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:docDefaults>
-    <w:rPrDefault><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:rPrDefault>
-    <w:pPrDefault><w:pPr><w:spacing w:after="100" w:line="288" w:lineRule="auto"/></w:pPr></w:pPrDefault>
-  </w:docDefaults>
-  <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:rPr><w:b/><w:sz w:val="32"/></w:rPr></w:style>
-</w:styles>"#.to_string();
-
-    let doc_xml = build_docx_document_xml(pages, title);
-    let size_bytes = write_zip_entries(
-        &[
-            ("[Content_Types].xml", content_types),
-            ("_rels/.rels", rels),
-            ("word/_rels/document.xml.rels", doc_rels),
-            ("word/styles.xml", styles),
-            ("word/document.xml", doc_xml),
-        ],
-        out_path,
-    )?;
-
-    Ok(OfficeExportReport {
-        format: OfficeExportFormat::Docx,
-        output_path: out_path.to_string_lossy().into_owned(),
-        page_or_sheet_count: pages.len().max(1),
-        output_size_mb: size_bytes as f64 / (1024.0 * 1024.0),
-    })
-}
-
-fn col_index_to_letters(mut idx_1based: usize) -> String {
-    let mut chars = Vec::new();
-    while idx_1based > 0 {
-        let rem = (idx_1based - 1) % 26;
-        chars.push((b'A' + rem as u8) as char);
-        idx_1based = (idx_1based - 1) / 26;
-    }
-    chars.into_iter().rev().collect()
-}
-
-fn unique_sheet_name(raw: &str, fallback_idx: usize, seen_lower: &mut HashSet<String>) -> String {
+pub(crate) fn unique_sheet_name(
+    raw: &str,
+    fallback_idx: usize,
+    seen_lower: &mut HashSet<String>,
+) -> String {
     let base: String = raw
         .chars()
         .filter(|c| !matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\'))
@@ -217,145 +132,67 @@ fn unique_sheet_name(raw: &str, fallback_idx: usize, seen_lower: &mut HashSet<St
     candidate
 }
 
-fn is_safe_excel_number(trimmed: &str) -> bool {
-    if trimmed.starts_with('+') {
-        return false;
-    }
-    let unsigned = trimmed.strip_prefix('-').unwrap_or(trimmed);
-    if unsigned.is_empty() {
-        return false;
-    }
-    if unsigned.starts_with('0') && unsigned.len() > 1 && !unsigned.starts_with("0.") {
-        return false;
-    }
-    let sig_digits = unsigned.bytes().filter(u8::is_ascii_digit).count();
-    if sig_digits == 0 || sig_digits > 15 {
-        return false;
-    }
-    trimmed.parse::<f64>().is_ok_and(f64::is_finite)
-}
-
-fn build_worksheet_xml(tsv: &str) -> String {
-    let mut xml = String::with_capacity(tsv.len() * 2 + 256);
-    xml.push_str(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
-    );
-
-    for (row_idx, line) in tsv.lines().enumerate() {
-        let row_num = row_idx + 1;
-        let _ = write!(xml, "<row r=\"{row_num}\">");
-        for (col_idx, cell) in line.split('\t').enumerate() {
-            let trimmed = cell.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let cell_ref = format!("{}{}", col_index_to_letters(col_idx + 1), row_num);
-            if is_safe_excel_number(trimmed) {
-                let _ = write!(xml, "<c r=\"{cell_ref}\"><v>{trimmed}</v></c>");
-            } else {
-                let _ = write!(
-                    xml,
-                    "<c r=\"{cell_ref}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>",
-                    escape_xml(trimmed)
-                );
-            }
-        }
-        xml.push_str("</row>");
-    }
-
-    xml.push_str("</sheetData></worksheet>");
-    xml
-}
-
-/// Export spatial table TSV sheets into a valid Excel `.xlsx` OOXML workbook.
-pub fn export_tables_to_xlsx(
-    sheets: &[(String, String)],
-    out_path: &Path,
-) -> ZunResult<OfficeExportReport> {
-    let effective: Vec<(String, String)> = if sheets.is_empty() {
-        vec![("Bang_1".to_string(), String::new())]
-    } else {
-        sheets.to_vec()
-    };
-
-    let mut content_types = String::from(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#,
-    );
-    let mut wb_sheets = String::new();
-    let mut wb_rels = String::from(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
-    );
-
-    let mut owned_entries: Vec<(String, String)> = Vec::new();
-    let mut seen_names = HashSet::new();
-    for (idx, (name, tsv)) in effective.iter().enumerate() {
-        let num = idx + 1;
-        let sheet_name = escape_xml(&unique_sheet_name(name, num, &mut seen_names));
-        let _ = writeln!(
-            content_types,
-            "  <Override PartName=\"/xl/worksheets/sheet{num}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
-        );
-        let _ = write!(
-            wb_sheets,
-            "<sheet name=\"{sheet_name}\" sheetId=\"{num}\" r:id=\"rId{num}\"/>"
-        );
-        let _ = writeln!(
-            wb_rels,
-            "  <Relationship Id=\"rId{num}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{num}.xml\"/>"
-        );
-        owned_entries.push((
-            format!("xl/worksheets/sheet{num}.xml"),
-            build_worksheet_xml(tsv),
-        ));
-    }
-    content_types.push_str("</Types>");
-    wb_rels.push_str("</Relationships>");
-
-    let workbook = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{wb_sheets}</sheets></workbook>"#
-    );
-    let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
-</Relationships>"#.to_string();
-
-    owned_entries.push(("[Content_Types].xml".to_string(), content_types));
-    owned_entries.push(("_rels/.rels".to_string(), rels));
-    owned_entries.push(("xl/workbook.xml".to_string(), workbook));
-    owned_entries.push(("xl/_rels/workbook.xml.rels".to_string(), wb_rels));
-
-    let borrowed: Vec<(&str, String)> = owned_entries
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.clone()))
-        .collect();
-    let size_bytes = write_zip_entries(&borrowed, out_path)?;
-
-    Ok(OfficeExportReport {
-        format: OfficeExportFormat::Xlsx,
-        output_path: out_path.to_string_lossy().into_owned(),
-        page_or_sheet_count: effective.len(),
-        output_size_mb: size_bytes as f64 / (1024.0 * 1024.0),
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
     use std::io::Read as _;
 
+    use zunpdf_core::{PdfRect, TableLineSegments, TextSpan};
+
     use super::*;
+
+    fn mk_span(text: &str, l: f32, b: f32, r: f32, t: f32) -> TextSpan {
+        TextSpan {
+            text: text.to_string(),
+            rect: PdfRect::new(l, b, r, t),
+            font_size_pt: 11.0,
+            angle_deg: 0.0,
+            char_boxes: Vec::new(),
+            block_id: 0,
+            column_id: 0,
+            table_id: None,
+            cell_row: None,
+            cell_col: None,
+            cell_rect: None,
+        }
+    }
+
+    #[test]
+    fn parses_vietnamese_and_us_numbers_and_preserves_codes() {
+        assert_eq!(
+            parse_office_number("14.500"),
+            Some(ParsedOfficeNumber::Integer(14500))
+        );
+        assert_eq!(
+            parse_office_number("1.250.000,75"),
+            Some(ParsedOfficeNumber::Decimal(1_250_000.75))
+        );
+        assert_eq!(
+            parse_office_number("-12.500,5"),
+            Some(ParsedOfficeNumber::Decimal(-12500.5))
+        );
+        assert_eq!(
+            parse_office_number("12,5"),
+            Some(ParsedOfficeNumber::Decimal(12.5))
+        );
+        assert_eq!(
+            parse_office_number("1,234.56"),
+            Some(ParsedOfficeNumber::Decimal(1234.56))
+        );
+        assert_eq!(parse_office_number("00123"), None);
+        assert_eq!(parse_office_number("0901234567"), None);
+        assert_eq!(parse_office_number("02/2026"), None);
+        assert_eq!(parse_office_number("12-34"), None);
+        assert_eq!(parse_office_number("12.34.56"), None);
+        assert_eq!(parse_office_number("1234567890123456"), None);
+        assert_eq!(parse_office_number("Đạt"), None);
+    }
 
     #[test]
     fn exports_valid_docx_and_xlsx_preserving_vietnamese_utf8() {
         let tmp = std::env::temp_dir();
-        let docx_path = tmp.join("zunpdf_test_export.docx");
-        let xlsx_path = tmp.join("zunpdf_test_export.xlsx");
+        let docx_path = tmp.join("zunpdf_test_export_w4.docx");
+        let xlsx_path = tmp.join("zunpdf_test_export_w4.xlsx");
 
         let sample = "Cộng hòa Xã hội Chủ nghĩa Việt Nam\nHợp đồng & <Phụ lục> 01".to_string();
         let docx_rep =
@@ -372,8 +209,9 @@ mod tests {
             .expect("read xml");
         assert!(doc_xml.contains("Cộng hòa Xã hội Chủ nghĩa Việt Nam"));
         assert!(doc_xml.contains("&amp; &lt;Phụ lục&gt;"));
+        assert!(!doc_xml.contains("Heading1"));
 
-        let tsv = "Hạng mục\tSố lượng\tĐơn giá\nBình chữa cháy CO2\t12\t450000\nMã số\t00123\tĐạt";
+        let tsv = "Hạng mục\tSố lượng\tĐơn giá\tThành tiền\n\"Bình chữa cháy\nLoại CO2\"\t14.500\t1.250.000,75\t-12.500,5\nMã số\t00123\t0901234567\tĐạt";
         let xlsx_rep =
             export_tables_to_xlsx(&[("PCCC:2026*".to_string(), tsv.to_string())], &xlsx_path)
                 .expect("export xlsx");
@@ -386,9 +224,111 @@ mod tests {
             .expect("sheet1")
             .read_to_string(&mut sheet_xml)
             .expect("read sheet");
-        assert!(sheet_xml.contains("Bình chữa cháy CO2"));
-        assert!(sheet_xml.contains("<c r=\"B2\"><v>12</v></c>"));
+        let mut styles_xml = String::new();
+        xzip.by_name("xl/styles.xml")
+            .expect("styles")
+            .read_to_string(&mut styles_xml)
+            .expect("read styles");
+
+        assert!(styles_xml.contains("wrapText=\"1\""));
+        assert!(styles_xml.contains("#,##0"));
+        assert!(styles_xml.contains("#,##0.##"));
+        assert!(sheet_xml.contains("<cols>"));
+        assert!(sheet_xml.contains("Bình chữa cháy\nLoại CO2"));
+        assert!(sheet_xml.contains("s=\"3\"><v>14500</v>"));
+        assert!(sheet_xml.contains("s=\"4\"><v>1250000.75</v>"));
+        assert!(sheet_xml.contains("s=\"4\"><v>-12500.5</v>"));
         assert!(sheet_xml.contains("inlineStr\"><is><t xml:space=\"preserve\">00123</t>"));
+        assert!(sheet_xml.contains("inlineStr\"><is><t xml:space=\"preserve\">0901234567</t>"));
+
+        let _ = std::fs::remove_file(docx_path);
+        let _ = std::fs::remove_file(xlsx_path);
+    }
+
+    #[test]
+    fn structured_docx_and_xlsx_handle_merged_cells_multiline_and_reflow() {
+        let tmp = std::env::temp_dir();
+        let docx_path = tmp.join("zunpdf_test_structured_w4.docx");
+        let xlsx_path = tmp.join("zunpdf_test_structured_w4.xlsx");
+
+        // 2x3 lattice table where row 0 col 1..2 are merged horizontally, and col 0 row 0..1?
+        // Let's build a 3-row x 3-col lattice with merged header (0,1 col_span=2) + multi-line cell
+        let table_lines = TableLineSegments {
+            horizontal: vec![
+                PdfRect::new(40.0, 700.0, 400.0, 701.0), // top
+                PdfRect::new(40.0, 675.0, 400.0, 676.0), // row 0 bottom
+                // col 0 horizontal wall missing between row 1 & row 2 -> row_span=2 at (1,0)!
+                PdfRect::new(100.0, 625.0, 400.0, 626.0), // row 1 bottom (col 1..2 only)
+                PdfRect::new(40.0, 600.0, 400.0, 601.0),  // row 2 bottom
+            ],
+            vertical: vec![
+                PdfRect::new(40.0, 600.0, 41.0, 700.0),   // left
+                PdfRect::new(100.0, 600.0, 101.0, 700.0), // col 1
+                // col 2 wall missing in row 0 -> col_span=2 at (0,1)!
+                PdfRect::new(260.0, 600.0, 261.0, 675.0),
+                PdfRect::new(400.0, 600.0, 401.0, 700.0), // right
+            ],
+        };
+
+        let spans = vec![
+            // Narrative paragraph (2 lines close together -> single reflowed <w:p>)
+            mk_span(
+                "Đây là dòng một của đoạn văn bản",
+                40.0,
+                740.0,
+                300.0,
+                752.0,
+            ),
+            mk_span("và đây là dòng hai nối tiếp.", 40.0, 725.0, 260.0, 737.0),
+            // Table cells
+            mk_span("Mã", 45.0, 682.0, 80.0, 694.0),
+            mk_span("Thông số chi tiết", 120.0, 682.0, 240.0, 694.0),
+            mk_span("00123", 45.0, 635.0, 85.0, 647.0),
+            mk_span("Máy bơm PCCC", 110.0, 655.0, 220.0, 667.0),
+            mk_span("Công suất 15kW", 110.0, 636.0, 220.0, 648.0),
+            mk_span("14.500", 280.0, 650.0, 340.0, 662.0),
+            mk_span("Cộng", 110.0, 607.0, 150.0, 619.0),
+            mk_span("-1.250.000,50", 270.0, 607.0, 370.0, 619.0),
+        ];
+
+        let page = StructuredPageInput {
+            name: "BaoCao".to_string(),
+            spans,
+            table_lines,
+        };
+
+        export_structured_to_xlsx(std::slice::from_ref(&page), &xlsx_path)
+            .expect("structured xlsx");
+        export_structured_to_docx(&[page], &docx_path).expect("structured docx");
+
+        let mut xzip =
+            zip::ZipArchive::new(File::open(&xlsx_path).expect("open xlsx")).expect("xzip");
+        let mut sheet_xml = String::new();
+        xzip.by_name("xl/worksheets/sheet1.xml")
+            .expect("sheet1")
+            .read_to_string(&mut sheet_xml)
+            .expect("read sheet1");
+        assert!(sheet_xml.contains("<mergeCells"));
+        assert!(sheet_xml.contains("<mergeCell ref=\"B3:C3\"/>"));
+        assert!(sheet_xml.contains("<mergeCell ref=\"A4:A5\"/>"));
+        assert!(sheet_xml.contains("Máy bơm PCCC\nCông suất 15kW"));
+        assert!(sheet_xml.contains("<v>14500</v>"));
+        assert!(sheet_xml.contains("<v>-1250000.5</v>"));
+        assert!(sheet_xml.contains("inlineStr\"><is><t xml:space=\"preserve\">00123</t>"));
+
+        let mut dzip =
+            zip::ZipArchive::new(File::open(&docx_path).expect("open docx")).expect("dzip");
+        let mut doc_xml = String::new();
+        dzip.by_name("word/document.xml")
+            .expect("document.xml")
+            .read_to_string(&mut doc_xml)
+            .expect("read docx");
+        assert!(doc_xml.contains("<w:tbl>"));
+        assert!(doc_xml.contains("<w:gridSpan w:val=\"2\"/>"));
+        assert!(doc_xml.contains("<w:vMerge w:val=\"restart\"/>"));
+        assert!(doc_xml.contains("<w:vMerge/>"));
+        assert!(doc_xml.contains("Đây là dòng một của đoạn văn bản và đây là dòng hai nối tiếp."));
+        assert!(!doc_xml.contains("Heading1"));
 
         let _ = std::fs::remove_file(docx_path);
         let _ = std::fs::remove_file(xlsx_path);

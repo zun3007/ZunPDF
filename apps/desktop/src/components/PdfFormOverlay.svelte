@@ -1,6 +1,5 @@
 <script lang="ts">
   import { i18n } from '../i18n/index.svelte';
-  import { listDocFormFields } from '../lib/ipc_edit';
   import { studio } from '../lib/store.svelte';
   import type { FormFieldInfo, PageMetrics } from '../lib/types';
   import { effectiveBox, nativeRotationDeg, projectPdfRectToNormalized } from '../lib/viewport_math';
@@ -31,7 +30,7 @@
     loadedFields = [];
     if (docId === undefined) return;
     let canceled = false;
-    void listDocFormFields(docId)
+    void studio.loadDocFormFields(docId, versionBump)
       .then((res) => {
         if (canceled) return;
         loadedFields = res;
@@ -79,7 +78,8 @@
       {@const pos = fieldBoxPct(field.rect)}
       {@const draft = currentDraft(field)}
       {#if field.kind === 'Radio'}
-        {@const isSelected = draft.checked && (field.value ? draft.value === field.value : true)}
+        {@const radioVal = field.value || `__radio_${idx}`}
+        {@const isSelected = draft.checked && draft.value === radioVal}
         <input
           class="form-check"
           type="radio"
@@ -94,7 +94,7 @@
           onchange={(e) => {
             const checked = (e.currentTarget as HTMLInputElement).checked;
             if (checked) {
-              studio.setFormFieldDraft(tabId, field.name, field.value || 'Yes', true);
+              studio.setFormFieldDraft(tabId, field.name, radioVal, true);
             }
           }}
         />

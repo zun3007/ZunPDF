@@ -101,6 +101,7 @@ export async function stageStampBytes(
   pageIndex: number,
   stampPng: Uint8Array,
   rectPt: [number, number, number, number],
+  totalRotationDeg?: number,
 ): Promise<EditMutationPayload> {
   if (useTauriDoc(docId)) {
     return invoke<EditMutationPayload>('stage_stamp_bytes_cmd', {
@@ -108,6 +109,7 @@ export async function stageStampBytes(
       pageIndex,
       stampPng: Array.from(stampPng),
       rectPt,
+      totalRotationDeg: totalRotationDeg ?? null,
     });
   }
   return previewStageMutation(docId);

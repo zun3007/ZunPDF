@@ -1,24 +1,20 @@
 <script lang="ts">
-  import { Eraser, PenTool, Stamp, Trash2, Upload } from 'lucide-svelte';
+  import { Eraser, PenTool, Stamp, Trash2, Undo2, Upload } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
   import { rovingTabs } from '../lib/a11y';
-  import {
-    applyStampBytes,
-    cleanImageWhiteBackgroundDataUrl,
-    dataUrlToPngBytes,
-    pickSavePdfDialog,
-  } from '../lib/ipc_office';
+  import { cleanImageWhiteBackgroundDataUrl } from '../lib/ipc_office';
   import { studio } from '../lib/store.svelte';
-  import { effectiveBox } from '../lib/viewport_math';
   import DigitalSignTab from './DigitalSignTab.svelte';
   import FormFieldsPanel from './FormFieldsPanel.svelte';
 
+  type InkStroke = { color: string; points: Array<{ x: number; y: number }> };
   let activeTab = $state<'draw' | 'seal' | 'digital' | 'forms'>('draw');
   let inkColor = $state<'#111827' | '#1d4ed8'>('#1d4ed8');
   let padCanvas = $state<HTMLCanvasElement | null>(null);
   let drawing = false;
-  let hasStrokes = $state(false);
-  let placingStamp = $state(false);
+  let strokes = $state<InkStroke[]>([]);
+  let activeStroke: InkStroke | null = null;
+  const hasStrokes = $derived(strokes.length > 0);
 
   let sealFile = $state<File | null>(null);
   let removeWhiteBg = $state(true);
@@ -27,48 +23,82 @@
 
   const doc = $derived(studio.activeDoc);
 
-  function startDraw(e: PointerEvent): void {
+  function redrawPad(): void {
     if (!padCanvas) return;
     const ctx = padCanvas.getContext('2d');
     if (!ctx) return;
-    const rect = padCanvas.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / rect.width) * padCanvas.width;
-    const y = ((e.clientY - rect.top) / rect.height) * padCanvas.height;
-    padCanvas.setPointerCapture(e.pointerId);
-    drawing = true;
-    hasStrokes = true;
-    ctx.strokeStyle = inkColor;
-    ctx.lineWidth = 3.2;
+    ctx.clearRect(0, 0, padCanvas.width, padCanvas.height);
+    ctx.lineWidth = 3.0;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-    ctx.beginPath();
-    ctx.moveTo(x, y);
+    for (const stroke of strokes) {
+      const pts = stroke.points;
+      if (pts.length === 0) continue;
+      ctx.strokeStyle = stroke.color;
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      if (pts.length === 1) {
+        ctx.lineTo(pts[0].x + 0.1, pts[0].y + 0.1);
+      } else {
+        for (let i = 1; i < pts.length - 1; i += 1) {
+          const mx = (pts[i].x + pts[i + 1].x) * 0.5;
+          const my = (pts[i].y + pts[i + 1].y) * 0.5;
+          ctx.quadraticCurveTo(pts[i].x, pts[i].y, mx, my);
+        }
+        const last = pts[pts.length - 1];
+        ctx.lineTo(last.x, last.y);
+      }
+      ctx.stroke();
+    }
+  }
+
+  function canvasPoint(e: PointerEvent): { x: number; y: number } {
+    if (!padCanvas) return { x: 0, y: 0 };
+    const rect = padCanvas.getBoundingClientRect();
+    return {
+      x: ((e.clientX - rect.left) / Math.max(1, rect.width)) * padCanvas.width,
+      y: ((e.clientY - rect.top) / Math.max(1, rect.height)) * padCanvas.height,
+    };
+  }
+
+  function startDraw(e: PointerEvent): void {
+    if (!padCanvas) return;
+    padCanvas.setPointerCapture(e.pointerId);
+    drawing = true;
+    activeStroke = { color: inkColor, points: [canvasPoint(e)] };
+    strokes = [...strokes, activeStroke];
+    redrawPad();
   }
 
   function moveDraw(e: PointerEvent): void {
-    if (!drawing || !padCanvas) return;
-    const ctx = padCanvas.getContext('2d');
-    if (!ctx) return;
-    const rect = padCanvas.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / rect.width) * padCanvas.width;
-    const y = ((e.clientY - rect.top) / rect.height) * padCanvas.height;
-    ctx.lineTo(x, y);
-    ctx.stroke();
+    if (!drawing || !activeStroke) return;
+    const pt = canvasPoint(e);
+    const prev = activeStroke.points[activeStroke.points.length - 1];
+    if (prev && Math.hypot(pt.x - prev.x, pt.y - prev.y) < 1.5) return;
+    activeStroke.points.push(pt);
+    redrawPad();
   }
 
   function stopDraw(): void {
     drawing = false;
+    activeStroke = null;
+  }
+
+  function undoLastStroke(): void {
+    if (strokes.length === 0) return;
+    strokes = strokes.slice(0, -1);
+    redrawPad();
   }
 
   function clearPad(): void {
-    if (!padCanvas) return;
-    const ctx = padCanvas.getContext('2d');
-    ctx?.clearRect(0, 0, padCanvas.width, padCanvas.height);
-    hasStrokes = false;
+    strokes = [];
+    activeStroke = null;
+    redrawPad();
   }
 
   function saveDrawnSignature(): void {
     if (!padCanvas || !hasStrokes) return;
+    redrawPad();
     const dataUrl = padCanvas.toDataURL('image/png');
     studio.addSavedStamp({
       id: `sig-${Date.now()}`,
@@ -80,6 +110,7 @@
       heightPt: 65,
     });
     clearPad();
+    studio.showToast(i18n.msg.signSaveSuccess);
   }
 
   async function refreshSealPreview(): Promise<void> {
@@ -102,6 +133,7 @@
   function handleSealUpload(e: Event): void {
     const file = (e.currentTarget as HTMLInputElement).files?.[0] ?? null;
     sealFile = file;
+    removeWhiteBg = true;
     void refreshSealPreview();
   }
 
@@ -118,45 +150,7 @@
       widthPt,
       heightPt: Math.round(widthPt * aspect),
     });
-  }
-
-  async function placeStampAtCenter(): Promise<void> {
-    if (!doc || !studio.activeStampToPlace || placingStamp) return;
-    const stamp = studio.activeStampToPlace;
-    placingStamp = true;
-    try {
-      const outPath = await pickSavePdfDialog(`signed-${doc.title}`);
-      if (!outPath) return;
-      const metric = doc.metrics[doc.currentPage];
-      const box = metric ? effectiveBox(metric) : { left: 0, bottom: 0, right: 595, top: 842 };
-      const cx = (box.left + box.right) / 2;
-      const cy = (box.bottom + box.top) / 2;
-      const w = studio.stampWidthPt;
-      const h = Math.round(w * (stamp.heightPt / Math.max(1, stamp.widthPt)));
-      const pngBytes = await dataUrlToPngBytes(stamp.dataUrl);
-      await applyStampBytes(
-        doc.path,
-        pngBytes,
-        {
-          page_index: doc.currentPage,
-          rect: { left: cx - w / 2, bottom: cy - h / 2, right: cx + w / 2, top: cy + h / 2 },
-          remove_white_bg: stamp.removeWhiteBg,
-          white_threshold: 235,
-          opacity: 0.95,
-        },
-        outPath,
-        doc.password,
-      );
-      studio.activeStampToPlace = null;
-      studio.showToast(i18n.msg.signStampedSuccess);
-      if (!outPath.startsWith('preview://')) {
-        await studio.openOrReloadPath(outPath, doc.password);
-      }
-    } catch (err) {
-      studio.showToast(String(err));
-    } finally {
-      placingStamp = false;
-    }
+    studio.showToast(i18n.msg.sealSavedToast);
   }
 </script>
 
@@ -239,6 +233,9 @@
             onclick={() => (inkColor = '#1d4ed8')}
           >
             {i18n.msg.signInkBlue}
+          </button>
+          <button type="button" class="chip-btn" disabled={!hasStrokes} onclick={() => undoLastStroke()} aria-label={i18n.msg.signUndoStroke} title={i18n.msg.signUndoStroke}>
+            <Undo2 size={13} />
           </button>
           <button type="button" class="chip-btn" onclick={() => clearPad()} title={i18n.msg.signClear}>
             <Eraser size={13} />
@@ -333,14 +330,6 @@
             <span>{i18n.msg.signSizeWidth}: {studio.stampWidthPt}</span>
             <input type="range" min="60" max="240" step="10" bind:value={studio.stampWidthPt} />
           </label>
-          <button
-            type="button"
-            class="btn-primary"
-            disabled={placingStamp}
-            onclick={() => void placeStampAtCenter()}
-          >
-            {i18n.msg.signStampCenterBtn}
-          </button>
           <button
             type="button"
             class="chip-btn"

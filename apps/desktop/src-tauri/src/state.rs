@@ -1,7 +1,7 @@
 //! Shared application state linking the Tauri window to the single-threaded `PDFium` actor.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -39,5 +39,26 @@ impl AppState {
             initial_files: Mutex::new(initial_files),
             tray_warm_item: Mutex::new(None),
         })
+    }
+
+    /// Resolve an open `DocumentId` explicitly or by matching an open document's path.
+    #[must_use]
+    pub fn resolve_open_doc_id(
+        &self,
+        doc_id: Option<u64>,
+        path: Option<&Path>,
+    ) -> Option<DocumentId> {
+        if let Some(id) = doc_id {
+            return Some(DocumentId(id));
+        }
+        let target = path?;
+        let target_canon = target.canonicalize().ok();
+        let docs = self.docs.lock().ok()?;
+        docs.iter()
+            .find(|(_, meta)| {
+                meta.path == target
+                    || (target_canon.is_some() && meta.path.canonicalize().ok() == target_canon)
+            })
+            .map(|(id, _)| *id)
     }
 }

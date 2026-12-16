@@ -2,7 +2,7 @@
   import { AlertTriangle, CheckCircle2, FileKey2, Info, RefreshCw, ShieldAlert, Usb } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
   import { rovingTabs } from '../lib/a11y';
-  import { pickSavePdfDialog } from '../lib/ipc_office';
+  import { cleanImageWhiteBackgroundDataUrl, dataUrlToPngBytes, pickSavePdfDialog } from '../lib/ipc_office';
   import {
     listSigningCerts,
     pickCertificateFileDialog,
@@ -13,7 +13,9 @@
   import type {
     AvailableCertificate,
     CertificateSourceKind,
+    SignatureTrustLevel,
     SignatureVerificationReport,
+    VerifiedSignatureEntry,
   } from '../lib/types';
 
   let verifyReport = $state<SignatureVerificationReport | null>(null);
@@ -28,8 +30,38 @@
   let pinOrPass = $state('');
   let reason = $state('');
   let locationText = $state('');
+  let tsaUrl = $state('');
+  let stampSealName = $state('');
+  let stampPngBytes = $state<number[] | null>(null);
   let customDriverPath = $state('');
   let signing = $state(false);
+
+  function resolveTrustLevel(item: VerifiedSignatureEntry): SignatureTrustLevel {
+    if (item.trust_level) return item.trust_level;
+    if (!item.integrity_valid && !item.is_usage_rights_only) return 'TamperedOrPartial';
+    if (item.integrity_valid && !item.legacy_sha1_warning && !item.is_usage_rights_only) return 'VerifiedTrusted';
+    return 'Unknown';
+  }
+
+  function trustBadgeLabel(level: SignatureTrustLevel): string {
+    if (level === 'VerifiedTrusted') return i18n.msg.dsigTrustVerified;
+    if (level === 'ValidSignatureUntrustedCa') return i18n.msg.dsigTrustUntrustedCa;
+    if (level === 'TamperedOrPartial') return i18n.msg.dsigTrustTampered;
+    return i18n.msg.dsigTrustUnknown;
+  }
+
+  async function handleSealPick(e: Event): Promise<void> {
+    const file = (e.currentTarget as HTMLInputElement).files?.[0] ?? null;
+    if (!file) return;
+    try {
+      const cleaned = await cleanImageWhiteBackgroundDataUrl(file, true, 232);
+      const bytes = await dataUrlToPngBytes(cleaned.dataUrl);
+      stampPngBytes = Array.from(bytes);
+      stampSealName = file.name;
+    } catch (err) {
+      studio.showToast(String(err));
+    }
+  }
 
   const doc = $derived(studio.activeDoc);
 
@@ -132,6 +164,7 @@
     if (!out) return;
     signing = true;
     try {
+      await studio.flushAllDrafts(doc);
       const existingSigs = verifyReport?.entries.filter((e) => !e.is_usage_rights_only).length ?? 0;
       const yOffset = (existingSigs % 5) * 70;
       const picked = studio.pickedSignatureSpot;
@@ -143,9 +176,10 @@
         slot_id: source === 'Pkcs11Token' ? selectedSlot : null,
         reason,
         location: locationText,
-        tsa_url: null,
+        tsa_url: tsaUrl.trim() || null,
         visible_page_index: picked ? picked.pageIndex : doc.currentPage,
         visible_rect: picked ? picked.rect : [40, 40 + yOffset, 230, 102 + yOffset],
+        stamp_png_bytes: stampPngBytes,
       });
       pinOrPass = '';
       studio.pickedSignatureSpot = null;
@@ -183,26 +217,40 @@
     {#if verifyReport && verifyReport.entries.length > 0}
       <div class="sig-list">
         {#each verifyReport.entries as item, idx (`${item.field_name}:${idx}`)}
+          {@const trust = resolveTrustLevel(item)}
           <div
             class="sig-card"
-            class:ok={item.integrity_valid && !item.legacy_sha1_warning && !item.is_usage_rights_only}
-            class:warn={item.legacy_sha1_warning}
-            class:bad={!item.integrity_valid && !item.is_usage_rights_only}
+            class:ok={trust === 'VerifiedTrusted'}
+            class:warn={trust === 'ValidSignatureUntrustedCa' || item.legacy_sha1_warning}
+            class:bad={trust === 'TamperedOrPartial'}
             class:info={item.is_usage_rights_only}
           >
             <div class="sig-top">
               {#if item.is_usage_rights_only}
                 <Info size={14} />
-              {:else if !item.integrity_valid}
+              {:else if trust === 'TamperedOrPartial'}
                 <ShieldAlert size={14} />
-              {:else if item.legacy_sha1_warning}
+              {:else if trust === 'ValidSignatureUntrustedCa' || item.legacy_sha1_warning}
                 <AlertTriangle size={14} />
               {:else}
                 <CheckCircle2 size={14} />
               {/if}
               <span class="sig-signer">{item.signer_name}</span>
             </div>
+            <div class="trust-row">
+              <span class="trust-badge" class:ok={trust === 'VerifiedTrusted'} class:warn={trust === 'ValidSignatureUntrustedCa'} class:bad={trust === 'TamperedOrPartial'}>
+                {trustBadgeLabel(trust)}
+              </span>
+              {#if item.has_tsa_timestamp}
+                <span class="tsa-chip">{i18n.msg.dsigTsaPresent}</span>
+              {/if}
+            </div>
             <div class="sig-meta">{item.algorithm.includes('CMS') ? i18n.msg.dsigAlgFallback : item.algorithm}{item.issuer_name ? ` · ${item.issuer_name}` : ''}</div>
+            {#if item.chain_subjects && item.chain_subjects.length > 0}
+              <div class="sig-chain" title={item.chain_subjects.join(' → ')}>
+                {i18n.msg.dsigChainLabel}: {item.chain_subjects.join(' → ')}
+              </div>
+            {/if}
             {#if item.is_usage_rights_only}
               <div class="sig-note">{i18n.msg.dsigUsageRightsNote}</div>
             {:else if !item.integrity_valid}
@@ -287,6 +335,16 @@
 
     <input type="text" class="field-in" bind:value={reason} placeholder={i18n.msg.dsigReasonPlaceholder} aria-label={i18n.msg.dsigReasonPlaceholder} />
     <input type="text" class="field-in" bind:value={locationText} placeholder={i18n.msg.dsigLocationPlaceholder} aria-label={i18n.msg.dsigLocationPlaceholder} />
+    <input type="url" class="field-in" bind:value={tsaUrl} placeholder={i18n.msg.dsigTsaUrlPlaceholder} aria-label={i18n.msg.dsigTsaUrlPlaceholder} />
+    <label class="pick-btn seal-pick">
+      <input type="file" accept="image/png" hidden onchange={(e) => void handleSealPick(e)} />
+      <span>{stampSealName || i18n.msg.dsigPickSealBtn}</span>
+    </label>
+    {#if stampPngBytes}
+      <button type="button" class="mini-btn" onclick={() => { stampPngBytes = null; stampSealName = ''; }}>
+        {i18n.msg.dsigClearSealBtn}
+      </button>
+    {/if}
 
     <button
       type="button"
@@ -325,6 +383,13 @@
   .sig-signer { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sig-meta { color: var(--ink-muted); font-size: 12px; margin-top: 2px; }
   .sig-note { margin-top: 3px; font-size: 12px; }
+  .trust-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 4px; }
+  .trust-badge, .tsa-chip { font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px; background: var(--bg-desk); color: var(--ink-muted); }
+  .trust-badge.ok { background: var(--accent-soft); color: var(--accent); }
+  .trust-badge.warn { background: var(--warn-soft); color: var(--warn-ink); }
+  .trust-badge.bad { background: var(--danger-soft); color: var(--danger); }
+  .sig-chain { margin-top: 3px; font-size: 11.5px; color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .seal-pick { display: flex; align-items: center; justify-content: center; }
   .empty-msg { margin: 0; font-size: 12px; color: var(--ink-muted); }
   .src-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .src-btn { height: 28px; padding: 0 6px; white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: 5px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-chrome); color: var(--ink-muted); font-size: 12px; font-weight: 600; cursor: pointer; }

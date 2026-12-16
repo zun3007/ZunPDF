@@ -3,8 +3,8 @@
 use image::{Rgba, RgbaImage, imageops};
 use pdfium_render::prelude::*;
 use zunpdf_core::{
-    PrintNUp, PrintOptions, PrintScaleMode, PrinterInfo, RgbaFrame, SafetyPolicy, ZunError,
-    ZunResult, order_booklet_pages, parse_page_ranges,
+    PrintDuplexMode, PrintNUp, PrintOptions, PrintScaleMode, PrinterInfo, RgbaFrame, SafetyPolicy,
+    ZunError, ZunResult, order_booklet_pages, parse_page_ranges,
 };
 
 use crate::render::render_page_rgba;
@@ -168,13 +168,17 @@ fn normalize_single_sheet(frame: RgbaFrame, opts: &PrintOptions, dpi: f32) -> Rg
     let a4_h = ((11.69 * dpi).round() as u32).max(280);
     match opts.scale {
         PrintScaleMode::Actual => {
-            let mut sheet = RgbaImage::from_pixel(a4_w, a4_h, Rgba([255, 255, 255, 255]));
-            let copy_w = src.width().min(a4_w);
-            let copy_h = src.height().min(a4_h);
-            let cropped = imageops::crop_imm(&src, 0, 0, copy_w, copy_h).to_image();
-            let ox = i64::from(a4_w.saturating_sub(copy_w) / 2);
-            let oy = i64::from(a4_h.saturating_sub(copy_h) / 2);
-            imageops::overlay(&mut sheet, &cropped, ox, oy);
+            let (target_w, target_h) = if src.width() > src.height() {
+                (a4_h, a4_w)
+            } else {
+                (a4_w, a4_h)
+            };
+            let sheet_w = src.width().max(target_w);
+            let sheet_h = src.height().max(target_h);
+            let mut sheet = RgbaImage::from_pixel(sheet_w, sheet_h, Rgba([255, 255, 255, 255]));
+            let ox = i64::from(sheet_w.saturating_sub(src.width()) / 2);
+            let oy = i64::from(sheet_h.saturating_sub(src.height()) / 2);
+            imageops::overlay(&mut sheet, &src, ox, oy);
             frame_from_image(sheet)
         }
         PrintScaleMode::ShrinkToA4 => {
@@ -362,52 +366,21 @@ pub fn print_document_streaming(
 
     #[cfg(target_os = "windows")]
     {
-        const MAX_COPY_CACHE_SHEETS: u32 = 8;
-        const MAX_COPY_CACHE_BYTES: usize = 256 * 1024 * 1024;
-        let spooler =
-            print_win32::Win32PrintSpooler::start(opts.printer_name.as_deref(), doc_title)?;
-        let copy_count = opts.copies.clamp(1, 999);
-        let sheet_bytes = (geo.sheet_w as usize)
-            .saturating_mul(geo.sheet_h as usize)
-            .saturating_mul(4);
-        let cache_copies = copy_count > 1
-            && expected_sheets <= MAX_COPY_CACHE_SHEETS
-            && (expected_sheets as usize).saturating_mul(sheet_bytes) <= MAX_COPY_CACHE_BYTES;
-
-        if cache_copies {
-            let mut cached_sheets = Vec::with_capacity(expected_sheets as usize);
-            let mut buf: Vec<Option<RgbaFrame>> = Vec::with_capacity(geo.per_sheet + 1);
-            for &maybe_idx in &ordered {
-                render_ordered_slot(doc, maybe_idx, opts, dpi, policy, &mut buf)?;
-                while buf.len() >= geo.per_sheet {
-                    let prepared = spooler.prepare_sheet(&take_next_sheet(&mut buf, geo))?;
-                    spooler.write_prepared_sheet(&prepared)?;
-                    cached_sheets.push(prepared);
-                }
+        let spooler = print_win32::Win32PrintSpooler::start(
+            opts.printer_name.as_deref(),
+            doc_title,
+            opts.copies,
+            opts.duplex,
+        )?;
+        let mut buf: Vec<Option<RgbaFrame>> = Vec::with_capacity(geo.per_sheet + 1);
+        for &maybe_idx in &ordered {
+            render_ordered_slot(doc, maybe_idx, opts, dpi, policy, &mut buf)?;
+            while buf.len() >= geo.per_sheet {
+                spooler.write_sheet(&take_next_sheet(&mut buf, geo))?;
             }
-            while !buf.is_empty() {
-                let prepared = spooler.prepare_sheet(&take_next_sheet(&mut buf, geo))?;
-                spooler.write_prepared_sheet(&prepared)?;
-                cached_sheets.push(prepared);
-            }
-            for _ in 1..copy_count {
-                for prepared in &cached_sheets {
-                    spooler.write_prepared_sheet(prepared)?;
-                }
-            }
-        } else {
-            for _ in 0..copy_count {
-                let mut buf: Vec<Option<RgbaFrame>> = Vec::with_capacity(geo.per_sheet + 1);
-                for &maybe_idx in &ordered {
-                    render_ordered_slot(doc, maybe_idx, opts, dpi, policy, &mut buf)?;
-                    while buf.len() >= geo.per_sheet {
-                        spooler.write_sheet(&take_next_sheet(&mut buf, geo))?;
-                    }
-                }
-                while !buf.is_empty() {
-                    spooler.write_sheet(&take_next_sheet(&mut buf, geo))?;
-                }
-            }
+        }
+        while !buf.is_empty() {
+            spooler.write_sheet(&take_next_sheet(&mut buf, geo))?;
         }
         Ok(expected_sheets)
     }
@@ -446,7 +419,13 @@ pub fn dispatch_print_job(
     }
     #[cfg(target_os = "windows")]
     {
-        print_win32::print_frames_gdi(printer_name, doc_title, frames, copies)?;
+        print_win32::print_frames_gdi(
+            printer_name,
+            doc_title,
+            frames,
+            copies,
+            PrintDuplexMode::Simplex,
+        )?;
         Ok(sheet_count)
     }
     #[cfg(not(target_os = "windows"))]

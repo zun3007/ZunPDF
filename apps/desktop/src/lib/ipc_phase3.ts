@@ -45,9 +45,15 @@ export async function pickSaveOfficeDialog(
   });
 }
 
-export async function verifyPdfSignatures(path: string): Promise<SignatureVerificationReport> {
+export async function verifyPdfSignatures(
+  path: string,
+  docId?: number | null,
+): Promise<SignatureVerificationReport> {
   if (IS_TAURI_BRIDGE && !path.startsWith('preview://')) {
-    return invoke<SignatureVerificationReport>('verify_signatures_cmd', { path });
+    return invoke<SignatureVerificationReport>('verify_signatures_cmd', {
+      path,
+      docId: docId ?? null,
+    });
   }
   return {
     total_signatures: 1,
@@ -112,9 +118,14 @@ export async function signPdfDigital(
 export async function detectScannedPages(
   path: string,
   password: string | null = null,
+  docId?: number | null,
 ): Promise<number[]> {
   if (IS_TAURI_BRIDGE && !path.startsWith('preview://')) {
-    return invoke<number[]>('detect_scanned_pages_cmd', { path, password });
+    return invoke<number[]>('detect_scanned_pages_cmd', {
+      path,
+      password,
+      docId: docId ?? null,
+    });
   }
   return path.includes('pharmedic') ? [0, 1, 2] : [];
 }
@@ -156,28 +167,20 @@ export async function listAddons(): Promise<AddonStatus[]> {
       size_mb: 0,
       install_dir: '%LOCALAPPDATA%/ZunPDF/addons/ocr',
       missing_files: ['onnxruntime.dll', 'det.onnx', 'rec_vi.onnx', 'dict_vi.txt'],
-      active_note: 'Gói tải rời (~22 MB) — chỉ tải khi bạn cần nhận dạng chữ trên bản scan',
-    },
-    {
-      id: 'InteractiveFormsV8',
-      installed: false,
-      size_mb: 0,
-      install_dir: '%LOCALAPPDATA%/ZunPDF/addons/pdfium-v8',
-      missing_files: ['pdfium.dll'],
-      active_note: 'Gói tải rời (~12.7 MB) — mở rộng hỗ trợ biểu mẫu động',
+      active_note: 'Gói tải rời (~57 MB) — chỉ tải khi bạn cần nhận dạng chữ trên bản scan',
     },
   ];
 }
 
-export async function installAddon(id: AddonId, manifestUrl: string): Promise<AddonStatus> {
+export async function installAddon(id: AddonId, manifestUrl = ''): Promise<AddonStatus> {
   if (IS_TAURI_BRIDGE) {
-    return invoke<AddonStatus>('install_addon_cmd', { id, manifestUrl });
+    return invoke<AddonStatus>('install_addon_cmd', { id, manifestUrl: manifestUrl || null });
   }
   return {
     id,
     installed: true,
-    size_mb: id === 'OcrVietnamesePack' ? 21.8 : 12.71,
-    install_dir: '%LOCALAPPDATA%/ZunPDF/addons',
+    size_mb: 57.4,
+    install_dir: '%LOCALAPPDATA%/ZunPDF/addons/ocr',
     missing_files: [],
     active_note: 'Đã cài đặt và kiểm tra toàn vẹn.',
   };

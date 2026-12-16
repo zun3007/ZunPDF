@@ -1,30 +1,25 @@
 <script lang="ts">
-  import { RefreshCw, Send, ShieldCheck, Sparkles, X } from 'lucide-svelte';
+  import { RefreshCw, Send, ShieldCheck, Sparkles, Trash2, X } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
   import { extractTextSpans } from '../lib/ipc';
   import { executeAiChat, listAiProviderModels, previewAiPrivacy } from '../lib/ipc_phase3';
   import { studio } from '../lib/store.svelte';
+  import { studioCaches } from '../lib/studio_caches.svelte';
   import type { AiPrivacyPreview, AiProviderKind } from '../lib/types';
 
-  let provider = $state<AiProviderKind>('OpenAi');
-  let baseUrl = $state('');
-  let model = $state('');
-  let apiKey = $state('');
-  let customSpec = $state('');
-  let customTermsRaw = $state('');
   let userPrompt = $state('');
-  let maskPii = $state(true);
   let models = $state<string[]>([]);
   let loadingModels = $state(false);
   let reviewOpen = $state(false);
   let privacyPreview = $state<AiPrivacyPreview | null>(null);
   let preparingReview = $state(false);
   let sending = $state(false);
-  let replyText = $state('');
   let contextNotice = $state('');
   let lastDocId: number | null = null;
 
   const doc = $derived(studio.activeDoc);
+  const cfg = $derived(studioCaches.aiConfig);
+  const chatTurns = $derived(doc ? (studioCaches.aiChatByTab[doc.tabId] ?? []) : []);
 
   $effect(() => {
     const id = doc?.docId ?? null;
@@ -32,18 +27,17 @@
       lastDocId = id;
       reviewOpen = false;
       privacyPreview = null;
-      replyText = '';
       contextNotice = '';
     }
   });
 
   function buildConfig() {
     return {
-      provider,
-      model: model.trim(),
-      api_key: apiKey.trim(),
-      base_url: baseUrl.trim() || null,
-      openapi_spec_json: provider === 'CustomOpenApi' ? customSpec.trim() || null : null,
+      provider: cfg.provider,
+      model: cfg.model.trim(),
+      api_key: studioCaches.aiApiKey.trim(),
+      base_url: cfg.baseUrl.trim() || null,
+      openapi_spec_json: cfg.provider === 'CustomOpenApi' ? cfg.customSpec.trim() || null : null,
     };
   }
 
@@ -51,7 +45,7 @@
     loadingModels = true;
     try {
       models = await listAiProviderModels(buildConfig());
-      if (models.length > 0 && !model) model = models[0];
+      if (models.length > 0 && !cfg.model) studioCaches.updateAiConfig({ model: models[0] });
     } catch (err) {
       studio.showToast(String(err));
     } finally {
@@ -93,8 +87,8 @@
     try {
       const extracted = await extractCurrentDocContext();
       contextNotice = extracted.notice;
-      const terms = customTermsRaw.split(',').map((s) => s.trim()).filter(Boolean);
-      privacyPreview = maskPii
+      const terms = cfg.customTermsRaw.split(',').map((s) => s.trim()).filter(Boolean);
+      privacyPreview = cfg.maskPii
         ? await previewAiPrivacy(extracted.text, terms)
         : { masked_text: extracted.text, total_redactions: 0, original_chars: extracted.text.length, counts: [] };
       reviewOpen = true;
@@ -106,23 +100,38 @@
   }
 
   async function confirmAndSend(): Promise<void> {
-    if (!privacyPreview) return;
+    if (!privacyPreview || !doc) return;
     sending = true;
+    const promptText = userPrompt.trim();
     try {
-      const terms = customTermsRaw.split(',').map((s) => s.trim()).filter(Boolean);
+      const terms = cfg.customTermsRaw.split(',').map((s) => s.trim()).filter(Boolean);
       const sysPrompt =
         i18n.locale === 'vi'
           ? 'Trả lời chính xác theo văn bản hợp đồng hoặc tài liệu được cung cấp.'
           : 'Answer accurately based solely on the provided document text.';
+      const historyBlock = chatTurns
+        .slice(-6)
+        .map((t) => `${t.role === 'user' ? 'User' : 'Assistant'}: ${t.text}`)
+        .join('\n');
+      const fullPrompt = historyBlock ? `${historyBlock}\nUser: ${promptText}` : promptText;
       const res = await executeAiChat(buildConfig(), {
         system_prompt: sysPrompt,
-        user_prompt: userPrompt,
+        user_prompt: fullPrompt,
         document_context: privacyPreview.masked_text,
-        mask_pii: maskPii,
+        mask_pii: cfg.maskPii,
         custom_redact_terms: terms,
         temperature: 0.2,
       });
-      replyText = res.reply_text;
+      studioCaches.appendAiTurn(doc.tabId, { id: `u-${Date.now()}`, role: 'user', text: promptText, createdAt: Date.now() });
+      studioCaches.appendAiTurn(doc.tabId, {
+        id: `a-${Date.now()}`,
+        role: 'assistant',
+        text: res.reply_text,
+        model: res.model_used,
+        piiCount: res.pii_redactions_applied,
+        createdAt: Date.now(),
+      });
+      userPrompt = '';
       reviewOpen = false;
     } catch (err) {
       studio.showToast(String(err));
@@ -136,13 +145,20 @@
   <aside class="ai-drawer" aria-label={i18n.msg.aiTitle}>
     <div class="drawer-head">
       <div class="head-left"><Sparkles size={15} /> <strong>{i18n.msg.aiTitle}</strong></div>
-      <button type="button" class="close-btn" onclick={() => (studio.aiDrawerOpen = false)} aria-label={i18n.msg.cancel}>
-        <X size={14} />
-      </button>
+      <div class="head-actions">
+        {#if doc && chatTurns.length > 0}
+          <button type="button" class="close-btn" onclick={() => studioCaches.clearAiHistory(doc.tabId)} title={i18n.msg.aiClearHistory} aria-label={i18n.msg.aiClearHistory}>
+            <Trash2 size={14} />
+          </button>
+        {/if}
+        <button type="button" class="close-btn" onclick={() => (studio.aiDrawerOpen = false)} aria-label={i18n.msg.cancel}>
+          <X size={14} />
+        </button>
+      </div>
     </div>
 
     <div class="drawer-body">
-      <select class="field-in" bind:value={provider} aria-label={i18n.msg.aiProviderLabel}>
+      <select class="field-in" value={cfg.provider} onchange={(e) => studioCaches.updateAiConfig({ provider: e.currentTarget.value as AiProviderKind })} aria-label={i18n.msg.aiProviderLabel}>
         <option value="OpenAi">OpenAI / ChatGPT</option>
         <option value="Anthropic">Claude (Anthropic)</option>
         <option value="Gemini">Google Gemini</option>
@@ -154,12 +170,12 @@
       </select>
 
       <details class="cfg-details">
-        <summary class="cfg-summary">{i18n.msg.aiConfigToggle}{model.trim() ? ` · ${model.trim()}` : ''}</summary>
+        <summary class="cfg-summary">{i18n.msg.aiConfigToggle}{cfg.model.trim() ? ` · ${cfg.model.trim()}` : ''}</summary>
         <div class="cfg-body">
-          <input type="password" class="field-in" bind:value={apiKey} placeholder={i18n.msg.aiApiKeyHint} aria-label={i18n.msg.aiApiKeyHint} />
-          <input type="text" class="field-in" bind:value={baseUrl} placeholder={i18n.msg.aiBaseUrlHint} aria-label={i18n.msg.aiBaseUrlHint} />
+          <input type="password" class="field-in" bind:value={studioCaches.aiApiKey} placeholder={i18n.msg.aiApiKeyHint} aria-label={i18n.msg.aiApiKeyHint} />
+          <input type="text" class="field-in" value={cfg.baseUrl} oninput={(e) => studioCaches.updateAiConfig({ baseUrl: e.currentTarget.value })} placeholder={i18n.msg.aiBaseUrlHint} aria-label={i18n.msg.aiBaseUrlHint} />
           <div class="model-row">
-            <input type="text" class="field-in" bind:value={model} list="ai-model-list" placeholder={i18n.msg.aiModelHint} aria-label={i18n.msg.aiModelHint} />
+            <input type="text" class="field-in" value={cfg.model} oninput={(e) => studioCaches.updateAiConfig({ model: e.currentTarget.value })} list="ai-model-list" placeholder={i18n.msg.aiModelHint} aria-label={i18n.msg.aiModelHint} />
             <button type="button" class="icon-mini" onclick={() => fetchModels()} disabled={loadingModels} title={i18n.msg.aiFetchModels}>
               <RefreshCw size={13} />
             </button>
@@ -167,21 +183,21 @@
               {#each models as m (m)}<option value={m}></option>{/each}
             </datalist>
           </div>
-          {#if provider === 'CustomOpenApi'}
-            <textarea class="field-area" rows="3" bind:value={customSpec} placeholder={i18n.msg.aiSpecPlaceholder} aria-label={i18n.msg.aiSpecPlaceholder}></textarea>
+          {#if cfg.provider === 'CustomOpenApi'}
+            <textarea class="field-area" rows="3" value={cfg.customSpec} oninput={(e) => studioCaches.updateAiConfig({ customSpec: e.currentTarget.value })} placeholder={i18n.msg.aiSpecPlaceholder} aria-label={i18n.msg.aiSpecPlaceholder}></textarea>
           {/if}
         </div>
       </details>
 
       <label class="check-row">
-        <input type="checkbox" bind:checked={maskPii} onchange={() => (reviewOpen = false)} />
+        <input type="checkbox" checked={cfg.maskPii} oninput={(e) => studioCaches.updateAiConfig({ maskPii: e.currentTarget.checked })} onchange={() => (reviewOpen = false)} />
         <span><ShieldCheck size={13} /> {i18n.msg.aiMaskPiiLabel}</span>
       </label>
       <input
         type="text"
         class="field-in"
-        bind:value={customTermsRaw}
-        oninput={() => (reviewOpen = false)}
+        value={cfg.customTermsRaw}
+        oninput={(e) => { studioCaches.updateAiConfig({ customTermsRaw: e.currentTarget.value }); reviewOpen = false; }}
         placeholder={i18n.msg.aiCustomRedactHint}
         aria-label={i18n.msg.aiCustomRedactHint}
       />
@@ -223,8 +239,12 @@
         </div>
       {/if}
 
-      {#if replyText}
-        <div class="reply-box">{replyText}</div>
+      {#if chatTurns.length > 0}
+        <div class="chat-thread">
+          {#each chatTurns as turn (turn.id)}
+            <div class="reply-box" class:user-turn={turn.role === 'user'}>{turn.text}</div>
+          {/each}
+        </div>
       {/if}
     </div>
   </aside>
@@ -257,7 +277,10 @@
   .ctx-note { font-size: 12px; color: var(--ink-muted); }
   .preview-pre { margin: 0; max-height: 120px; overflow-y: auto; white-space: pre-wrap; font-family: var(--font-mono); font-size: 12px; padding: 6px; border-radius: 6px; background: var(--bg-chrome); color: var(--ink); }
   .review-actions { display: flex; justify-content: flex-end; gap: 8px; }
+  .head-actions { display: inline-flex; align-items: center; gap: 4px; }
+  .chat-thread { display: flex; flex-direction: column; gap: 6px; }
   .reply-box { padding: 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-desk); font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; }
+  .reply-box.user-turn { border-color: var(--accent); background: var(--accent-soft); font-weight: 500; }
 
   @media (max-width: 720px) {
     .ai-drawer {

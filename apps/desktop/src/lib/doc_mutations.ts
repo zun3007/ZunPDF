@@ -10,6 +10,8 @@ import type {
   PdfRect,
   RecentFileEntry,
   RecoveryDraft,
+  RecoveryTabSnapshot,
+  SearchDocumentResponse,
   TextEditCommit,
   ThemeMode,
 } from './types';
@@ -104,6 +106,7 @@ export function createDocumentTabState(
     password: password ?? null,
     pendingRedactions: [],
     signaturesCount: payload.signatures.length,
+    attachments: payload.attachments ?? [],
     isDirty: false,
     canUndo: false,
     canRedo: false,
@@ -115,6 +118,54 @@ export function createDocumentTabState(
     searchUnicodeErrorRatio: 0,
     searchHasLegacyEncoding: false,
   };
+}
+
+export function applySearchResponseToTab(
+  tab: DocumentTabState,
+  res: SearchDocumentResponse | null,
+): void {
+  tab.searchResults = res ? res.matches : [];
+  tab.searchTruncated = res ? res.truncated : false;
+  tab.searchTotalDocChars = res ? res.total_doc_chars : 0;
+  tab.searchUnicodeErrorRatio = res ? res.unicode_map_error_ratio : 0;
+  tab.searchHasLegacyEncoding = res ? res.has_legacy_encoding : false;
+  tab.activeSearchMatchIndex = 0;
+}
+
+export function applyRecoveryEntryToTab(
+  tab: DocumentTabState,
+  entry: RecoveryTabSnapshot,
+): void {
+  tab.zoom = Math.max(0.25, Math.min(4.0, entry.zoom || 1));
+  tab.viewRotation = ([0, 90, 180, 270].includes(entry.rotation) ? entry.rotation : 0) as 0 | 90 | 180 | 270;
+}
+
+export function applyReloadedDocumentToTab(
+  tab: DocumentTabState,
+  payload: OpenDocumentPayload,
+  effectivePw: string | null | undefined,
+): void {
+  tab.docId = payload.doc_id;
+  tab.title = payload.title;
+  tab.pageCount = payload.page_count;
+  tab.metrics = payload.metrics;
+  tab.toc = payload.toc;
+  tab.layers = payload.layers;
+  tab.isEncrypted = payload.encryption.is_encrypted;
+  tab.anyStripSliced = payload.metrics.some((m) => m.is_strip_sliced);
+  tab.fileSizeMb = payload.file_size_mb;
+  tab.password = payload.encryption.is_encrypted ? (effectivePw ?? null) : null;
+  tab.currentPage = Math.max(0, Math.min(tab.currentPage, Math.max(0, payload.page_count - 1)));
+  tab.splitPageIndex =
+    tab.splitPageIndex !== null && tab.splitPageIndex < payload.page_count
+      ? tab.splitPageIndex
+      : null;
+  tab.signaturesCount = payload.signatures.length;
+  tab.attachments = payload.attachments ?? [];
+  tab.isDirty = false;
+  tab.canUndo = false;
+  tab.canRedo = false;
+  tab.versionBump += 1;
 }
 
 export function applyMutationPayloadToTab(
@@ -134,7 +185,6 @@ export function applyMutationPayloadToTab(
       : null;
   tab.searchResults = [];
   tab.activeSearchMatchIndex = 0;
-  tab.searchQuery = '';
   tab.searchTruncated = false;
   tab.searchTotalDocChars = 0;
   tab.searchUnicodeErrorRatio = 0;
@@ -300,11 +350,24 @@ export function buildTextEditCommit(
   isBold: boolean,
   isItalic: boolean,
   colorHex: string,
+  textAlign: 'left' | 'center' | 'right' = 'left',
 ): TextEditCommit {
   const lower = fontFamily.toLowerCase();
+  let origRect = blk.rect;
+  if (textAlign !== 'left' && blk.source_object_indices.length === 0 && !blk.text && newText.trim()) {
+    const firstLine = newText.split('\n').reduce((a, b) => (b.length > a.length ? b : a), '');
+    const estWidth = Math.min(
+      Math.max(12, blk.max_right_pt - blk.rect.left),
+      Math.max(12, firstLine.length * fontSizePt * 0.52),
+    );
+    const boxRight = Math.max(blk.rect.right, blk.max_right_pt);
+    const avail = Math.max(0, boxRight - blk.rect.left - estWidth);
+    const offset = textAlign === 'center' ? avail * 0.5 : avail;
+    origRect = { ...blk.rect, left: blk.rect.left + offset };
+  }
   return {
     page_index: blk.page_index,
-    orig_rect: blk.rect,
+    orig_rect: origRect,
     max_right_pt: blk.max_right_pt,
     max_bottom_pt: blk.max_bottom_pt,
     new_text: newText,

@@ -3,6 +3,17 @@
 use serde::{Deserialize, Serialize};
 
 use crate::SignatureClass;
+use crate::coords::PdfRect;
+
+/// Trust classification for a verified digital signature certificate chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SignatureTrustLevel {
+    VerifiedTrusted,
+    ValidSignatureUntrustedCa,
+    TamperedOrPartial,
+    #[default]
+    Unknown,
+}
 
 /// Friendly cryptographic signature status verified via `underskrift` and structural inspection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,6 +31,12 @@ pub struct VerifiedSignatureEntry {
     pub is_usage_rights_only: bool,
     pub legacy_sha1_warning: bool,
     pub summary_note: String,
+    #[serde(default)]
+    pub trust_level: SignatureTrustLevel,
+    #[serde(default)]
+    pub chain_subjects: Vec<String>,
+    #[serde(default)]
+    pub has_tsa_timestamp: bool,
 }
 
 /// Document-wide digital signature verification report.
@@ -62,11 +79,16 @@ pub struct DigitalSignRequest {
     pub pin_or_password: String,
     pub module_path: Option<String>,
     pub slot_id: Option<u64>,
-    pub reason: String,
-    pub location: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
     pub tsa_url: Option<String>,
     pub visible_page_index: Option<u32>,
     pub visible_rect: Option<[f32; 4]>,
+    #[serde(default)]
+    pub stamp_png_bytes: Option<Vec<u8>>,
 }
 
 impl Drop for DigitalSignRequest {
@@ -113,6 +135,12 @@ pub struct OcrTextBlock {
     pub text: String,
     pub bbox_pt: [f32; 4],
     pub confidence: f32,
+    #[serde(default)]
+    pub angle_deg: f32,
+    #[serde(default)]
+    pub tight_bbox_pt: Option<[f32; 4]>,
+    #[serde(default)]
+    pub word_boxes_pt: Vec<[f32; 4]>,
 }
 
 /// Per-page OCR summary & detected orientation.
@@ -125,6 +153,10 @@ pub struct OcrPageReport {
     pub tile_count: usize,
     pub block_count: usize,
     pub text_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_lines: Option<TableLineSegments>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation_hint: Option<PageOrientationHint>,
 }
 
 /// Document-wide OCR summary after embedding `Tr 3` searchable Unicode layer.
@@ -144,7 +176,6 @@ pub struct OcrDocumentReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AddonId {
     OcrVietnamesePack,
-    InteractiveFormsV8,
 }
 
 /// Local installation state & integrity status of an optional add-on pack.
@@ -238,6 +269,8 @@ pub struct OfficeExportReport {
 pub enum AnnotationKind {
     Highlight,
     Underline,
+    Strikethrough,
+    Rectangle,
     StickyNote,
     FreeText,
 }
@@ -299,4 +332,73 @@ pub struct FormFillReport {
     pub output_path: String,
     pub fields_updated: usize,
     pub flattened: bool,
+}
+
+/// Existing or newly-created PDF annotation item for inspector & mutation IPC.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageAnnotationItem {
+    pub id: String,
+    pub page_index: u32,
+    pub kind: AnnotationKind,
+    pub rect: [f32; 4],
+    pub color_rgb: [u8; 3],
+    pub opacity: f32,
+    pub contents: String,
+    pub author: String,
+}
+
+/// Action applied to a PDF page annotation in a mutation request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnnotationAction {
+    Add,
+    Update,
+    Delete,
+}
+
+/// Mutation request for adding, updating, or deleting a PDF page annotation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnnotationMutationRequest {
+    pub action: AnnotationAction,
+    pub page_index: u32,
+    #[serde(default)]
+    pub annotation_id: Option<String>,
+    #[serde(default)]
+    pub spec: Option<AnnotationSpec>,
+}
+
+/// Extracted horizontal and vertical ruling segments in PDF user-space points.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TableLineSegments {
+    pub horizontal: Vec<PdfRect>,
+    pub vertical: Vec<PdfRect>,
+}
+
+/// Single cell inside a detected 2D table grid (supports merged `row_span`/`col_span`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TableCell {
+    pub row: u16,
+    pub col: u16,
+    pub row_span: u16,
+    pub col_span: u16,
+    pub rect: PdfRect,
+    pub text: String,
+}
+
+/// Extracted 2D table structure with lattice bounds and cell text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StructuredTable {
+    pub table_id: u16,
+    pub bounds: PdfRect,
+    pub rows: u16,
+    pub cols: u16,
+    pub cells: Vec<TableCell>,
+}
+
+/// Suggested orientation and skew correction hint for a scanned or rotated page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageOrientationHint {
+    pub page_index: u32,
+    pub suggested_rotate_deg: i16,
+    pub confidence: f32,
+    pub skew_deg: f32,
 }

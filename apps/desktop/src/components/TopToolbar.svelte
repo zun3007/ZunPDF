@@ -1,26 +1,13 @@
 <script lang="ts">
   import {
-    ArrowLeftRight,
-    BookOpen,
-    Columns2,
-    Maximize2,
-    PanelLeft,
-    Printer,
-    Redo2,
-    RotateCw,
-    Save,
-    Search,
-    Settings,
-    Sparkles,
-    Undo2,
-    Wrench,
-    ZoomIn,
-    ZoomOut,
+    ArrowLeftRight, BookOpen, ChevronDown, Columns2, Hand, Maximize2, PanelLeft, Printer,
+    Redo2, RotateCw, Save, SaveAll, Search, Settings, Sparkles, Undo2, Wrench, ZoomIn, ZoomOut,
   } from 'lucide-svelte';
   import { i18n } from '../i18n/index.svelte';
   import { menuPopover, rovingTabs } from '../lib/a11y';
   import { studio } from '../lib/store.svelte';
   import type { DocumentToolTab, OfficeLens } from '../lib/types';
+  import { resolveActiveSkewHint } from '../lib/viewport_controller';
   import { computeDocScalePct } from '../lib/viewport_nav';
   import AppearanceMenu from './AppearanceMenu.svelte';
 
@@ -32,19 +19,35 @@
     { id: 'sign', labelKey: 'lensSign' },
   ];
 
+  const ZOOM_PRESETS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
   let showAppearancePopover = $state(false);
   let showToolsPopover = $state(false);
+  let showZoomPopover = $state(false);
 
   const scalePct = $derived(
     studio.activeDoc
       ? computeDocScalePct(studio.activeDoc, studio.sideRailOpen, studio.activeLens)
       : 100,
   );
+  const skewHint = $derived(
+    studio.activeDoc ? resolveActiveSkewHint(studio.orientationHints, studio.activeDoc.currentPage) : null,
+  );
 
   function openToolsTab(tab: DocumentToolTab): void {
     showToolsPopover = false;
     studio.toolsModalTab = tab;
     studio.toolsModalOpen = true;
+  }
+
+  function applyZoomPreset(scale: number): void {
+    showZoomPopover = false;
+    if (scale === 1.0) {
+      studio.setActualZoom100();
+      studio.setZoom(1);
+      return;
+    }
+    if (studio.activeDoc) studio.activeDoc.viewMode = 'actual';
+    studio.setZoom(scale);
   }
 
   function lensPanelId(id: OfficeLens): string | undefined {
@@ -98,6 +101,7 @@
       type="button"
       class="palette-trigger"
       onclick={() => (studio.commandPaletteOpen = true)}
+      title={i18n.msg.commandPaletteTitle}
       aria-label={i18n.msg.commandPaletteTitle}
     >
       <Sparkles size={14} />
@@ -120,6 +124,15 @@
           {#if doc.isDirty}
             <span class="dirty-dot" aria-hidden="true"></span>
           {/if}
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={() => void studio.saveActiveDocAs()}
+          title={`${i18n.msg.saveCopyAsBtn} (Ctrl+Shift+S)`}
+          aria-label={`${i18n.msg.saveCopyAsBtn} (Ctrl+Shift+S)`}
+        >
+          <SaveAll size={15} />
         </button>
         <button
           type="button"
@@ -176,6 +189,29 @@
         >
           {scalePct}%
         </button>
+        <div class="tools-wrap">
+          <button
+            type="button"
+            class="icon-btn zoom-drop-btn"
+            class:pressed={showZoomPopover}
+            onclick={() => (showZoomPopover = !showZoomPopover)}
+            title={i18n.msg.zoomPresetsLabel}
+            aria-label={i18n.msg.zoomPresetsLabel}
+            aria-haspopup="menu"
+            aria-expanded={showZoomPopover}
+          >
+            <ChevronDown size={13} />
+          </button>
+          {#if showZoomPopover}
+            <div class="tools-popover zoom-popover" role="menu" use:menuPopover={{ onClose: () => (showZoomPopover = false) }}>
+              {#each ZOOM_PRESETS as zp (zp)}
+                <button type="button" role="menuitem" onclick={() => applyZoomPreset(zp)}>{Math.round(zp * 100)}%</button>
+              {/each}
+              <button type="button" role="menuitem" onclick={() => { showZoomPopover = false; studio.setViewMode('fit-width'); }}>{i18n.msg.viewFitWidth}</button>
+              <button type="button" role="menuitem" onclick={() => { showZoomPopover = false; studio.setViewMode('fit-page'); }}>{i18n.msg.viewFitPage}</button>
+            </div>
+          {/if}
+        </div>
         <button
           type="button"
           class="icon-btn"
@@ -188,40 +224,39 @@
       </div>
 
       <div class="view-mode-cluster" role="group" aria-label={i18n.msg.viewFitWidth}>
-        <button
-          type="button"
-          class="icon-btn"
-          class:pressed={doc.viewMode === 'fit-width'}
-          onclick={() => studio.setViewMode('fit-width')}
-          title={i18n.msg.viewFitWidth}
-          aria-label={i18n.msg.viewFitWidth}
-          aria-pressed={doc.viewMode === 'fit-width'}
-        >
+        <button type="button" class="icon-btn" class:pressed={doc.viewMode === 'fit-width'} onclick={() => studio.setViewMode('fit-width')} title={i18n.msg.viewFitWidth} aria-label={i18n.msg.viewFitWidth} aria-pressed={doc.viewMode === 'fit-width'}>
           <ArrowLeftRight size={14} />
         </button>
-        <button
-          type="button"
-          class="icon-btn"
-          class:pressed={doc.viewMode === 'fit-page'}
-          onclick={() => studio.setViewMode('fit-page')}
-          title={i18n.msg.viewFitPage}
-          aria-label={i18n.msg.viewFitPage}
-          aria-pressed={doc.viewMode === 'fit-page'}
-        >
+        <button type="button" class="icon-btn" class:pressed={doc.viewMode === 'fit-page'} onclick={() => studio.setViewMode('fit-page')} title={i18n.msg.viewFitPage} aria-label={i18n.msg.viewFitPage} aria-pressed={doc.viewMode === 'fit-page'}>
           <Maximize2 size={14} />
         </button>
-        <button
-          type="button"
-          class="icon-btn"
-          class:pressed={doc.viewMode === 'two-page'}
-          onclick={() => studio.setViewMode('two-page')}
-          title={i18n.msg.viewTwoPage}
-          aria-label={i18n.msg.viewTwoPage}
-          aria-pressed={doc.viewMode === 'two-page'}
-        >
+        <button type="button" class="icon-btn" class:pressed={doc.viewMode === 'two-page'} onclick={() => studio.setViewMode('two-page')} title={i18n.msg.viewTwoPage} aria-label={i18n.msg.viewTwoPage} aria-pressed={doc.viewMode === 'two-page'}>
           <BookOpen size={14} />
         </button>
       </div>
+
+      <button
+        type="button"
+        class="icon-btn secondary-tool-btn"
+        class:pressed={studio.handMode}
+        onclick={() => studio.toggleHandMode()}
+        title={i18n.msg.handPanTool}
+        aria-label={i18n.msg.handPanTool}
+        aria-pressed={studio.handMode}
+      >
+        <Hand size={15} />
+      </button>
+
+      {#if skewHint}
+        <button
+          type="button"
+          class="deskew-pill"
+          onclick={() => void studio.applyDocDeskew(doc.currentPage, skewHint.skew_deg)}
+          title={i18n.format(i18n.msg.deskewPageHint, { deg: Math.abs(skewHint.skew_deg).toFixed(1) })}
+        >
+          {i18n.msg.deskewPageBtn}
+        </button>
+      {/if}
 
       <button
         type="button"
@@ -261,34 +296,18 @@
 
         {#if showToolsPopover}
           <div class="tools-popover" role="menu" use:menuPopover={{ onClose: () => (showToolsPopover = false) }}>
-            <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.compressModalOpen = true; }}>
-              {i18n.msg.toolCompress}
-            </button>
-            <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.openCompareWorkspace(); }}>
-              {i18n.msg.toolCompare}
-            </button>
-            <button type="button" role="menuitem" onclick={() => openToolsTab('watermark')}>
-              {i18n.msg.toolWatermark}
-            </button>
-            <button type="button" role="menuitem" onclick={() => openToolsTab('numbers')}>
-              {i18n.msg.toolPageNumbers}
-            </button>
-            <button type="button" role="menuitem" onclick={() => openToolsTab('security')}>
-              {i18n.msg.toolSecurity}
-            </button>
-            <button type="button" role="menuitem" onclick={() => openToolsTab('images')}>
-              {i18n.msg.toolImagesToPdf}
-            </button>
-            <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.ocrModalOpen = true; }}>
-              {i18n.msg.ocrTitle}
-            </button>
-            <button type="button" role="menuitem" onclick={() => openToolsTab('export')}>
-              {i18n.msg.toolExportOffice}
-            </button>
+            <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; void studio.saveActiveDocAs(); }}>{i18n.msg.saveCopyAsBtn}</button>
+            <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.mergeModalOpen = true; }}>{i18n.msg.qaMerge}</button>
+            <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.compressModalOpen = true; }}>{i18n.msg.toolCompress}</button>
+            <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.openCompareWorkspace(); }}>{i18n.msg.toolCompare}</button>
+            <button type="button" role="menuitem" onclick={() => openToolsTab('watermark')}>{i18n.msg.toolWatermark}</button>
+            <button type="button" role="menuitem" onclick={() => openToolsTab('numbers')}>{i18n.msg.toolPageNumbers}</button>
+            <button type="button" role="menuitem" onclick={() => openToolsTab('security')}>{i18n.msg.toolSecurity}</button>
+            <button type="button" role="menuitem" onclick={() => openToolsTab('images')}>{i18n.msg.toolImagesToPdf}</button>
+            <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.ocrModalOpen = true; }}>{i18n.msg.ocrTitle}</button>
+            <button type="button" role="menuitem" onclick={() => openToolsTab('export')}>{i18n.msg.toolExportOffice}</button>
             {#if studio.aiEnabled}
-              <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.toggleAiDrawer(); }}>
-                {i18n.msg.aiTitle}
-              </button>
+              <button type="button" role="menuitem" onclick={() => { showToolsPopover = false; studio.toggleAiDrawer(); }}>{i18n.msg.aiTitle}</button>
             {/if}
           </div>
         {/if}
@@ -322,11 +341,11 @@
 <style>
   .toolbar {
     height: 48px; min-height: 48px; width: 100%; max-width: 100%; display: flex; align-items: center; justify-content: space-between;
-    gap: 8px; padding: 0 10px; background-color: var(--bg-chrome); border-bottom: 1px solid var(--border); box-sizing: border-box;
+    gap: 6px; padding: 0 8px; background-color: var(--bg-chrome); border-bottom: 1px solid var(--border); box-sizing: border-box;
   }
   .toolbar-left, .toolbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
   .brand-chip { display: inline-flex; align-items: center; padding: 0 8px; height: 32px; color: var(--accent); font-size: 13.5px; font-weight: 700; }
-  .toolbar-center { flex: 1 1 140px; min-width: 120px; max-width: 240px; display: flex; justify-content: center; }
+  .toolbar-center { flex: 1 1 110px; min-width: 96px; max-width: 220px; display: flex; justify-content: center; }
   .lens-group { display: inline-flex; align-items: center; padding: 2px; border-radius: 8px; background-color: var(--bg-desk); border: 1px solid var(--border); gap: 8px; }
   .lens-tab {
     height: 28px; padding: 0 10px; border: 1px solid transparent; border-radius: 6px; background: transparent;
@@ -357,24 +376,28 @@
   .edit-cluster, .zoom-cluster, .view-mode-cluster {
     display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--border); border-radius: 8px; background-color: var(--bg-desk); padding: 2px;
   }
-  .zoom-readout { min-width: 40px; height: 26px; padding: 0 2px; border: none; background: transparent; color: var(--ink); font-size: 12px; font-weight: 500; cursor: pointer; }
+  .zoom-readout { min-width: 34px; height: 26px; padding: 0 2px; border: none; background: transparent; color: var(--ink); font-size: 12px; font-weight: 500; cursor: pointer; }
   .primary-cta {
     height: 30px; padding: 0 10px; border: none; border-radius: 8px; background-color: var(--accent); color: var(--accent-ink);
     font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap;
   }
   .primary-cta:hover { background-color: var(--accent-hover); }
-  .tools-wrap { position: relative; }
+  .tools-wrap { position: relative; display: inline-flex; align-items: center; }
   .tools-popover {
     position: absolute; top: calc(100% + 6px); right: 0; width: 204px; padding: 6px; border-radius: 10px;
     border: 1px solid var(--border); background-color: var(--bg-chrome); box-shadow: var(--shadow-float); z-index: 40; display: flex; flex-direction: column; gap: 2px;
   }
   .tools-popover button { height: 32px; padding: 0 10px; border: none; border-radius: 6px; background: transparent; color: var(--ink); font-size: 12.5px; text-align: left; cursor: pointer; }
   .tools-popover button:hover, .tools-popover button:focus-visible { background-color: var(--accent-soft); color: var(--accent); outline: 2px solid var(--accent); outline-offset: -2px; }
+  .zoom-drop-btn { width: 24px; min-width: 24px; }
+  .zoom-popover { width: 152px; }
+  .deskew-pill { height: 28px; padding: 0 9px; border: 1px solid var(--accent); border-radius: 7px; background: var(--accent-soft); color: var(--accent); font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
   @media (max-width: 1380px) {
-    .toolbar-center { max-width: 156px; }
-    .primary-cta span, .find-btn span { display: none; }
-    .lens-tab { padding: 0 7px; font-size: 12px; }
+    .toolbar-center { flex: 0 0 auto; max-width: 40px; min-width: 34px; }
+    .palette-label, .find-btn span, .deskew-pill { display: none; }
+    .lens-tab { padding: 0 6px; font-size: 12px; }
   }
+  @media (max-width: 1200px) { .primary-cta span { display: none; } }
   @media (max-width: 960px) { .view-mode-cluster { display: none; } }
   @media (max-width: 820px) {
     .toolbar { padding: 0 8px; }

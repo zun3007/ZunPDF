@@ -4,15 +4,22 @@ mod commands;
 mod commands_edit;
 mod commands_office;
 mod commands_phase3;
+mod commands_stage;
+mod ocr_cache;
+mod ocr_scheduler;
 mod state;
 mod tray;
+#[cfg(test)]
+mod wave5_tests;
 mod win_default_app;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
+use crate::ocr_scheduler::OcrScheduler;
 use crate::state::AppState;
 use crate::tray::{setup_tray, show_and_focus_main};
 
@@ -50,6 +57,7 @@ fn handle_window_event(window: &tauri::Window, event: &WindowEvent) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_tauri_app(app_state: AppState) -> tauri::Result<tauri::App> {
     tauri::Builder::default()
         // MUST be registered FIRST so Explorer double-clicks route cleanly into the running tab bar.
@@ -125,8 +133,35 @@ fn build_tauri_app(app_state: AppState) -> tauri::Result<tauri::App> {
             commands_edit::export_staged_organize_cmd,
             commands_edit::export_staged_forms_cmd,
             commands_edit::save_document_cmd,
+            commands_stage::stage_watermark_cmd,
+            commands_stage::stage_page_numbers_cmd,
+            commands_stage::stage_redactions_cmd,
+            commands_stage::stage_compress_cmd,
+            commands_stage::stage_protect_pdf_cmd,
+            commands_stage::stage_unlock_pdf_cmd,
+            commands_stage::stage_deskew_page_cmd,
+            commands_stage::list_page_annotations_cmd,
+            commands_stage::mutate_annotation_cmd,
+            commands_stage::extract_attachment_cmd,
+            commands_stage::list_system_fonts_cmd,
+            commands_stage::render_preview_png_cmd,
+            commands_stage::render_page_preview_data_url_cmd,
+            commands_stage::sync_doc_wal_cmd,
+            commands_stage::restore_doc_wal_cmd,
+            commands_stage::discard_doc_wal_cmd,
+            commands_stage::list_wal_recoveries_cmd,
+            commands_stage::is_default_pdf_handler_cmd,
+            commands_stage::open_default_pdf_picker_cmd,
+            commands_stage::schedule_live_auto_ocr_cmd,
+            commands_stage::reprioritize_ocr_cmd,
+            commands_stage::cancel_doc_ocr_cmd,
+            commands_stage::ensure_ocr_pack_cmd,
+            commands_stage::get_ocr_cache_stats_cmd,
+            commands_stage::clear_ocr_cache_cmd,
         ])
         .setup(|app| {
+            let local_data = app.path().app_local_data_dir().ok();
+            app.manage(Arc::new(OcrScheduler::new(local_data.as_deref())));
             std::thread::spawn(|| {
                 let _ = win_default_app::register_current_exe();
             });
@@ -320,6 +355,9 @@ mod tests {
                 text: "Xoay 90".to_string(),
                 bbox_pt: [100.0, 100.0, 114.0, 320.0],
                 confidence: 0.95,
+                angle_deg: 0.0,
+                tight_bbox_pt: None,
+                word_boxes_pt: Vec::new(),
             },
             &rgba,
             tx90,

@@ -166,6 +166,18 @@ pub struct TextSpan {
     pub angle_deg: f32,
     #[serde(default)]
     pub char_boxes: Vec<PdfRect>,
+    #[serde(default)]
+    pub block_id: u32,
+    #[serde(default)]
+    pub column_id: u16,
+    #[serde(default)]
+    pub table_id: Option<u16>,
+    #[serde(default)]
+    pub cell_row: Option<u16>,
+    #[serde(default)]
+    pub cell_col: Option<u16>,
+    #[serde(default)]
+    pub cell_rect: Option<PdfRect>,
 }
 
 /// Full-text search hit with context snippet and PDF-point bounding boxes.
@@ -204,6 +216,15 @@ pub enum PrintPageSubset {
     Even,
 }
 
+/// Duplex feeding mode when printing multi-page jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PrintDuplexMode {
+    #[default]
+    Simplex,
+    LongEdge,
+    ShortEdge,
+}
+
 /// Print job settings shared by Desktop Print Dialog and `zunpdf-cli print`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrintOptions {
@@ -216,6 +237,8 @@ pub struct PrintOptions {
     pub scale: PrintScaleMode,
     pub n_up: PrintNUp,
     pub booklet: bool,
+    #[serde(default)]
+    pub duplex: PrintDuplexMode,
 }
 
 impl Default for PrintOptions {
@@ -230,6 +253,7 @@ impl Default for PrintOptions {
             scale: PrintScaleMode::FitToPage,
             n_up: PrintNUp::One,
             booklet: false,
+            duplex: PrintDuplexMode::Simplex,
         }
     }
 }

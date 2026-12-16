@@ -20,6 +20,33 @@ export interface DocTextSelection {
   end: DocTextPoint;
 }
 
+export interface TableGridSelection {
+  pageIndex: number;
+  tableId: number;
+  r0: number;
+  r1: number;
+  c0: number;
+  c1: number;
+  cellRects: PdfRect[];
+  tsv: string;
+  text: string;
+  unionRect: PdfRect;
+}
+
+export interface MarqueeSelection {
+  pageIndex: number;
+  rect: PdfRect;
+  lineRects: PdfRect[];
+  text: string;
+}
+
+export interface DocSelectionPageRectItem {
+  pageIndex: number;
+  text: string;
+  rect: PdfRect;
+  lineRects: PdfRect[];
+}
+
 const WORD_CHAR_RE = /[\p{L}\p{N}]/u;
 
 export function clientToPdfPoint(
@@ -93,11 +120,15 @@ function findBestSpanIndex(spans: TextSpan[], x: number, y: number): number {
   let bestIdx = 0;
   let bestScore = Number.POSITIVE_INFINITY;
   for (let i = 0; i < spans.length; i += 1) {
-    const r = spans[i].rect;
+    const s = spans[i];
+    const r = s.rect;
+    const vertical = Math.abs((s.angle_deg || 0) % 180) > 45;
     const dx = Math.max(0, r.left - x, x - r.right);
-    const rawDy = Math.max(0, r.bottom - y, y - r.top);
-    const dy = rawDy <= 1.5 ? 0 : rawDy;
-    const score = dy * 16 + dx;
+    const dy = Math.max(0, r.bottom - y, y - r.top);
+    const along = vertical ? dy : dx;
+    const rawCross = vertical ? dx : dy;
+    const cross = rawCross <= 1.5 ? 0 : rawCross;
+    const score = cross * 16 + along;
     if (score < bestScore) {
       bestScore = score;
       bestIdx = i;
@@ -179,21 +210,19 @@ export function wordRangeAt(spans: TextSpan[], point: TextPoint): TextSelectionR
 export function lineRangeAt(spans: TextSpan[], point: TextPoint): TextSelectionRange | null {
   const ref = spans[point.spanIdx];
   if (!ref) return null;
-  const refMidY = (ref.rect.bottom + ref.rect.top) * 0.5;
-  const tol = Math.max(4, (ref.rect.top - ref.rect.bottom) * 0.55);
+  const vertical = Math.abs((ref.angle_deg || 0) % 180) > 45;
+  const crossMid = (r: PdfRect) => (vertical ? (r.left + r.right) * 0.5 : (r.bottom + r.top) * 0.5);
+  const refCross = crossMid(ref.rect);
+  const tol = Math.max(4, (vertical ? ref.rect.right - ref.rect.left : ref.rect.top - ref.rect.bottom) * 0.55);
 
   let firstIdx = point.spanIdx;
   while (firstIdx > 0) {
-    const prev = spans[firstIdx - 1].rect;
-    const prevMidY = (prev.bottom + prev.top) * 0.5;
-    if (Math.abs(prevMidY - refMidY) > tol) break;
+    if (Math.abs(crossMid(spans[firstIdx - 1].rect) - refCross) > tol) break;
     firstIdx -= 1;
   }
   let lastIdx = point.spanIdx;
   while (lastIdx + 1 < spans.length) {
-    const next = spans[lastIdx + 1].rect;
-    const nextMidY = (next.bottom + next.top) * 0.5;
-    if (Math.abs(nextMidY - refMidY) > tol) break;
+    if (Math.abs(crossMid(spans[lastIdx + 1].rect) - refCross) > tol) break;
     lastIdx += 1;
   }
   return {
@@ -228,13 +257,14 @@ export function extractSelectedText(spans: TextSpan[], range: TextSelectionRange
     if (!segment) continue;
 
     if (prevRect) {
-      const prevMidY = (prevRect.bottom + prevRect.top) * 0.5;
-      const curMidY = (span.rect.bottom + span.rect.top) * 0.5;
-      const lineH = Math.max(4, span.rect.top - span.rect.bottom);
-      if (Math.abs(prevMidY - curMidY) > lineH * 0.55) {
+      const vertical = Math.abs((span.angle_deg || 0) % 180) > 45;
+      const prevCross = vertical ? (prevRect.left + prevRect.right) * 0.5 : (prevRect.bottom + prevRect.top) * 0.5;
+      const curCross = vertical ? (span.rect.left + span.rect.right) * 0.5 : (span.rect.bottom + span.rect.top) * 0.5;
+      const lineH = Math.max(4, vertical ? span.rect.right - span.rect.left : span.rect.top - span.rect.bottom);
+      if (Math.abs(prevCross - curCross) > lineH * 0.55) {
         parts.push('\n');
       } else {
-        const gap = span.rect.left - prevRect.right;
+        const gap = vertical ? Math.abs(span.rect.bottom - prevRect.top) : span.rect.left - prevRect.right;
         const needsSpace =
           gap > Math.max(1.2, (span.font_size_pt || 12) * 0.18) &&
           !/\s$/.test(prevText) &&
@@ -260,7 +290,7 @@ function unionRectPair(a: PdfRect, b: PdfRect): PdfRect {
 
 export function computeSelectionRects(spans: TextSpan[], range: TextSelectionRange): PdfRect[] {
   const norm = normalizeRange(range);
-  const rawRects: PdfRect[] = [];
+  const rawRects: Array<{ rect: PdfRect; span: TextSpan }> = [];
 
   for (let sIdx = norm.start.spanIdx; sIdx <= norm.end.spanIdx; sIdx += 1) {
     const span = spans[sIdx];
@@ -274,26 +304,37 @@ export function computeSelectionRects(spans: TextSpan[], range: TextSelectionRan
     for (let i = lo + 1; i < hi; i += 1) {
       merged = unionRectPair(merged, boxes[i]);
     }
-    rawRects.push(merged);
+    rawRects.push({ rect: merged, span });
   }
 
   const lineRects: PdfRect[] = [];
-  for (const r of rawRects) {
+  let prevSpan: TextSpan | null = null;
+  for (const item of rawRects) {
+    const r = item.rect;
     const prev = lineRects[lineRects.length - 1];
-    if (!prev) {
+    if (!prev || !prevSpan) {
       lineRects.push(r);
+      prevSpan = item.span;
       continue;
     }
-    const prevMidY = (prev.bottom + prev.top) * 0.5;
-    const curMidY = (r.bottom + r.top) * 0.5;
-    const lineH = Math.max(4, prev.top - prev.bottom, r.top - r.bottom);
-    const sameLine = Math.abs(prevMidY - curMidY) <= lineH * 0.5;
-    const hGap = Math.max(0, r.left - prev.right, prev.left - r.right);
-    if (sameLine && hGap <= Math.max(8, lineH * 0.85)) {
+    const vertical = Math.abs((item.span.angle_deg || 0) % 180) > 45;
+    const prevCross = vertical ? (prev.left + prev.right) * 0.5 : (prev.bottom + prev.top) * 0.5;
+    const curCross = vertical ? (r.left + r.right) * 0.5 : (r.bottom + r.top) * 0.5;
+    const lineH = Math.max(4, vertical ? Math.max(prev.right - prev.left, r.right - r.left) : Math.max(prev.top - prev.bottom, r.top - r.bottom));
+    const sameLine = Math.abs(prevCross - curCross) <= lineH * 0.45;
+    const sameGroup =
+      (prevSpan.column_id ?? 0) === (item.span.column_id ?? 0) &&
+      (prevSpan.table_id ?? null) === (item.span.table_id ?? null) &&
+      (prevSpan.cell_col ?? null) === (item.span.cell_col ?? null);
+    const alongGap = vertical
+      ? Math.max(0, r.bottom - prev.top, prev.bottom - r.top)
+      : Math.max(0, r.left - prev.right, prev.left - r.right);
+    if (sameLine && sameGroup && alongGap <= Math.max(8, lineH * 0.85)) {
       lineRects[lineRects.length - 1] = unionRectPair(prev, r);
     } else {
       lineRects.push(r);
     }
+    prevSpan = item.span;
   }
   return lineRects;
 }
@@ -361,16 +402,17 @@ export function extractMultiPageText(
 export function collectDocSelectionPageRects(
   sel: DocTextSelection,
   getSpans: (pageIndex: number) => TextSpan[],
-): Array<{ pageIndex: number; text: string; rect: PdfRect }> {
+): DocSelectionPageRectItem[] {
   const norm = normalizeDocSelection(sel);
-  const out: Array<{ pageIndex: number; text: string; rect: PdfRect }> = [];
+  const out: DocSelectionPageRectItem[] = [];
   for (let p = norm.start.pageIndex; p <= norm.end.pageIndex; p += 1) {
     const spans = getSpans(p);
     const range = sliceRangeForPage(norm, p, spans);
     if (!range) continue;
     const text = extractSelectedText(spans, range).trim();
-    const rect = computeSelectionUnionRect(computeSelectionRects(spans, range));
-    if (text && rect) out.push({ pageIndex: p, text, rect });
+    const lineRects = computeSelectionRects(spans, range);
+    const rect = computeSelectionUnionRect(lineRects);
+    if (text && rect) out.push({ pageIndex: p, text, rect, lineRects });
   }
   return out;
 }
@@ -382,7 +424,7 @@ export function summarizeDocSelection(
   text: string;
   pageIndex: number | null;
   rect: PdfRect | undefined;
-  pageRects: Array<{ pageIndex: number; text: string; rect: PdfRect }>;
+  pageRects: DocSelectionPageRectItem[];
 } {
   if (!sel || isEmptyDocSelection(sel)) {
     return { text: '', pageIndex: null, rect: undefined, pageRects: [] };
@@ -403,6 +445,19 @@ export function hitTestViewportPagePoint(
   doc: Pick<DocumentTabState, 'docId' | 'versionBump' | 'metrics' | 'viewRotation'>,
   spansCache: Record<string, TextSpan[]>,
 ): DocTextPoint | null {
+  const hit = resolveViewportPdfPoint(viewportEl, clientX, clientY, doc, spansCache);
+  if (!hit) return null;
+  const pt = hitTestTextPoint(hit.spans, hit.pdfPt);
+  return pt ? { pageIndex: hit.pageIndex, spanIdx: pt.spanIdx, charIdx: pt.charIdx } : null;
+}
+
+export function resolveViewportPdfPoint(
+  viewportEl: HTMLElement,
+  clientX: number,
+  clientY: number,
+  doc: Pick<DocumentTabState, 'docId' | 'versionBump' | 'metrics' | 'viewRotation'>,
+  spansCache: Record<string, TextSpan[]>,
+): { pageIndex: number; pdfPt: { x: number; y: number }; spans: TextSpan[] } | null {
   const sheets = viewportEl.querySelectorAll<HTMLElement>('.paper-sheet[data-page-index]');
   let bestSheet: HTMLElement | null = null;
   let bestPageIdx = -1;
@@ -427,6 +482,223 @@ export function hitTestViewportPagePoint(
   const box = effectiveBox(metric);
   const totalRot = (nativeRotationDeg(metric.rotation) + doc.viewRotation) % 360;
   const pdfPt = clientToPdfPoint(clientX, clientY, bestSheet.getBoundingClientRect(), box, totalRot);
+  return { pageIndex: bestPageIdx, pdfPt, spans };
+}
+
+function hitTestSubsetIndices(spans: TextSpan[], indices: number[], pdfPt: { x: number; y: number }): TextPoint | null {
+  if (indices.length === 0) return null;
+  const sub = indices.map((i) => spans[i]);
+  const pt = hitTestTextPoint(sub, pdfPt);
+  return pt ? { spanIdx: indices[pt.spanIdx], charIdx: pt.charIdx } : null;
+}
+
+function rectPaddingDistance(r: PdfRect, x: number, y: number): { dx: number; dy: number } {
+  return {
+    dx: Math.max(0, r.left - x, x - r.right),
+    dy: Math.max(0, r.bottom - y, y - r.top),
+  };
+}
+
+export function hitTestConstrainedDragPoint(
+  spans: TextSpan[],
+  pdfPt: { x: number; y: number },
+  anchorSpanIdx: number,
+  ctrlKey: boolean,
+): { mode: 'flow'; point: TextPoint } | { mode: 'table-grid'; targetSpanIdx: number } | null {
+  const anchor = spans[anchorSpanIdx];
+  if (!anchor) return null;
+
+  if (anchor.table_id != null && anchor.cell_row != null && anchor.cell_col != null) {
+    const cellIndices: number[] = [];
+    const tableIndices: number[] = [];
+    let cellBounds = anchor.cell_rect ?? anchor.rect;
+    let tableBounds = cellBounds;
+    for (let i = 0; i < spans.length; i += 1) {
+      const s = spans[i];
+      if (s.table_id === anchor.table_id) {
+        tableIndices.push(i);
+        tableBounds = unionRectPair(tableBounds, s.cell_rect ?? s.rect);
+        if (s.cell_row === anchor.cell_row && s.cell_col === anchor.cell_col) {
+          cellIndices.push(i);
+          cellBounds = unionRectPair(cellBounds, s.cell_rect ?? s.rect);
+        }
+      }
+    }
+    const tDist = rectPaddingDistance(tableBounds, pdfPt.x, pdfPt.y);
+    if (tDist.dx > 18 || tDist.dy > 14) {
+      const pt = hitTestTextPoint(spans, pdfPt);
+      return pt ? { mode: 'flow', point: pt } : null;
+    }
+    const { dx, dy } = rectPaddingDistance(cellBounds, pdfPt.x, pdfPt.y);
+    if (!ctrlKey && dx <= 14 && dy <= 10) {
+      const pt = hitTestSubsetIndices(spans, cellIndices, pdfPt);
+      return pt ? { mode: 'flow', point: pt } : null;
+    }
+    const tblHit = hitTestSubsetIndices(spans, tableIndices, pdfPt);
+    if (tblHit) {
+      const target = spans[tblHit.spanIdx];
+      if (ctrlKey || target.cell_row !== anchor.cell_row || target.cell_col !== anchor.cell_col) {
+        return { mode: 'table-grid', targetSpanIdx: tblHit.spanIdx };
+      }
+      return { mode: 'flow', point: tblHit };
+    }
+    const fallback = hitTestSubsetIndices(spans, cellIndices, pdfPt);
+    return fallback ? { mode: 'flow', point: fallback } : null;
+  }
+
+  if (!ctrlKey && anchor.column_id != null) {
+    const colIndices: number[] = [];
+    let colMinX = anchor.rect.left;
+    let colMaxX = anchor.rect.right;
+    for (let i = 0; i < spans.length; i += 1) {
+      const s = spans[i];
+      if (s.table_id == null && s.column_id === anchor.column_id) {
+        colIndices.push(i);
+        colMinX = Math.min(colMinX, s.rect.left);
+        colMaxX = Math.max(colMaxX, s.rect.right);
+      }
+    }
+    if (colIndices.length > 0 && pdfPt.x >= colMinX - 24 && pdfPt.x <= colMaxX + 24) {
+      const pt = hitTestSubsetIndices(spans, colIndices, pdfPt);
+      if (pt) return { mode: 'flow', point: pt };
+    }
+  }
+
   const pt = hitTestTextPoint(spans, pdfPt);
-  return pt ? { pageIndex: bestPageIdx, spanIdx: pt.spanIdx, charIdx: pt.charIdx } : null;
+  return pt ? { mode: 'flow', point: pt } : null;
+}
+
+function quoteTsvCell(value: string): string {
+  const cleaned = value.replace(/\s+/g, ' ').trim();
+  if (/[\t\n\r"]/.test(cleaned)) {
+    return `"${cleaned.replace(/"/g, '""')}"`;
+  }
+  return cleaned;
+}
+
+export function buildTableGridSelection(
+  spans: TextSpan[],
+  pageIndex: number,
+  anchorSpanIdx: number,
+  targetSpanIdx: number,
+): TableGridSelection | null {
+  const a = spans[anchorSpanIdx];
+  const b = spans[targetSpanIdx];
+  if (!a || !b || a.table_id == null || a.table_id !== b.table_id) return null;
+  if (a.cell_row == null || a.cell_col == null || b.cell_row == null || b.cell_col == null) return null;
+  const r0 = Math.min(a.cell_row, b.cell_row);
+  const r1 = Math.max(a.cell_row, b.cell_row);
+  const c0 = Math.min(a.cell_col, b.cell_col);
+  const c1 = Math.max(a.cell_col, b.cell_col);
+
+  const cellText = new Map<string, string[]>();
+  const cellBox = new Map<string, PdfRect>();
+  for (const s of spans) {
+    if (s.table_id !== a.table_id || s.cell_row == null || s.cell_col == null) continue;
+    if (s.cell_row < r0 || s.cell_row > r1 || s.cell_col < c0 || s.cell_col > c1) continue;
+    const key = `${s.cell_row}:${s.cell_col}`;
+    const arr = cellText.get(key) ?? [];
+    if (s.text.trim()) arr.push(s.text.trim());
+    cellText.set(key, arr);
+    const box = s.cell_rect ?? s.rect;
+    const prev = cellBox.get(key);
+    cellBox.set(key, prev ? unionRectPair(prev, box) : box);
+  }
+
+  const rowsOut: string[] = [];
+  for (let r = r0; r <= r1; r += 1) {
+    const colsOut: string[] = [];
+    for (let c = c0; c <= c1; c += 1) {
+      colsOut.push(quoteTsvCell((cellText.get(`${r}:${c}`) ?? []).join(' ')));
+    }
+    rowsOut.push(colsOut.join('\t'));
+  }
+  const cellRects = Array.from(cellBox.values());
+  const unionRect = computeSelectionUnionRect(cellRects);
+  if (!unionRect) return null;
+  const tsv = rowsOut.join('\n');
+  return { pageIndex, tableId: a.table_id, r0, r1, c0, c1, cellRects, tsv, text: tsv, unionRect };
+}
+
+function rectsIntersect(a: PdfRect, b: PdfRect): boolean {
+  return a.left <= b.right && a.right >= b.left && a.bottom <= b.top && a.top >= b.bottom;
+}
+
+function marqueeScreenPos(r: PdfRect, totalRot: number): { sx0: number; sx1: number; sy: number; h: number } {
+  const cx = (r.left + r.right) * 0.5;
+  const cy = (r.bottom + r.top) * 0.5;
+  if (totalRot === 90) return { sx0: r.bottom, sx1: r.top, sy: cx, h: Math.max(4, r.right - r.left) };
+  if (totalRot === 180) return { sx0: -r.right, sx1: -r.left, sy: cy, h: Math.max(4, r.top - r.bottom) };
+  if (totalRot === 270) return { sx0: -r.top, sx1: -r.bottom, sy: -cx, h: Math.max(4, r.right - r.left) };
+  return { sx0: r.left, sx1: r.right, sy: -cy, h: Math.max(4, r.top - r.bottom) };
+}
+
+export function collectMarqueeSelection(
+  spans: TextSpan[],
+  pageIndex: number,
+  marqueeRect: PdfRect,
+  totalRot = 0,
+): MarqueeSelection | null {
+  const hits: Array<{ rect: PdfRect; text: string; span: TextSpan }> = [];
+  for (const span of spans) {
+    if (!rectsIntersect(span.rect, marqueeRect)) continue;
+    const chars = Array.from(span.text);
+    const boxes = spanCharBoxes(span);
+    let keptText = '';
+    let keptRect: PdfRect | null = null;
+    for (let i = 0; i < chars.length; i += 1) {
+      const b = boxes[i] ?? span.rect;
+      if (rectsIntersect(b, marqueeRect)) {
+        keptText += chars[i];
+        keptRect = keptRect ? unionRectPair(keptRect, b) : b;
+      }
+    }
+    if (keptText.trim() && keptRect) {
+      hits.push({ rect: keptRect, text: keptText, span });
+    }
+  }
+  if (hits.length === 0) return null;
+  hits.sort((u, v) => {
+    const a = marqueeScreenPos(u.rect, totalRot);
+    const b = marqueeScreenPos(v.rect, totalRot);
+    if (Math.abs(a.sy - b.sy) > 4) return a.sy - b.sy;
+    return a.sx0 - b.sx0;
+  });
+  const lineRects: PdfRect[] = [];
+  const textParts: string[] = [];
+  let prev: { rect: PdfRect; text: string } | null = null;
+  for (const item of hits) {
+    if (!prev) {
+      lineRects.push(item.rect);
+      textParts.push(item.text);
+      prev = item;
+      continue;
+    }
+    const pPos = marqueeScreenPos(prev.rect, totalRot);
+    const cPos = marqueeScreenPos(item.rect, totalRot);
+    const lineH = Math.max(4, cPos.h);
+    if (Math.abs(pPos.sy - cPos.sy) > lineH * 0.5) {
+      lineRects.push(item.rect);
+      textParts.push('\n', item.text);
+    } else {
+      const gap = cPos.sx0 - pPos.sx1;
+      if (gap > Math.max(1.2, (item.span.font_size_pt || 12) * 0.18) && !/\s$/.test(prev.text) && !/^\s/.test(item.text)) {
+        textParts.push(' ');
+      }
+      const last = lineRects[lineRects.length - 1];
+      if (gap <= Math.max(12, lineH)) {
+        lineRects[lineRects.length - 1] = unionRectPair(last, item.rect);
+      } else {
+        lineRects.push(item.rect);
+      }
+      textParts.push(item.text);
+    }
+    prev = item;
+  }
+  return {
+    pageIndex,
+    rect: computeSelectionUnionRect(lineRects) ?? marqueeRect,
+    lineRects,
+    text: textParts.join('').trim(),
+  };
 }

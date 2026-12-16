@@ -1,8 +1,6 @@
 //! Live network smoke test (ignored by default for offline CI) verifying `addons-v1`
 //! 302 redirect handling, SHA-256 verification, and `OcrRuntimeSession::load()` compatibility.
 
-use std::path::PathBuf;
-
 use image::{DynamicImage, Rgba, RgbaImage};
 use zunpdf_core::{AddonId, PdfRect};
 use zunpdf_ocr::{OcrRuntimeSession, TileWindow, install_addon_from_manifest};
@@ -18,15 +16,6 @@ fn live_addons_v1_download_and_onnx_session_boot() {
     unsafe {
         std::env::set_var("ZUNPDF_ADDONS_DIR", &temp_root);
     }
-
-    let v8 = install_addon_from_manifest(AddonId::InteractiveFormsV8, "")
-        .expect("install default InteractiveFormsV8 pack");
-    assert!(
-        v8.installed,
-        "V8 pack missing files: {:?}",
-        v8.missing_files
-    );
-    assert!(PathBuf::from(&v8.install_dir).join("pdfium.dll").is_file());
 
     let ocr = install_addon_from_manifest(AddonId::OcrVietnamesePack, "")
         .expect("install default OcrVietnamesePack pack");

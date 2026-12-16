@@ -1,16 +1,22 @@
 //! Unicode-normalized Vietnamese full-text search, `AcroForm` `/V` indexing, and clickable links.
 
+use std::collections::HashMap;
+
 use pdfium_render::prelude::*;
 use unicode_normalization::UnicodeNormalization;
 use zunpdf_core::{
-    PdfLinkRegion, PdfRect, SearchDocumentResponse, SearchMatch, SearchOptions, ZunError, ZunResult,
+    OcrTextBlock, PdfLinkRegion, PdfRect, SearchDocumentResponse, SearchMatch, SearchOptions,
+    TableLineSegments, ZunError, ZunResult,
 };
 
 use crate::legacy_vn::{
     LegacyVnEncoding, decode_tcvn3_char, decode_vni_standalone, detect_legacy_vn_font,
-    try_combine_vni_pair, unicode_to_legacy_byte,
+    try_combine_vni_pair,
 };
-use crate::text::{char_effective_rect, to_core_rect, union_rects};
+use crate::text::{
+    char_effective_rect, is_vni_combinable_base, merge_live_ocr_spans, to_core_rect, union_rects,
+};
+use crate::vector_rules::extract_page_ruling_lines;
 
 /// Per-page character extraction and encoding diagnostics returned alongside search hits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -137,29 +143,6 @@ fn fold_query_tokens(query: &str, options: &SearchOptions) -> Vec<char> {
     folded
 }
 
-fn is_vni_combinable_base(ch: char) -> bool {
-    matches!(
-        unicode_to_legacy_byte(ch),
-        Some(
-            b'A' | b'a'
-                | b'E'
-                | b'e'
-                | b'I'
-                | b'i'
-                | b'O'
-                | b'o'
-                | 0xD4
-                | 0xF4
-                | b'U'
-                | b'u'
-                | 0xD6
-                | 0xF6
-                | b'Y'
-                | b'y'
-        )
-    )
-}
-
 fn push_vni_char(
     raw: &mut Vec<RawIndexedChar>,
     pending_vni_base: &mut Option<char>,
@@ -231,7 +214,41 @@ fn push_raw_text_char(
     }
 }
 
-fn extract_raw_page_chars(page: &PdfPage<'_>) -> ZunResult<(Vec<RawIndexedChar>, SearchPageStats)> {
+fn append_live_ocr_chars(
+    page: &PdfPage<'_>,
+    ocr_blocks: &[OcrTextBlock],
+    table_lines: Option<&TableLineSegments>,
+    raw: &mut Vec<RawIndexedChar>,
+    stats: &mut SearchPageStats,
+) {
+    let owned_lines;
+    let lines = if let Some(l) = table_lines {
+        l
+    } else {
+        owned_lines = extract_page_ruling_lines(page);
+        &owned_lines
+    };
+    let ordered = merge_live_ocr_spans(Vec::new(), ocr_blocks, Some(lines), None);
+    for span in ordered {
+        if !raw.is_empty() {
+            raw.push(RawIndexedChar {
+                ch: ' ',
+                rect: None,
+            });
+        }
+        for (idx, ch) in span.text.chars().enumerate() {
+            let rect = span.char_boxes.get(idx).copied().or(Some(span.rect));
+            raw.push(RawIndexedChar { ch, rect });
+            stats.total_chars += 1;
+        }
+    }
+}
+
+fn extract_raw_page_chars(
+    page: &PdfPage<'_>,
+    ocr_blocks: Option<&[OcrTextBlock]>,
+    table_lines: Option<&TableLineSegments>,
+) -> ZunResult<(Vec<RawIndexedChar>, SearchPageStats)> {
     let text_page = page
         .text()
         .map_err(|err| ZunError::PdfOpen(format!("Text load failure: {err}")))?;
@@ -241,6 +258,16 @@ fn extract_raw_page_chars(page: &PdfPage<'_>) -> ZunResult<(Vec<RawIndexedChar>,
 
     for ch in text_page.chars().iter() {
         push_raw_text_char(&mut raw, &mut pending_vni_base, &ch, &mut stats);
+    }
+
+    let has_native_text = raw.iter().any(|r| !r.ch.is_whitespace());
+    if !has_native_text
+        && let Some(blocks) = ocr_blocks
+        && !blocks.is_empty()
+    {
+        raw.clear();
+        stats.total_chars = 0;
+        append_live_ocr_chars(page, blocks, table_lines, &mut raw, &mut stats);
     }
 
     append_acroform_widget_values(page, &mut raw);
@@ -465,7 +492,19 @@ pub fn search_page_unicode(
     query: &str,
     options: &SearchOptions,
 ) -> ZunResult<(Vec<SearchMatch>, SearchPageStats)> {
-    let (raw, stats) = extract_raw_page_chars(page)?;
+    search_page_unicode_with_ocr(page, page_index, query, options, None, None)
+}
+
+/// Search a single PDF page including cached live OCR blocks ordered via `table_lattice` + `xy_cut` when native text is empty.
+pub fn search_page_unicode_with_ocr(
+    page: &PdfPage<'_>,
+    page_index: u32,
+    query: &str,
+    options: &SearchOptions,
+    ocr_blocks: Option<&[OcrTextBlock]>,
+    table_lines: Option<&TableLineSegments>,
+) -> ZunResult<(Vec<SearchMatch>, SearchPageStats)> {
+    let (raw, stats) = extract_raw_page_chars(page, ocr_blocks, table_lines)?;
     let query_tokens = fold_query_tokens(query, options);
     if query_tokens.is_empty() || options.max_matches == 0 {
         return Ok((Vec::new(), stats));
@@ -487,6 +526,19 @@ pub fn search_document_unicode(
     doc: &PdfDocument<'_>,
     query: &str,
     options: &SearchOptions,
+) -> ZunResult<SearchDocumentResponse> {
+    let empty_ocr = HashMap::new();
+    let empty_lines = HashMap::new();
+    search_document_unicode_with_ocr(doc, query, options, &empty_ocr, &empty_lines)
+}
+
+/// Search across all pages including cached live `DocEntry.ocr_blocks` ordered via `table_lattice` + `xy_cut`.
+pub fn search_document_unicode_with_ocr<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
+    doc: &PdfDocument<'_>,
+    query: &str,
+    options: &SearchOptions,
+    ocr_by_page: &HashMap<u32, Vec<OcrTextBlock>, S1>,
+    lines_by_page: &HashMap<u32, TableLineSegments, S2>,
 ) -> ZunResult<SearchDocumentResponse> {
     let query_tokens = fold_query_tokens(query, options);
     if query_tokens.is_empty() || options.max_matches == 0 {
@@ -510,7 +562,11 @@ pub fn search_document_unicode(
             max_matches: remaining.saturating_add(1),
             ..*options
         };
-        let (mut page_hits, stats) = search_page_unicode(&page, page_index, query, &page_opts)?;
+        let page_ocr = ocr_by_page.get(&page_index).map(Vec::as_slice);
+        let page_lines = lines_by_page.get(&page_index);
+        let (mut page_hits, stats) = search_page_unicode_with_ocr(
+            &page, page_index, query, &page_opts, page_ocr, page_lines,
+        )?;
         total_doc_chars = total_doc_chars.saturating_add(stats.total_chars);
         total_map_errors = total_map_errors.saturating_add(stats.unicode_map_error_chars);
         has_legacy_encoding |= stats.has_legacy_encoding;

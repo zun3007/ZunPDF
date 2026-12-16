@@ -15,9 +15,13 @@ use zunpdf_ocr::{
     detect_scanned_pages, install_addon_from_manifest, list_addon_statuses, run_ocr_document,
     validate_official_addon_url,
 };
-use zunpdf_sign::{list_available_certificates, sign_pdf_digital, verify_pdf_signatures};
-use zunpdf_struct::{export_pages_to_docx, export_tables_to_xlsx};
+use zunpdf_sign::{
+    list_available_certificates, sign_pdf_digital, verify_pdf_signatures,
+    verify_pdf_signatures_bytes,
+};
+use zunpdf_struct::{StructuredPageInput, export_structured_to_docx, export_structured_to_xlsx};
 
+use crate::commands_stage::resolve_live_or_path_input;
 use crate::state::AppState;
 
 const ALLOWED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"];
@@ -31,8 +35,37 @@ pub(crate) fn validate_ipc_image_path(raw: &str) -> Result<PathBuf, String> {
 }
 
 #[tauri::command(async)]
-pub fn verify_signatures_cmd(path: String) -> Result<SignatureVerificationReport, String> {
-    let pb = validate_ipc_file_path(&path, &["pdf"])?;
+pub fn verify_signatures_cmd(
+    state: State<'_, AppState>,
+    path: Option<String>,
+    doc_id: Option<u64>,
+) -> Result<SignatureVerificationReport, String> {
+    let path_pb = path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| validate_ipc_file_path(s, &["pdf"]))
+        .transpose()?;
+    if let Some(did) = state.resolve_open_doc_id(doc_id, path_pb.as_deref()) {
+        let is_dirty = state
+            .actor
+            .mutation_status(did)
+            .map_or(true, |s| s.is_dirty);
+        if !is_dirty
+            && let Ok(docs) = state.docs.lock()
+            && let Some(meta) = docs.get(&did)
+            && meta.path.is_file()
+        {
+            return verify_pdf_signatures(&meta.path).map_err(|e| e.to_string());
+        }
+        let (bytes, doc_path, _) = state
+            .actor
+            .current_doc_bytes(did)
+            .map_err(|e| e.to_string())?;
+        return verify_pdf_signatures_bytes(&bytes, &doc_path.display().to_string(), &[])
+            .map_err(|e| e.to_string());
+    }
+    let pb = path_pb.ok_or_else(|| "Thiếu đường dẫn hoặc docId tài liệu".to_string())?;
     verify_pdf_signatures(&pb).map_err(|e| e.to_string())
 }
 
@@ -46,11 +79,13 @@ pub fn list_signing_certs_cmd(
 #[tauri::command(async)]
 pub fn sign_pdf_digital_cmd(
     state: State<'_, AppState>,
-    input: String,
+    doc_id: Option<u64>,
+    input: Option<String>,
     output: String,
     request: DigitalSignRequest,
 ) -> Result<DigitalSignResult, String> {
-    let in_pb = validate_ipc_file_path(&input, &["pdf"])?;
+    let (in_pb, _pw, _guard) =
+        resolve_live_or_path_input(&state, doc_id, input.as_deref(), None, "sign", false)?;
     let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
     if request.source == CertificateSourceKind::Pkcs12File {
         validate_ipc_file_path(&request.cert_path_or_id, &["pfx", "p12"])?;
@@ -65,30 +100,38 @@ pub fn sign_pdf_digital_cmd(
 #[tauri::command(async)]
 pub fn detect_scanned_pages_cmd(
     state: State<'_, AppState>,
-    path: String,
+    path: Option<String>,
     password: Option<String>,
     doc_id: Option<u64>,
 ) -> Result<Vec<u32>, String> {
-    if let Some(id) = doc_id {
-        return zunpdf_ocr::detect_scanned_pages_open_doc(&state.actor, DocumentId(id))
+    let path_pb = path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| validate_ipc_file_path(s, &["pdf"]))
+        .transpose()?;
+    if let Some(did) = state.resolve_open_doc_id(doc_id, path_pb.as_deref()) {
+        return zunpdf_ocr::detect_scanned_pages_open_doc(&state.actor, did)
             .map_err(|e| e.to_string());
     }
-    let pb = validate_ipc_file_path(&path, &["pdf"])?;
+    let pb = path_pb.ok_or_else(|| "Thiếu đường dẫn hoặc docId tài liệu".to_string())?;
     detect_scanned_pages(&state.actor, &pb, password.as_deref()).map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
 pub fn ocr_document_cmd(
     state: State<'_, AppState>,
-    input: String,
+    doc_id: Option<u64>,
+    input: Option<String>,
     password: Option<String>,
     options: OcrOptions,
     output: String,
 ) -> Result<OcrDocumentReport, String> {
-    let in_pb = validate_ipc_file_path(&input, &["pdf"])?;
+    let (in_pb, pw, _guard) =
+        resolve_live_or_path_input(&state, doc_id, input.as_deref(), password, "ocr", false)?;
     let out_pb = validate_ipc_file_path(&output, &["pdf"])?;
     let _ = state.actor.release_path_handles(out_pb.clone());
-    run_ocr_document(&state.actor, &in_pb, password.as_deref(), &options, &out_pb)
+    run_ocr_document(&state.actor, &in_pb, pw.as_deref(), &options, &out_pb)
         .map_err(|e| e.to_string())
 }
 
@@ -98,8 +141,8 @@ pub fn list_addons_cmd() -> Vec<AddonStatus> {
 }
 
 #[tauri::command(async)]
-pub fn install_addon_cmd(id: AddonId, manifest_url: String) -> Result<AddonStatus, String> {
-    let trimmed = manifest_url.trim();
+pub fn install_addon_cmd(id: AddonId, manifest_url: Option<String>) -> Result<AddonStatus, String> {
+    let trimmed = manifest_url.as_deref().unwrap_or("").trim();
     if !trimmed.is_empty() {
         let _ = validate_official_addon_url(trimmed).map_err(|e| e.to_string())?;
     }
@@ -114,15 +157,6 @@ pub fn export_office_cmd(
     output: String,
 ) -> Result<OfficeExportReport, String> {
     let did = DocumentId(doc_id);
-    {
-        let docs = state
-            .docs
-            .lock()
-            .map_err(|_| "State poisoned".to_string())?;
-        if !docs.contains_key(&did) {
-            return Err("Tài liệu chưa được mở".to_string());
-        }
-    }
     let page_count = state
         .actor
         .all_page_metrics(did)
@@ -133,35 +167,24 @@ pub fn export_office_cmd(
         OfficeExportFormat::Xlsx => "xlsx",
     };
     let out_pb = validate_ipc_file_path(&output, &[expected_ext])?;
+    let mut pages = Vec::with_capacity(page_count as usize);
+    for idx in 0..page_count {
+        let (spans, table_lines) = state
+            .actor
+            .extract_structured_page(did, idx)
+            .map_err(|e| e.to_string())?;
+        pages.push(StructuredPageInput {
+            name: format!("Trang_{}", idx + 1),
+            spans,
+            table_lines,
+        });
+    }
     match format {
         OfficeExportFormat::Docx => {
-            let mut pages = Vec::with_capacity(page_count as usize);
-            for idx in 0..page_count {
-                pages.push(
-                    state
-                        .actor
-                        .extract_text(did, idx)
-                        .map_err(|e| e.to_string())?,
-                );
-            }
-            let title = out_pb.file_stem().map_or_else(
-                || "ZunPDF Export".to_string(),
-                |s| s.to_string_lossy().into_owned(),
-            );
-            export_pages_to_docx(&pages, &title, &out_pb).map_err(|e| e.to_string())
+            export_structured_to_docx(&pages, &out_pb).map_err(|e| e.to_string())
         }
         OfficeExportFormat::Xlsx => {
-            let mut sheets = Vec::new();
-            for idx in 0..page_count {
-                let tsv = state
-                    .actor
-                    .extract_table_tsv(did, idx, None)
-                    .map_err(|e| e.to_string())?;
-                if !tsv.trim().is_empty() {
-                    sheets.push((format!("Trang_{}", idx + 1), tsv));
-                }
-            }
-            export_tables_to_xlsx(&sheets, &out_pb).map_err(|e| e.to_string())
+            export_structured_to_xlsx(&pages, &out_pb).map_err(|e| e.to_string())
         }
     }
 }
@@ -217,7 +240,7 @@ mod tests {
             "https://github.com/zun3007/ZunPDF/releases/download/../../../../attacker/repo/releases/download/v1/x.json",
             "https://github.com/zun3007/ZunPDF/releases/download/addons-v2/addon.json?q=1",
         ] {
-            let err = install_addon_cmd(AddonId::OcrVietnamesePack, bad_url.to_string())
+            let err = install_addon_cmd(AddonId::OcrVietnamesePack, Some(bad_url.to_string()))
                 .expect_err("untrusted manifest url must fail");
             assert!(
                 err.contains("https://github.com/zun3007/ZunPDF/releases/download/"),

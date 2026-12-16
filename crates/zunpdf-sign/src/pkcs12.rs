@@ -3,19 +3,15 @@
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
-use underskrift::{
-    Color, CryptoSigner, FontSpec, PadesLevel, PdfSigner, SignatureLayout, SignatureRect,
-    SigningOptions, SoftwareSigner, Standard14Font, SubFilter, TextConfig, TextLine,
-    VisibleSignatureConfig,
-};
+use underskrift::{CryptoSigner, PadesLevel, PdfSigner, SigningOptions, SoftwareSigner, SubFilter};
 use zeroize::Zeroizing;
 use zunpdf_core::{
     DigitalSignRequest, DigitalSignResult, ZunError, ZunResult, atomic_replace_file, next_temp_seq,
     resolve_verified_socket_addr, validate_safe_url_str,
 };
 
+use crate::stamp_visual::build_visible_signature;
 use crate::verify::extract_cert_names;
 
 struct AtomicTmp {
@@ -63,63 +59,6 @@ pub(crate) fn write_bytes_atomic(out_path: &Path, bytes: &[u8]) -> ZunResult<u64
     Ok(bytes.len() as u64)
 }
 
-fn load_vietnamese_font_bytes() -> Option<(Vec<u8>, &'static str)> {
-    static CACHED: OnceLock<Option<(Vec<u8>, &'static str)>> = OnceLock::new();
-    CACHED
-        .get_or_init(|| {
-            let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
-            if cfg!(windows) {
-                let win_dir =
-                    std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-                let fonts = Path::new(&win_dir).join("Fonts");
-                candidates.push((fonts.join("segoeui.ttf"), "SegoeUI"));
-                candidates.push((fonts.join("arial.ttf"), "Arial"));
-                candidates.push((fonts.join("tahoma.ttf"), "Tahoma"));
-            } else if cfg!(target_os = "macos") {
-                candidates.push((
-                    PathBuf::from("/System/Library/Fonts/Supplemental/Arial.ttf"),
-                    "Arial",
-                ));
-                candidates.push((
-                    PathBuf::from("/Library/Fonts/Arial Unicode.ttf"),
-                    "ArialUnicodeMS",
-                ));
-            } else {
-                candidates.push((
-                    PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-                    "DejaVuSans",
-                ));
-                candidates.push((
-                    PathBuf::from(
-                        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-                    ),
-                    "LiberationSans",
-                ));
-                candidates.push((
-                    PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
-                    "NotoSans-Regular",
-                ));
-            }
-            for (path, name) in candidates {
-                if let Ok(bytes) = std::fs::read(path) {
-                    return Some((bytes, name));
-                }
-            }
-            None
-        })
-        .clone()
-}
-
-fn visible_signature_font() -> FontSpec {
-    if let Some((data, name)) = load_vietnamese_font_bytes() {
-        return FontSpec::Embedded {
-            data,
-            name: name.to_string(),
-        };
-    }
-    FontSpec::Standard14(Standard14Font::Helvetica)
-}
-
 fn validate_optional_tsa_url(raw: Option<&str>) -> ZunResult<Option<String>> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -140,42 +79,9 @@ fn build_signing_options(
         PadesLevel::BB
     };
 
-    let visible_signature = req
-        .visible_page_index
-        .zip(req.visible_rect)
-        .map(|(page, r)| {
-            let text = TextConfig {
-                lines: vec![
-                    TextLine::new(format!("Digitally signed by {signer_label}")).bold(),
-                    TextLine::new(if req.reason.trim().is_empty() {
-                        "ZunPDF PAdES"
-                    } else {
-                        req.reason.trim()
-                    }),
-                ],
-                font: visible_signature_font(),
-                font_size: 8.5,
-                color: Color::new(0.06, 0.09, 0.16),
-                line_spacing: 1.25,
-                alignment: underskrift::TextAlignment::Left,
-                padding: 6.0,
-            };
-            VisibleSignatureConfig {
-                page,
-                rect: SignatureRect::Absolute {
-                    llx: r[0].min(r[2]),
-                    lly: r[1].min(r[3]),
-                    urx: r[0].max(r[2]),
-                    ury: r[1].max(r[3]),
-                },
-                layout: SignatureLayout::TextOnly(text),
-                background_color: Some(Color::new(0.98, 0.98, 0.97)),
-                border: Some(underskrift::Border {
-                    color: Color::new(0.06, 0.43, 0.43),
-                    width: 1.0,
-                }),
-            }
-        });
+    let reason_trimmed = req.reason.as_deref().map_or("", str::trim);
+    let location_trimmed = req.location.as_deref().map_or("", str::trim);
+    let visible_signature = build_visible_signature(req, signer_label)?;
 
     let now_dur = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -185,8 +91,8 @@ fn build_signing_options(
         pades_level,
         field_name: format!("ZunSig_{}_{}", now_dur.as_secs(), now_dur.subsec_nanos()),
         page: req.visible_page_index.unwrap_or(0),
-        reason: (!req.reason.trim().is_empty()).then(|| req.reason.trim().to_string()),
-        location: (!req.location.trim().is_empty()).then(|| req.location.trim().to_string()),
+        reason: (!reason_trimmed.is_empty()).then(|| reason_trimmed.to_string()),
+        location: (!location_trimmed.is_empty()).then(|| location_trimmed.to_string()),
         contact_info: None,
         content_size: 16384,
         tsa_url,
@@ -215,19 +121,30 @@ pub(crate) fn run_pdf_signer_blocking(
     let options = build_signing_options(req, &signer_label)?;
     let has_timestamp = options.tsa_url.is_some();
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| ZunError::InvalidArgument(format!("Tokio runtime error: {e}")))?;
+    let sign_task = || -> ZunResult<Vec<u8>> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| ZunError::InvalidArgument(format!("Tokio runtime error: {e}")))?;
 
-    let signed_bytes = rt
-        .block_on(async {
+        rt.block_on(async {
             PdfSigner::new()
                 .options(options)
                 .sign(&pdf_bytes, signer)
                 .await
         })
-        .map_err(|e| ZunError::InvalidArgument(format!("Ký số thất bại: {e}")))?;
+        .map_err(|e| ZunError::InvalidArgument(format!("Ký số thất bại: {e}")))
+    };
+
+    let signed_bytes = if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|s| {
+            s.spawn(sign_task)
+                .join()
+                .map_err(|_| ZunError::InvalidArgument("Luồng ký số gặp lỗi bất ngờ".to_string()))?
+        })?
+    } else {
+        sign_task()?
+    };
 
     let size_bytes = write_bytes_atomic(out_path, &signed_bytes)?;
     Ok(DigitalSignResult {

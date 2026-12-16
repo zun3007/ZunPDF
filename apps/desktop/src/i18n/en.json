@@ -232,7 +232,7 @@
   "ocrDesc": "Recognize Vietnamese and multilingual text from scanned pages for search and copy.",
   "ocrBannerHint": "This document has {count} scanned pages. Run text recognition to search & copy.",
   "ocrBannerAction": "Recognize Text",
-  "ocrPackMissingHint": "Download the Vietnamese recognition pack in Settings first.",
+  "ocrPackMissingHint": "The Vietnamese recognition pack is required to read text on scanned pages.",
   "ocrAutoRotate": "Auto-orient rotated pages",
   "ocrDeskew": "Auto-straighten skewed scans",
   "ocrStartBtn": "Run Recognition & Save Copy",

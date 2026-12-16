@@ -242,6 +242,7 @@ fn vector_rules_span_break_optical_clamp_and_row8_non_spill() {
         text_color_rgb: target.text_color_rgb,
         angle_deg: target.angle_deg,
         preserve_sampled_ink: false,
+        text_align: None,
         backdrop: target.backdrop,
         source_object_indices: target.source_object_indices.clone(),
     };
@@ -637,6 +638,7 @@ fn make_scan_edit_commit(b: &zunpdf_core::EditableTextBlock, new_text: &str) -> 
         text_color_rgb: b.text_color_rgb,
         angle_deg: 0.0,
         preserve_sampled_ink: true,
+        text_align: None,
         backdrop: EditBackdropKind::PreOcredScan,
         source_object_indices: b.source_object_indices.clone(),
     }

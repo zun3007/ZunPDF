@@ -1,5 +1,5 @@
 # Execution Progress Ledger — ZunPDF
-*Last Synced: 2026-12-16 13:35 UTC+7*
+*Last Synced: 2026-12-16 07:47 UTC*
 
 ## Step-by-Step Plan (ZunPDF v0.6.0 — Autonomous Office PDF Studio)
 - [x] Wave 1: Version bump (`0.6.0`), core layout/table/XY-Cut++ & Phase 3 data models (`crates/zunpdf-core`)
@@ -11,7 +11,7 @@
 - [x] Wave 7: Full Rust/Svelte/E2E verification, Dual Critics (`CONVERGED — 0 findings`), signed `v0.6.0` GitHub Release & `walkthrough.md`
 
 ## Completed Milestones & Verification Evidence
-- **Waves 1–7 (`v0.6.0`)**: `cargo fmt --all -- --check` (exit 0), `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace -q` (109 passed, 0 failed), `cargo test -p zunpdf-ocr --test small_text_accuracy -- --ignored --test-threads=1` (`2/2` pass), `npm run check` (`0` errors/warnings), `npm run build` (`3.56s`), `ux_copy_auditor.py --strict` (`65 files, 0 errors, 0 warnings`), `verify_ui_pair.py` (`states=2, layout_errors=0, anti_slop=0, ux_blocking=0`), Dual Critics (`CONVERGED — 0 findings`), signed `v0.6.0` release bundles staged (`NSIS 10.23 MiB`, `MSI 15.86 MiB`, `Portable 15.70 MiB`, `CLI 12.37 MiB`).
+- **Waves 1–7 (`v0.6.0`)**: `cargo fmt --all -- --check` (exit 0), `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (`122 passed, 0 failed, 3 ignored`), `npm run check` (`0` errors/warnings), `npm run build` (`4.00s`), `ux_copy_auditor.py --strict` (`65 files, 0 errors, 0 warnings`), `verify_ui_pair.py` (`states=6` at `768x1024,1280x800,1440x900`, `layout_errors=0, anti_slop=0, ux_blocking=0`), signed `v0.6.0` release bundles (`NSIS 10.89 MiB`, `MSI 16.53 MiB`, `Portable 15.70 MiB`, `CLI 12.37 MiB`).
 
 ## Falsified Hypotheses & Dead-Ends (Do Not Repeat)
 - *(Record tried hypotheses that failed verification so subsequent turns/subagents never repeat dead-ends)*

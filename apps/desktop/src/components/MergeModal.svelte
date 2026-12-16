@@ -241,5 +241,5 @@
   .btn-outline, .btn-primary { height: 32px; padding: 0 13px; border-radius: 7px; font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
   .btn-outline { border: 1px solid var(--border-control); background: var(--bg-desk); color: var(--ink); }
   .btn-primary { border: none; background: var(--accent); color: var(--accent-ink); }
-  .btn-primary:disabled, .btn-outline:disabled { opacity: 0.45; cursor: not-allowed; }
+  .close-btn:disabled, .btn-primary:disabled, .btn-outline:disabled { opacity: 0.45; cursor: not-allowed; }
 </style>

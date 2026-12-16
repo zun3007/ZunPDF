@@ -353,21 +353,9 @@ export function buildTextEditCommit(
   textAlign: 'left' | 'center' | 'right' = 'left',
 ): TextEditCommit {
   const lower = fontFamily.toLowerCase();
-  let origRect = blk.rect;
-  if (textAlign !== 'left' && blk.source_object_indices.length === 0 && !blk.text && newText.trim()) {
-    const firstLine = newText.split('\n').reduce((a, b) => (b.length > a.length ? b : a), '');
-    const estWidth = Math.min(
-      Math.max(12, blk.max_right_pt - blk.rect.left),
-      Math.max(12, firstLine.length * fontSizePt * 0.52),
-    );
-    const boxRight = Math.max(blk.rect.right, blk.max_right_pt);
-    const avail = Math.max(0, boxRight - blk.rect.left - estWidth);
-    const offset = textAlign === 'center' ? avail * 0.5 : avail;
-    origRect = { ...blk.rect, left: blk.rect.left + offset };
-  }
   return {
     page_index: blk.page_index,
-    orig_rect: origRect,
+    orig_rect: blk.rect,
     max_right_pt: blk.max_right_pt,
     max_bottom_pt: blk.max_bottom_pt,
     new_text: newText,
@@ -382,6 +370,7 @@ export function buildTextEditCommit(
     preserve_sampled_ink:
       blk.backdrop !== 'VectorDigital' &&
       colorHex.toLowerCase() === rgbTupleToHex(blk.text_color_rgb).toLowerCase(),
+    text_align: textAlign,
     backdrop: blk.backdrop,
     source_object_indices: blk.source_object_indices,
   };

@@ -57,6 +57,8 @@
     return {
       left: `${left * 100}%`,
       top: `${top * 100}%`,
+      cx: `${((left + right) * 0.5) * 100}%`,
+      cy: `${((top + bottom) * 0.5) * 100}%`,
       width: `${Math.max(1.8, (right - left) * 100)}%`,
       height: `${Math.max(1.8, (bottom - top) * 100)}%`,
     };
@@ -87,8 +89,8 @@
           aria-label={field.value ? `${field.name}: ${field.value}` : field.name}
           disabled={field.read_only}
           checked={isSelected}
-          style:left={pos.left}
-          style:top={pos.top}
+          style:left={pos.cx}
+          style:top={pos.cy}
           style:width={pos.width}
           style:height={pos.height}
           onchange={(e) => {
@@ -106,8 +108,8 @@
           aria-label={field.name}
           disabled={field.read_only}
           checked={draft.checked}
-          style:left={pos.left}
-          style:top={pos.top}
+          style:left={pos.cx}
+          style:top={pos.cy}
           style:width={pos.width}
           style:height={pos.height}
           onchange={(e) => {
@@ -166,7 +168,23 @@
     background-color: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-paper));
     color: var(--ink); font-family: var(--font-sans); font-size: 12px;
   }
-  .form-control { padding: 0 5px; min-height: 20px; }
+  .form-control { padding: 0 5px; min-height: 24px; }
   .form-control:disabled, .form-check:disabled { opacity: 0.65; cursor: not-allowed; }
-  .form-check { margin: 0; cursor: pointer; min-width: 14px; min-height: 14px; }
+  .form-check {
+    margin: 0; cursor: pointer; min-width: 24px; min-height: 24px;
+    transform: translate(-50%, -50%);
+    appearance: none; -webkit-appearance: none;
+    background: transparent; border: none; padding: 0;
+    display: inline-grid; place-items: center;
+  }
+  .form-check::before {
+    content: ''; width: 14px; height: 14px; box-sizing: border-box;
+    border: 1.5px solid var(--border-control); border-radius: 3px;
+    background-color: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-paper));
+  }
+  .form-check[type='radio']::before { border-radius: 999px; }
+  .form-check:checked::before {
+    border-color: var(--accent); background-color: var(--accent);
+    box-shadow: inset 0 0 0 2.5px var(--bg-paper);
+  }
 </style>

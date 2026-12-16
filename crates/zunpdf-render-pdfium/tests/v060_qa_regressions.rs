@@ -8,7 +8,7 @@ use image::{DynamicImage, Rgba, RgbaImage};
 use pdfium_render::prelude::*;
 use zunpdf_core::{
     EditBackdropKind, OcrTextBlock, PageOrientationHint, PdfRect, ProtectOptions, SafetyPolicy,
-    StampPlacement, TableLineSegments, next_temp_seq,
+    StampPlacement, TableLineSegments, TextEditCommit, next_temp_seq,
 };
 use zunpdf_render_pdfium::render::{
     open_document_path, pdf_rect_to_px_rect, render_page_rgba, rendered_page_transform,
@@ -277,6 +277,105 @@ fn deskew_undo_and_hybrid_cached_ocr_blocks_preserve_scan_backdrop() {
             .len(),
         1
     );
+    let _ = actor.close_doc(opened.doc_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inline_text_align_center_and_right_shift_digital_glyph_left() {
+    let _guard = PDFIUM_QA_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = temp_dir("text_align");
+    let src_pdf = dir.join("align.pdf");
+    let Ok(pdfium) = bind_pdfium() else {
+        return;
+    };
+    {
+        let mut doc = pdfium.create_new_pdf().expect("create pdf");
+        let font = doc.fonts_mut().helvetica();
+        let mut page = doc
+            .pages_mut()
+            .create_page_at_start(PdfPagePaperSize::a4())
+            .expect("p0");
+        let mut t = PdfPageTextObject::new(&doc, "Aligned Title", font, PdfPoints::new(12.0))
+            .expect("text");
+        t.translate(PdfPoints::new(60.0), PdfPoints::new(740.0))
+            .expect("tr");
+        page.objects_mut().add_text_object(t).expect("add text");
+        page.regenerate_content().expect("regen");
+        doc.save_to_file(&src_pdf).expect("save");
+    }
+
+    let actor = PdfiumActor::spawn(SafetyPolicy::default(), None).expect("actor");
+    let opened = actor.open_path(src_pdf, None).expect("open");
+    let initial = actor
+        .inspect_editable_blocks(opened.doc_id, 0)
+        .expect("inspect initial");
+    let orig = initial.first().expect("title block");
+    let orig_left = orig.rect.left;
+    let box_right = orig.max_right_pt;
+
+    let make_commit = |align: &str| TextEditCommit {
+        page_index: 0,
+        orig_rect: orig.rect,
+        max_right_pt: orig.max_right_pt,
+        max_bottom_pt: orig.max_bottom_pt,
+        new_text: orig.text.clone(),
+        font_family: Some(orig.font_family.clone()),
+        font_size_pt: orig.font_size_pt,
+        is_bold: orig.is_bold,
+        is_italic: orig.is_italic,
+        is_serif: orig.is_serif,
+        is_monospace: orig.is_monospace,
+        text_color_rgb: orig.text_color_rgb,
+        angle_deg: orig.angle_deg,
+        preserve_sampled_ink: false,
+        text_align: Some(align.to_string()),
+        backdrop: orig.backdrop,
+        source_object_indices: orig.source_object_indices.clone(),
+    };
+
+    let _ = actor
+        .apply_inline_text_edit(opened.doc_id, make_commit("center"))
+        .expect("apply center");
+    let centered = actor
+        .inspect_editable_blocks(opened.doc_id, 0)
+        .expect("inspect centered");
+    let c_blk = centered.first().expect("centered block");
+    assert!(
+        c_blk.rect.left > orig_left + 100.0,
+        "center align must shift left coordinate rightwards: orig={orig_left}, centered={}",
+        c_blk.rect.left
+    );
+    let c_mid = f32::midpoint(c_blk.rect.left, c_blk.rect.right);
+    let box_mid = f32::midpoint(orig_left, box_right);
+    assert!(
+        (c_mid - box_mid).abs() < 6.0,
+        "center align midpoint {c_mid} should align near box midpoint {box_mid}"
+    );
+
+    let _ = actor.undo_document(opened.doc_id).expect("undo center");
+    let _ = actor
+        .apply_inline_text_edit(opened.doc_id, make_commit("right"))
+        .expect("apply right");
+    let righted = actor
+        .inspect_editable_blocks(opened.doc_id, 0)
+        .expect("inspect right");
+    let r_blk = righted.first().expect("right block");
+    assert!(
+        r_blk.rect.left > c_blk.rect.left + 100.0,
+        "right align must shift left further right than center: center={}, right={}",
+        c_blk.rect.left,
+        r_blk.rect.left
+    );
+    assert!(
+        (r_blk.rect.right - box_right).abs() < 6.0,
+        "right align right edge {} should align near max_right_pt {}",
+        r_blk.rect.right,
+        box_right
+    );
+
     let _ = actor.close_doc(opened.doc_id);
     let _ = std::fs::remove_dir_all(&dir);
 }

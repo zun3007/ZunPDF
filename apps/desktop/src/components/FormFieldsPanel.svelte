@@ -289,6 +289,7 @@
     border-radius: 6px; background: var(--bg-desk); color: var(--ink); cursor: pointer;
     display: inline-flex; align-items: center; justify-content: center;
   }
+  .mini-btn:disabled, .btn-stage-form:disabled, .btn-save-form:disabled { opacity: 0.45; cursor: not-allowed; }
   .status-msg { margin: 4px 0; padding: 10px; border: 1px dashed var(--border-strong); border-radius: 8px; color: var(--ink-muted); font-size: 12px; }
   .fields-list { display: flex; flex-direction: column; gap: 8px; max-height: 50vh; overflow-y: auto; padding-right: 2px; }
   .field-card { padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-desk); display: flex; flex-direction: column; gap: 8px; }

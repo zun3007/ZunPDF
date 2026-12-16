@@ -137,6 +137,7 @@ export interface TextEditCommit {
   text_color_rgb: [number, number, number];
   angle_deg: number;
   preserve_sampled_ink: boolean;
+  text_align?: 'left' | 'center' | 'right';
   backdrop: EditBackdropKind;
   source_object_indices: number[];
 }

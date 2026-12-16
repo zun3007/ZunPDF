@@ -38,7 +38,7 @@ Every core binary ships completely offline with `pdfium.dll` bundled inside—no
 <h2 id="features">Features</h2>
 
 ### 1. High-Speed Studio &amp; Contextual Office Lenses
-- **4 Contextual Lenses**: Switch cleanly between **Read**, **Annotate**, **Organize**, and **Sign** while keeping `>= 85%` of the viewport dedicated to the document canvas (`<= 108px` combined chrome).
+- **5 Contextual Lenses**: Switch cleanly between **Read**, **Edit**, **Annotate**, **Organize**, and **Sign** while keeping `>= 85%` of the viewport dedicated to the document canvas (`<= 108px` combined chrome).
 - **Multi-Tab, Single-Instance &amp; System Tray Standby**: Double-clicking any PDF in Windows Explorer routes straight into an existing window tab bar (`tauri-plugin-single-instance`), with optional warm standby in the system tray.
 - **Comfortable Reading Modes**: Instant **Light**, **Sepia**, and **Dark** themes plus adaptive **Night Paper** page inversion and side-by-side split reference pane.
 - **O(1) Coordinate Transforms &amp; Spatial Table Copy**: Drag-select tabular regions directly into Excel-ready TSV, inspect bookmarks/TOC, toggle CAD/map OCG layers, search Unicode text, and print crisply via native Windows GDI.
@@ -58,7 +58,7 @@ Every core binary ships completely offline with `pdfium.dll` bundled inside—no
 - **Signing Sources**: `.pfx` / `.p12` certificate files, **Windows Certificate Store (`MY` CNG / `NCryptSignHash` + legacy CSP fallback)**, and **USB Tokens via PKCS#11** (`cryptoki`) with optional RFC 3161 TSA timestamping.
 
 ### 5. Offline Scan OCR &amp; Pure-Rust Office Export
-- **Scan Detection &amp; Embedded Searchable Text (`zunpdf-ocr`)**: Detects full-page and strip-sliced scans automatically, runs 4-way orientation detection, `-12°..+12°` deskew, `1536x1536` sliding-window tiling with NMS deduplication, and embeds an invisible searchable Unicode text layer (`PdfPageTextRenderMode::Invisible`) while preserving PDF encryption. Optional `OcrVietnamesePack` &amp; `InteractiveFormsV8` add-ons download only when requested and verify SHA-256 checksums.
+- **Scan Detection &amp; Embedded Searchable Text (`zunpdf-ocr`)**: Detects full-page and strip-sliced scans automatically, runs 4-way orientation detection, `-12°..+12°` deskew, `1536x1536` sliding-window tiling with NMS deduplication, and embeds an invisible searchable Unicode text layer (`PdfPageTextRenderMode::Invisible`) while preserving PDF encryption. The optional `OcrVietnamesePack` add-on auto-downloads silently on demand and verifies SHA-256 checksums.
 - **Zero-Dependency Office Export (`zunpdf-struct`)**: Exports Unicode text pages directly to Word (`.docx`) and extracted spatial tables directly to Excel (`.xlsx`) via atomic streaming writes—even with custom Unicode fonts and full Vietnamese diacritics.
 
 ### 6. Privacy-First Opt-In AI Assistant (`zunpdf-ai`)
@@ -75,17 +75,17 @@ Measured with `zunpdf-oracle` and release SLA tests across **122 adversarial &am
 | Metric | Measured Result |
 | :--- | :--- |
 | **122-Sample Corpus Oracle** | **`122 / 122 PASS`** (`109/109 MustRender`, `12/12 BestEffortRecover`, `1/1 MustRejectGracefully`) |
-| **Document Open Latency (`p50`)** | **`1.0 ms`** |
-| **Page Render @150 DPI (`p50`)** | **`6.9 ms`** |
-| **Peak Working Set RSS** | **`16.8 MB`** (`12.1 MB` p50) |
+| **Document Open Latency (`p50`)** | **`1.1 ms`** |
+| **Page Render @150 DPI (`p50`)** | **`7.9 ms`** |
+| **Peak Working Set RSS** | **`16.9 MB`** (`12.1 MB` p50) |
 | **A3 27-Page Strip-Sliced CAD Compression** | **`36.53 MB -> 9.04 MB (-75.26%)`** (`min_patch_ssim = 0.9991`, 27/27 clean render) |
-| **Windows NSIS Core Installer Size** | **`10.17 MiB`** (including bundled `pdfium.dll`) |
+| **Windows NSIS Core Installer Size** | **`10.89 MiB`** (including bundled `pdfium.dll`) |
 
 ---
 
 <h2 id="cli-quickstart">CLI Quickstart (`zunpdf.exe`)</h2>
 
-Place `zunpdf.exe` and `pdfium.dll` side-by-side (as packaged in `zunpdf-cli-v0.3.0-windows-x64.zip`):
+Place `zunpdf.exe` and `pdfium.dll` side-by-side (as packaged in `zunpdf-cli_0.6.0_windows_x64.zip`):
 
 ```powershell
 # Inspect page geometry, encryption, layers, strip slicing, and signatures

@@ -22,6 +22,6 @@
 - None (record `[NEEDS CLARIFICATION: question]` here if any domain invariant is open; must be resolved before shipping).
 
 ## 5. Audience, Density Budget & Zero Spec-Leak
-- **Audience expertise:** _novice / mixed / expert_ (decides density: novices need progressive disclosure, experts benefit from dense, well-grouped data).
-- **Density budget (heuristic, validate on the rendered screen):** visual groups per view: __ ; data points per card: __ ; simultaneous actions: __ (mirror in `.agents/ux-audit.json` → `max_actions_per_view`).
+- **Audience expertise:** mixed (office staff & admins) (decides density: novices need progressive disclosure, experts benefit from dense, well-grouped data).
+- **Density budget (heuristic, validate on the rendered screen):** visual groups per view: <= 4; data points per card: <= 6; simultaneous actions: <= 8 (mirror in `.agents/ux-audit.json` → `max_actions_per_view`).
 - **Zero Spec-Leak Copy:** internal IDs, algorithm/architecture names, and raw LaTeX never reach visible text. List this project's internal terms in `.agents/ux-audit.json` → `banned_terms` so `ux_copy_auditor.py` enforces them.

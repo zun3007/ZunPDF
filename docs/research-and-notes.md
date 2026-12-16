@@ -1,16 +1,16 @@
 # Research, SOTA Gap Matrix & Zettelkasten Notes — ZunPDF
-*Last Synced: 2026-12-10 02:35 UTC+7*
+*Last Synced: 2026-12-16 07:45 UTC*
 
 **Core Goal:** Deliver verified bounded-horizon increments
 
 ## 1. 5-Axis SOTA Research & Gap Closure Matrix
 | Gap ID | Research Axis | Status | Mapped Spec REQ | Residual Counts |
 |---|---|---|---|---|
-| [GAP-01] | PSYCHOLOGY_HUMAN_FACTORS | CLOSED | [[REQ-01]] | critical: 0, high: 0, medium: 0, low: 0, nice_to_have: 0 |
-| [GAP-02] | ALGORITHMIC_HARDWARE_OPTIMALITY | CLOSED | [[REQ-01]] | critical: 0, high: 0, medium: 0, low: 0, nice_to_have: 0 |
-| [GAP-03] | EXHAUSTIVE_EDGE_CASE_CALCULUS | CLOSED | [[REQ-01]] | critical: 0, high: 0, medium: 0, low: 0, nice_to_have: 0 |
-| [GAP-04] | FORMAL_SECURITY_INVARIANTS | CLOSED | [[REQ-01]] | critical: 0, high: 0, medium: 0, low: 0, nice_to_have: 0 |
-| [GAP-05] | ZETTELKASTEN_MEMORY_CONTINUITY | CLOSED | [[REQ-01]] | critical: 0, high: 0, medium: 0, low: 0, nice_to_have: 0 |
+| [GAP-01] | PSYCHOLOGY_HUMAN_FACTORS | CLOSED | [[REQ-01]], [[REQ-02]], [[REQ-03]], [[REQ-04]], [[REQ-05]], [[REQ-06]] | critical: 0, high: 0, medium: 0, low: 0, nice_to_have: 0 |
+| [GAP-02] | ALGORITHMIC_HARDWARE_OPTIMALITY | CLOSED | [[REQ-03]], [[REQ-04]], [[REQ-06]] | critical: 0, high: 0, medium: 0, low: 0, nice_to_have: 0 |
+| [GAP-03] | EXHAUSTIVE_EDGE_CASE_CALCULUS | CLOSED | [[REQ-03]], [[REQ-04]], [[REQ-05]], [[REQ-06]] | critical: 0, high: 0, medium: 0, low: 0, nice_to_have: 0 |
+| [GAP-04] | FORMAL_SECURITY_INVARIANTS | CLOSED | [[REQ-05]], [[REQ-06]] | critical: 0, high: 0, medium: 0, low: 0, nice_to_have: 0 |
+| [GAP-05] | ZETTELKASTEN_MEMORY_CONTINUITY | CLOSED | [[REQ-01]], [[REQ-02]], [[REQ-03]], [[REQ-04]], [[REQ-05]], [[REQ-06]] | critical: 0, high: 0, medium: 0, low: 0, nice_to_have: 0 |
 
 ## 2. 360-Degree Exhaustive Edge-Case Calculus Ledger
 - [x] Unicode NFC/NFD & zero-width boundary normalization
@@ -29,7 +29,7 @@
 ### [[ZK-02]] Phase 0 122-Sample Empirical Oracle & lopdf Auto-Decryption Finding
 - **Tags**: pdfium, lopdf, oracle, strip-slicing, encryption
 - **Links**: [[REQ-01]], [[GAP-02]], [[GAP-03]], [[ZK-01]]
-- **Insight**: `lopdf 0.48.0` auto-decrypts empty-password PDFs (`enc-aes256-r6-owner-only.pdf`, `iso32000-1`) and strips `/Encrypt` from `doc.trailer`, moving state to `doc.was_encrypted()` / `encryption_state`; `/EmbeddedFiles` and `/Kids` B-tree nodes can be inline `Object::Dictionary` rather than `Object::Reference` (`deeply-embedded-attachments.pdf`). Across 122 samples (`105.13 MB`), `PDFium` + `lopdf 0.48.0` achieved `109/109` `MustRender`, `12/12` `BestEffortRecover`, `1/1` `MustRejectGracefully`, `0` crashes, open p50 `1.0 ms`, render@150 p50 `7.8 ms`, max RSS `17.7 MB`.
+- **Insight**: `lopdf 0.48.0` auto-decrypts empty-password PDFs (`enc-aes256-r6-owner-only.pdf`, `iso32000-1`) and strips `/Encrypt` from `doc.trailer`, moving state to `doc.was_encrypted()` / `encryption_state`; `/EmbeddedFiles` and `/Kids` B-tree nodes can be inline `Object::Dictionary` rather than `Object::Reference` (`deeply-embedded-attachments.pdf`). Across 122 samples (`105.13 MB`), `PDFium` + `lopdf 0.48.0` achieved `109/109` `MustRender`, `12/12` `BestEffortRecover`, `1/1` `MustRejectGracefully`, `0` crashes, open p50 `1.1 ms`, render@150 p50 `7.9 ms`, max RSS `16.9 MB`.
 - **Verification**: `cargo run --release -p zunpdf-oracle -- --corpus samples/manifest.json --out docs/benchmarks/oracle-report.md`
 
 ### [[ZK-03]] Phase 2 CAD Indexed Flate SSIM Reference & Textless Vector Guard

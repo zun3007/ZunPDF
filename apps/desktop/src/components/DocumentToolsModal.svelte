@@ -69,6 +69,7 @@
   });
 
   function close(): void {
+    if (running) return;
     resetPasswords();
     studio.toolsModalOpen = false;
   }
@@ -202,25 +203,25 @@
 <dialog
   bind:this={dialogEl}
   use:modalDialog={{ open: studio.toolsModalOpen, onClose: close }}
-  closedby="any"
+  closedby={running ? 'none' : 'any'}
   class="tools-dialog"
   aria-label={i18n.msg.toolsTitle}
   oncancel={(e) => {
     e.preventDefault();
-    close();
+    if (!running) close();
   }}
-  onclose={close}
+  onclose={() => { if (!running) close(); }}
   onpointerdown={(e) => {
     pressedOutside = isOutside(e);
   }}
   onpointerup={(e) => {
-    if (pressedOutside && isOutside(e)) close();
+    if (pressedOutside && isOutside(e) && !running) close();
     pressedOutside = false;
   }}
 >
   <header class="modal-head">
     <h2>{i18n.msg.toolsTitle}</h2>
-    <button type="button" class="close-btn" onclick={() => close()} aria-label={i18n.msg.cancel}>
+    <button type="button" class="close-btn" disabled={running} onclick={() => close()} aria-label={i18n.msg.cancel}>
       <X size={16} />
     </button>
   </header>
@@ -332,6 +333,7 @@
       <button
         type="button"
         class="btn-outline"
+        disabled={running}
         onclick={async () => (pickedImages = await pickImageFilesDialog(true))}
       >
         {i18n.msg.imgPickBtn}
@@ -389,7 +391,7 @@
   .btn-outline { border: 1px solid var(--border-control); background: var(--bg-desk); color: var(--ink); }
   .btn-primary { border: none; background: var(--accent); color: var(--accent-ink); margin-top: 4px; }
   .seg-row .btn-primary { margin-top: 0; }
-  .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+  .close-btn:disabled, .btn-outline:disabled, .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
   .muted { margin: 0; font-size: 12px; color: var(--ink-muted); }
   .img-list { margin: 0; padding-left: 18px; font-size: 12px; }
   .error-banner { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--danger-soft); color: var(--danger); font-size: 12px; }

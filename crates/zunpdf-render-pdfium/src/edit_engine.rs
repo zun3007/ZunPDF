@@ -13,7 +13,8 @@ use zunpdf_core::{
 use crate::edit_layout::{
     ParagraphCluster, WrappedLayout, angle_diff_deg, cluster_lines, cluster_paragraphs,
     compute_collision_bounds, extract_text_pieces, join_line_text, layout_wrapped_text,
-    line_step_vector, measure_first_line_visual_top, p_ctx, pt, rotated_baseline_anchor,
+    line_align_offset, line_position_for_index, line_step_vector, measure_first_line_visual_top,
+    p_ctx, pt, rotated_baseline_anchor,
 };
 use crate::font_match::{FontMatchSpec, load_matched_vietnamese_font};
 use crate::office_ops::encode_rgba_as_jpeg;
@@ -379,6 +380,28 @@ fn append_text_line<'a>(
     Ok(())
 }
 
+fn resolve_vector_anchor(
+    page: &PdfPage<'_>,
+    indices: &[usize],
+    visual_top: f32,
+    commit: &TextEditCommit,
+) -> (f32, f32) {
+    let (rx, ry) = rotated_baseline_anchor(commit.orig_rect, visual_top, commit.angle_deg);
+    let Some((ex, ey)) = existing_baseline_anchor(page, indices, commit) else {
+        return (rx, ry);
+    };
+    match commit.text_align.as_deref().map(str::trim) {
+        Some("center" | "right") if commit.angle_deg.abs() <= 0.25 => (commit.orig_rect.left, ey),
+        Some("center" | "right") => {
+            let rad = commit.angle_deg.to_radians();
+            let (cos_a, sin_a) = (rad.cos(), rad.sin());
+            let (along, perp) = (rx * cos_a + ry * sin_a, -ex * sin_a + ey * cos_a);
+            (along * cos_a - perp * sin_a, along * sin_a + perp * cos_a)
+        }
+        _ => (ex, ey),
+    }
+}
+
 fn apply_vector_edit<'a>(
     doc: &PdfDocument<'a>,
     page: &mut PdfPage<'a>,
@@ -389,9 +412,8 @@ fn apply_vector_edit<'a>(
 ) -> ZunResult<()> {
     let indices = resolve_target_indices(page, commit);
     let visual_top = measure_first_line_visual_top(doc, layout, font, ascent_pt);
-    let (ax, ay) = existing_baseline_anchor(page, &indices, commit)
-        .unwrap_or_else(|| rotated_baseline_anchor(commit.orig_rect, visual_top, commit.angle_deg));
-    let (step_x, step_y) = line_step_vector(commit.angle_deg, layout.line_height_pt);
+    let anchor = resolve_vector_anchor(page, &indices, visual_top, commit);
+    let step = line_step_vector(commit.angle_deg, layout.line_height_pt);
     let [r, g, b] = commit.text_color_rgb;
     let style = TextLineStyle {
         font,
@@ -410,7 +432,8 @@ fn apply_vector_edit<'a>(
         if line.trim().is_empty() {
             continue;
         }
-        let pos = (ax + (i as f32) * step_x, ay + (i as f32) * step_y);
+        let off = line_align_offset(layout, i, commit);
+        let pos = line_position_for_index(anchor, step, commit.angle_deg, i, off);
         append_text_line(doc, objs, Some(&mut insert_at), line, &style, pos)?;
     }
     p_ctx(page.regenerate_content(), "Regenerate content")
@@ -460,7 +483,7 @@ fn render_scan_glyph_coverage(pdfium: &Pdfium, ctx: &ScanCtx<'_>) -> ZunResult<V
         ctx.draw_rect.width().max(4.0),
         ctx.draw_rect.height().max(4.0),
     );
-    let (step_x, step_y) = line_step_vector(ctx.commit.angle_deg, ctx.layout.line_height_pt);
+    let step = line_step_vector(ctx.commit.angle_deg, ctx.layout.line_height_pt);
     let style = TextLineStyle {
         font: sfont,
         size_pt: ctx.layout.font_size_pt,
@@ -479,10 +502,9 @@ fn render_scan_glyph_coverage(pdfium: &Pdfium, ctx: &ScanCtx<'_>) -> ZunResult<V
             if line.trim().is_empty() {
                 continue;
             }
-            let pos = (
-                (ctx.anchor.0 + (i as f32) * step_x) - ctx.draw_rect.left,
-                (ctx.anchor.1 + (i as f32) * step_y) - ctx.draw_rect.bottom,
-            );
+            let off = line_align_offset(ctx.layout, i, ctx.commit);
+            let abs = line_position_for_index(ctx.anchor, step, ctx.commit.angle_deg, i, off);
+            let pos = (abs.0 - ctx.draw_rect.left, abs.1 - ctx.draw_rect.bottom);
             append_text_line(&scratch, sp.objects_mut(), None, line, &style, pos)?;
         }
         p_ctx(sp.regenerate_content(), "Scratch regen")?;
@@ -523,7 +545,7 @@ fn replace_scan_image_and_tr3<'a>(
     for idx in to_remove.into_iter().rev() {
         let _ = objs.remove_object_at_index(idx);
     }
-    let (step_x, step_y) = line_step_vector(commit.angle_deg, layout.line_height_pt);
+    let step = line_step_vector(commit.angle_deg, layout.line_height_pt);
     let style = TextLineStyle {
         font: tr3_font,
         size_pt: layout.font_size_pt,
@@ -535,10 +557,8 @@ fn replace_scan_image_and_tr3<'a>(
         if line.trim().is_empty() {
             continue;
         }
-        let pos = (
-            anchor.0 + (i as f32) * step_x,
-            anchor.1 + (i as f32) * step_y,
-        );
+        let off = line_align_offset(layout, i, commit);
+        let pos = line_position_for_index(anchor, step, commit.angle_deg, i, off);
         append_text_line(doc, objs, None, line, &style, pos)?;
     }
     p_ctx(page.regenerate_content(), "Regenerate scan")
@@ -551,11 +571,18 @@ fn compute_scan_draw_rect(
     layout: &WrappedLayout,
 ) -> PdfRect {
     let er = commit.orig_rect;
+    let max_end = (0..layout.lines.len())
+        .map(|i| {
+            let off = line_align_offset(layout, i, commit);
+            let w = layout.line_widths_pt.get(i).copied().unwrap_or(0.0);
+            off + w
+        })
+        .fold(0.0_f32, f32::max);
     if commit.angle_deg.abs() > 0.25 {
         let rad = commit.angle_deg.to_radians();
         let (cos_a, sin_a) = (rad.cos(), rad.sin());
         let (step_x, step_y) = line_step_vector(commit.angle_deg, layout.line_height_pt);
-        let w = layout.max_line_width_pt.max(er.width()).max(24.0);
+        let w = max_end.max(er.width()).max(24.0);
         let (v_up, v_dn) = (visual_top + 2.0, layout.font_size_pt * 0.35 + 2.0);
         let last_i = layout.lines.len().saturating_sub(1) as f32;
         let (mut min_x, mut max_x, mut min_y, mut max_y) = (
@@ -578,9 +605,9 @@ fn compute_scan_draw_rect(
     let draw_b = (anchor.1 - (last_i as f32) * layout.line_height_pt - layout.font_size_pt * 0.32)
         .min(er.bottom)
         .max(commit.max_bottom_pt.min(er.bottom) - 2.0);
-    let draw_r = (er.left + layout.max_line_width_pt + 4.0)
+    let draw_r = (er.left + max_end + 4.0)
         .max(er.right)
-        .min(commit.max_right_pt.max(er.right));
+        .min(commit.max_right_pt.max(er.right) + 2.0);
     PdfRect::new(er.left, draw_b, draw_r, er.top + layout.font_size_pt * 0.25)
 }
 

@@ -232,7 +232,7 @@
   "ocrDesc": "Nhận dạng văn bản tiếng Việt & đa ngôn ngữ từ trang quét để tìm kiếm và sao chép.",
   "ocrBannerHint": "Tệp này có {count} trang quét hình ảnh. Chạy nhận dạng chữ để tìm kiếm & sao chép.",
   "ocrBannerAction": "Nhận dạng chữ",
-  "ocrPackMissingHint": "Cần tải gói nhận dạng tiếng Việt trong Cài đặt trước khi chạy.",
+  "ocrPackMissingHint": "Cần gói nhận dạng tiếng Việt để nhận dạng chữ trên trang scan.",
   "ocrAutoRotate": "Tự xoay trang đúng chiều",
   "ocrDeskew": "Tự làm thẳng trang nghiêng",
   "ocrStartBtn": "Chạy nhận dạng & Lưu bản mới",

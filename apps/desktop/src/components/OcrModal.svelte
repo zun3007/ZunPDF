@@ -125,7 +125,7 @@
     {#if !ocrPackReady}
       <div class="pack-warn">
         <span>{i18n.msg.ocrPackMissingHint}</span>
-        <button type="button" class="btn-soft" disabled={installingPack} onclick={() => installOcrPackNow()}>
+        <button type="button" class="btn-soft" disabled={running || installingPack} onclick={() => installOcrPackNow()}>
           {installingPack ? i18n.msg.addonInstalling : i18n.msg.ocrQuickInstallBtn}
         </button>
         {#if studio.ocrAddonProgress && studio.ocrAddonProgress.phase === 'downloading'}
@@ -137,10 +137,10 @@
     {/if}
     <label class="field-label">
       <span>{i18n.msg.wmPagesLabel}</span>
-      <input type="text" class="field-in" bind:value={pageRanges} placeholder="1-3, 5" />
+      <input type="text" class="field-in" disabled={running || installingPack} bind:value={pageRanges} placeholder="1-3, 5" />
     </label>
-    <label class="check-row"><input type="checkbox" bind:checked={autoRotate} /> <span>{i18n.msg.ocrAutoRotate}</span></label>
-    <label class="check-row"><input type="checkbox" bind:checked={deskew} /> <span>{i18n.msg.ocrDeskew}</span></label>
+    <label class="check-row"><input type="checkbox" disabled={running || installingPack} bind:checked={autoRotate} /> <span>{i18n.msg.ocrAutoRotate}</span></label>
+    <label class="check-row"><input type="checkbox" disabled={running || installingPack} bind:checked={deskew} /> <span>{i18n.msg.ocrDeskew}</span></label>
     {#if report}
       <div class="result-card">
         {i18n.msg.ocrDoneSummary
@@ -153,7 +153,7 @@
   </div>
   <footer class="modal-foot">
     <button type="button" class="btn-outline" disabled={running || installingPack} onclick={close}>{i18n.msg.cancel}</button>
-    <button type="button" class="btn-primary" disabled={running || installingPack || !ocrPackReady} onclick={() => startOcr()}>
+    <button type="button" class="btn-primary" disabled={running || installingPack || !ocrPackReady || !doc} onclick={() => startOcr()}>
       {running ? i18n.msg.ocrRunning : i18n.msg.ocrStartBtn}
     </button>
   </footer>
@@ -171,7 +171,9 @@
   .pack-warn { padding: 10px; border-radius: 8px; border: 1px solid var(--warn-ink); background: var(--warn-soft); color: var(--warn-ink); font-size: 12px; display: flex; flex-direction: column; gap: 8px; }
   .field-label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 500; }
   .field-in { height: 34px; padding: 0 10px; border: 1px solid var(--border-control); border-radius: 7px; background: var(--bg-desk); color: var(--ink); font-size: 12.5px; }
+  .field-in:disabled { opacity: 0.55; cursor: not-allowed; }
   .check-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer; }
+  .check-row:has(input:disabled) { opacity: 0.6; cursor: not-allowed; }
   .result-card { padding: 10px; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent-soft); color: var(--accent); font-size: 12.5px; font-weight: 500; }
   .err-text { margin: 0; font-size: 12px; color: var(--danger); }
   .modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--border); }

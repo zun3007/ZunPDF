@@ -60,6 +60,7 @@
   let draftBold = $state(false);
   let draftItalic = $state(false);
   let draftAlign = $state<TextAlignMode>('left');
+  let initialAlign: TextAlignMode = 'left';
   let draftColorHex = $state('#18181c');
   let dragBox = $state<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   let widening = $state(false);
@@ -80,7 +81,7 @@
     draftFontSizePt = Math.max(6, Math.min(72, Math.round(blk.font_size_pt || 12)));
     draftBold = blk.is_bold;
     draftItalic = blk.is_italic;
-    draftAlign = 'left';
+    initialAlign = draftAlign = 'left';
     widenRightPct = null;
     draftColorHex = rgbTupleToHex(blk.text_color_rgb);
     void studio.ensureSystemFonts();
@@ -183,7 +184,7 @@
       draftFontFamily === (blk.font_family || 'Arial') &&
       draftFontSizePt === Math.round(blk.font_size_pt || 12) &&
       draftBold === blk.is_bold &&
-      draftItalic === blk.is_italic &&
+      draftItalic === blk.is_italic && draftAlign === initialAlign &&
       draftColorHex.toLowerCase() === rgbTupleToHex(blk.text_color_rgb).toLowerCase();
     if (unchanged || (!blk.text && !nextText.trim())) {
       cancelActiveEdit();
@@ -219,7 +220,7 @@
       return;
     }
     const commit = buildTextEditCommit(
-      blk, '', draftFontFamily, draftFontSizePt, draftBold, draftItalic, draftColorHex,
+      blk, '', draftFontFamily, draftFontSizePt, draftBold, draftItalic, draftColorHex, draftAlign,
     );
     committing = true;
     try {

@@ -221,5 +221,5 @@
   .btn-outline { border: 1px solid var(--border-strong); background: transparent; color: var(--ink); }
   .btn-soft { align-self: flex-start; border: 1px solid var(--accent); background: var(--bg-chrome); color: var(--accent); }
   .btn-primary { border: none; background: var(--accent); color: var(--accent-ink); }
-  .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+  .close-btn:disabled, .btn-outline:disabled, .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
 </style>

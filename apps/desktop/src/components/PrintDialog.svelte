@@ -109,6 +109,7 @@
   });
 
   function close(): void {
+    if (submitting) return;
     errorMsg = null;
     studio.printDialogOpen = false;
     if (dialogEl) dialogEl.returnValue = '';
@@ -153,24 +154,24 @@
 <dialog
   bind:this={dialogEl}
   use:modalDialog={{ open: studio.printDialogOpen, onClose: close }}
-  closedby="any"
+  closedby={submitting ? 'none' : 'any'}
   aria-labelledby="print-dialog-title"
   class="print-dialog"
   oncancel={(e) => {
     e.preventDefault();
-    close();
+    if (!submitting) close();
   }}
-  onclose={close}
+  onclose={() => { if (!submitting) close(); }}
   onpointerdown={(e) => (pressedOutside = isOutside(e))}
   onpointerup={(e) => {
     const outside = pressedOutside && isOutside(e);
     pressedOutside = false;
-    if (outside) close();
+    if (outside && !submitting) close();
   }}
 >
   <div class="dialog-header">
     <h1 id="print-dialog-title">{i18n.msg.printTitle}</h1>
-    <button type="button" class="close-btn" onclick={close} aria-label={i18n.msg.cancel}>
+    <button type="button" class="close-btn" disabled={submitting} onclick={close} aria-label={i18n.msg.cancel}>
       <X size={16} />
     </button>
   </div>
@@ -293,7 +294,7 @@
       {/if}
 
       <div class="dialog-footer">
-        <button type="button" class="btn-outline" onclick={close}>
+        <button type="button" class="btn-outline" disabled={submitting} onclick={close}>
           {i18n.msg.cancel}
         </button>
         <button type="submit" class="btn-accent" disabled={submitting || !rangeValid || estimatedSheets === 0}>
@@ -330,4 +331,5 @@
   .btn-accent, .btn-outline { height: 32px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
   .btn-accent { border: none; background-color: var(--accent); color: var(--accent-ink); }
   .btn-outline { border: 1px solid var(--border-control); background: transparent; color: var(--ink); }
+  .close-btn:disabled, .btn-outline:disabled, .btn-accent:disabled { opacity: 0.45; cursor: not-allowed; }
 </style>

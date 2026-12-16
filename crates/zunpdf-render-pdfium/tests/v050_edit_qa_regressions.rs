@@ -28,6 +28,7 @@ fn commit_from_block(blk: &EditableTextBlock, new_text: &str) -> TextEditCommit 
         text_color_rgb: blk.text_color_rgb,
         angle_deg: blk.angle_deg,
         preserve_sampled_ink: false,
+        text_align: None,
         backdrop: blk.backdrop,
         source_object_indices: blk.source_object_indices.clone(),
     }
@@ -179,6 +180,7 @@ fn qa_wave5_rotated_vector_and_rawscan_fallback() {
                 text_color_rgb: [10, 20, 30],
                 angle_deg: 0.0,
                 preserve_sampled_ink: false,
+                text_align: None,
                 backdrop: EditBackdropKind::RawScan,
                 source_object_indices: Vec::new(),
             },

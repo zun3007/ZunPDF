@@ -52,9 +52,9 @@ pub(crate) struct ParagraphCluster(pub PdfRect, pub Vec<LineCluster>);
 
 pub(crate) struct WrappedLayout {
     pub lines: Vec<String>,
+    pub line_widths_pt: Vec<f32>,
     pub font_size_pt: f32,
     pub line_height_pt: f32,
-    pub max_line_width_pt: f32,
 }
 
 pub(crate) fn p_ctx<T, E: std::fmt::Display>(res: Result<T, E>, ctx: &str) -> ZunResult<T> {
@@ -436,9 +436,9 @@ pub(crate) fn layout_wrapped_text(
         let sz = commit.font_size_pt.max(4.0);
         return WrappedLayout {
             lines: Vec::new(),
+            line_widths_pt: Vec::new(),
             font_size_pt: sz,
             line_height_pt: sz * 1.22,
-            max_line_width_pt: 0.0,
         };
     }
     let rad = commit.angle_deg.to_radians();
@@ -470,25 +470,25 @@ pub(crate) fn layout_wrapped_text(
     };
     let mut last_layout = WrappedLayout {
         lines: Vec::new(),
+        line_widths_pt: Vec::new(),
         font_size_pt: commit.font_size_pt.max(4.0),
         line_height_pt: commit.font_size_pt.max(4.0) * 1.22,
-        max_line_width_pt: 0.0,
     };
     for scale in [1.0_f32, 0.96, 0.92, 0.88, 0.85] {
         let sz = (commit.font_size_pt * scale).max(4.0);
         let lh = sz * 1.22;
-        let (mut lines, mut max_w) = (Vec::new(), 0.0_f32);
+        let (mut lines, mut line_widths) = (Vec::new(), Vec::new());
         for para in trimmed.split('\n') {
             for (line, w) in wrap_paragraph(doc, para, font, sz, avail_w) {
-                max_w = max_w.max(w);
                 lines.push(line);
+                line_widths.push(w);
             }
         }
         last_layout = WrappedLayout {
             lines,
+            line_widths_pt: line_widths,
             font_size_pt: sz,
             line_height_pt: lh,
-            max_line_width_pt: max_w,
         };
         if (last_layout.lines.len().max(1) as f32) * lh <= avail_h + 1.0 {
             return last_layout;
@@ -551,4 +551,52 @@ pub(crate) fn line_step_vector(angle_deg: f32, line_height: f32) -> (f32, f32) {
         let rad = angle_deg.to_radians();
         (rad.sin() * line_height, -rad.cos() * line_height)
     }
+}
+
+pub(crate) fn alignment_box_span(commit: &TextEditCommit) -> f32 {
+    let rad = commit.angle_deg.to_radians();
+    let vertical_ish = commit.angle_deg.abs() > 0.25 && rad.sin().abs() > rad.cos().abs();
+    if vertical_ish {
+        if rad.sin() < 0.0 {
+            (commit.orig_rect.top - commit.max_bottom_pt).max(commit.orig_rect.height())
+        } else {
+            commit.orig_rect.height()
+        }
+    } else {
+        (commit.orig_rect.right.max(commit.max_right_pt) - commit.orig_rect.left).max(0.0)
+    }
+}
+
+pub(crate) fn line_align_offset(
+    layout: &WrappedLayout,
+    line_idx: usize,
+    commit: &TextEditCommit,
+) -> f32 {
+    let line_w = layout.line_widths_pt.get(line_idx).copied().unwrap_or(0.0);
+    let box_span = alignment_box_span(commit);
+    match commit.text_align.as_deref().map(str::trim) {
+        Some("center") => ((box_span - line_w) * 0.5).max(0.0),
+        Some("right") => (box_span - line_w).max(0.0),
+        _ => 0.0,
+    }
+}
+
+pub(crate) fn line_position_for_index(
+    anchor: (f32, f32),
+    step: (f32, f32),
+    angle_deg: f32,
+    line_idx: usize,
+    align_offset_pt: f32,
+) -> (f32, f32) {
+    let idx_f = line_idx as f32;
+    let (cos_a, sin_a) = if angle_deg.abs() <= 0.25 {
+        (1.0, 0.0)
+    } else {
+        let rad = angle_deg.to_radians();
+        (rad.cos(), rad.sin())
+    };
+    (
+        anchor.0 + idx_f * step.0 + align_offset_pt * cos_a,
+        anchor.1 + idx_f * step.1 + align_offset_pt * sin_a,
+    )
 }

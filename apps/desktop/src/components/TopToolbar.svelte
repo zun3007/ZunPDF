@@ -127,7 +127,7 @@
         </button>
         <button
           type="button"
-          class="icon-btn"
+          class="icon-btn save-as-top-btn"
           onclick={() => void studio.saveActiveDocAs()}
           title={`${i18n.msg.saveCopyAsBtn} (Ctrl+Shift+S)`}
           aria-label={`${i18n.msg.saveCopyAsBtn} (Ctrl+Shift+S)`}
@@ -207,8 +207,8 @@
               {#each ZOOM_PRESETS as zp (zp)}
                 <button type="button" role="menuitem" onclick={() => applyZoomPreset(zp)}>{Math.round(zp * 100)}%</button>
               {/each}
-              <button type="button" role="menuitem" onclick={() => { showZoomPopover = false; studio.setViewMode('fit-width'); }}>{i18n.msg.viewFitWidth}</button>
-              <button type="button" role="menuitem" onclick={() => { showZoomPopover = false; studio.setViewMode('fit-page'); }}>{i18n.msg.viewFitPage}</button>
+              <button type="button" role="menuitem" class="zoom-fit-narrow" onclick={() => { showZoomPopover = false; studio.setViewMode('fit-width'); }}>{i18n.msg.viewFitWidth}</button>
+              <button type="button" role="menuitem" class="zoom-fit-narrow" onclick={() => { showZoomPopover = false; studio.setViewMode('fit-page'); }}>{i18n.msg.viewFitPage}</button>
             </div>
           {/if}
         </div>
@@ -392,25 +392,28 @@
   .zoom-drop-btn { width: 24px; min-width: 24px; }
   .zoom-popover { width: 152px; }
   .deskew-pill { height: 28px; padding: 0 9px; border: 1px solid var(--accent); border-radius: 7px; background: var(--accent-soft); color: var(--accent); font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+  .zoom-fit-narrow { display: none; }
+  @media (max-width: 1550px) { .deskew-pill { display: none; } }
+  @media (max-width: 1445px) {
+    .toolbar-center { min-width: 36px; }
+  }
   @media (max-width: 1380px) {
     .toolbar-center { flex: 0 0 auto; max-width: 40px; min-width: 34px; }
-    .palette-label, .find-btn span, .deskew-pill { display: none; }
+    .palette-label, .find-btn span { display: none; }
     .lens-tab { padding: 0 6px; font-size: 12px; }
   }
-  @media (max-width: 1200px) { .primary-cta span { display: none; } }
-  @media (max-width: 960px) { .view-mode-cluster { display: none; } }
-  @media (max-width: 820px) {
-    .toolbar { padding: 0 8px; }
-    .zoom-cluster { display: none; }
-  }
-  @media (max-width: 640px) {
-    .toolbar { height: auto; flex-wrap: wrap; padding: 6px 8px; gap: 6px; }
+  @media (max-width: 1275px) { .primary-cta span { display: none; } }
+  @media (max-width: 1215px) { .view-mode-cluster { display: none; } .zoom-fit-narrow { display: block; } }
+  @media (max-width: 1105px) { .zoom-cluster { display: none; } }
+  @media (max-width: 955px) { .secondary-tool-btn { display: none; } }
+  @media (max-width: 845px) {
+    .toolbar { height: auto; flex-wrap: wrap; padding: 6px 8px; gap: 8px; }
     .toolbar-left { width: 100%; justify-content: flex-start; min-width: 0; }
-    .lens-group { min-width: 0; max-width: 100%; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+    .lens-group { min-width: 0; max-width: 100%; gap: 8px; overflow-x: auto; scrollbar-width: none; }
     .lens-group::-webkit-scrollbar { display: none; }
     .toolbar-center { flex: 0 0 auto; min-width: 32px; max-width: 36px; }
-    .toolbar-right { flex: 1 1 auto; justify-content: flex-end; gap: 6px; }
-    .edit-cluster { gap: 4px; }
+    .toolbar-right { flex: 1 1 auto; justify-content: flex-end; gap: 8px; }
+    .edit-cluster { gap: 8px; }
     .palette-label, .find-btn, .secondary-tool-btn { display: none; }
   }
 </style>

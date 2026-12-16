@@ -94,6 +94,8 @@ pub struct TextEditCommit {
     pub angle_deg: f32,
     #[serde(default)]
     pub preserve_sampled_ink: bool,
+    #[serde(default)]
+    pub text_align: Option<String>,
     pub backdrop: EditBackdropKind,
     pub source_object_indices: Vec<u32>,
 }

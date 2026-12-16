@@ -354,6 +354,7 @@
   .ink-row { display: flex; flex-wrap: wrap; gap: 8px; }
   .chip-btn { height: 28px; padding: 0 10px; border: 1px solid var(--border-control); border-radius: 6px; background: var(--bg-desk); color: var(--ink); font-size: 12px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
   .chip-btn.selected { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .chip-btn:disabled, .del-btn:disabled { opacity: 0.45; cursor: not-allowed; }
   .ink-pad { width: 100%; height: 116px; border: 1.5px dashed var(--border-strong); border-radius: 8px; background-color: #ffffff; cursor: crosshair; touch-action: none; }
   .upload-box { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 12px; border: 1.5px dashed var(--border-strong); border-radius: 8px; background: var(--bg-desk); color: var(--ink); font-size: 12px; font-weight: 600; cursor: pointer; }
   .upload-box input { display: none; }

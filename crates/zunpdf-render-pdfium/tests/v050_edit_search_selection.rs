@@ -52,6 +52,7 @@ fn commit_from_block(blk: &EditableTextBlock, new_text: &str) -> TextEditCommit 
         text_color_rgb: blk.text_color_rgb,
         angle_deg: blk.angle_deg,
         preserve_sampled_ink: false,
+        text_align: None,
         backdrop: blk.backdrop,
         source_object_indices: blk.source_object_indices.clone(),
     }

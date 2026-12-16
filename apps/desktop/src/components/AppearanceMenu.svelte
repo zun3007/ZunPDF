@@ -47,6 +47,7 @@
     onclick={() => (open = !open)}
     title={activeThemeLabel}
     aria-label={activeThemeLabel}
+    aria-haspopup="menu"
     aria-expanded={open}
   >
     {#if studio.theme === 'dark'}
@@ -132,13 +133,14 @@
   }
 
   .icon-btn {
-    width: 32px;
-    height: 32px;
+    width: 28px;
+    height: 28px;
+    flex-shrink: 0;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     border: 1px solid transparent;
-    border-radius: 8px;
+    border-radius: 7px;
     background: transparent;
     color: var(--ink-muted);
     cursor: pointer;
@@ -157,7 +159,7 @@
   .appearance-menu {
     position: absolute;
     right: 0;
-    top: 40px;
+    top: calc(100% + 6px);
     width: 232px;
     padding: 8px;
     border-radius: 10px;
